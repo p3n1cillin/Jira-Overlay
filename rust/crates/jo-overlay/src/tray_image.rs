@@ -93,11 +93,16 @@ pub fn render_at(count: u64, alert: bool, size: u32) -> Vec<u8> {
 }
 
 /// Lay `text` out at `scale` and return its outlines and ink bounds.
-fn layout(font: &FontRef<'_>, text: &str, scale: PxScale) -> (Vec<OutlinedGlyph>, ab_glyph::Rect) {
+fn layout(
+    font: &FontRef<'_>,
+    text: &str,
+    scale: PxScale,
+) -> (Vec<OutlinedGlyph>, ab_glyph::Rect, Option<ab_glyph::Rect>) {
     let scaled = font.as_scaled(scale);
     let mut caret = 0.0_f32;
     let mut previous = None;
     let mut outlines = Vec::new();
+    let mut exact: Option<ab_glyph::Rect> = None;
     for ch in text.chars() {
         let id = scaled.glyph_id(ch);
         if let Some(prev) = previous {
@@ -106,6 +111,22 @@ fn layout(font: &FontRef<'_>, text: &str, scale: PxScale) -> (Vec<OutlinedGlyph>
         let glyph = id.with_scale_and_position(scale, point(caret, scaled.ascent()));
         caret += scaled.h_advance(id);
         previous = Some(id);
+        if let Some(outline) = font.outline(id) {
+            // Unscaled outline bounds are y-up; place them exactly (no
+            // rounding) at this glyph's pen position.
+            let (hx, vy) = (scaled.h_scale_factor(), scaled.v_scale_factor());
+            let b = ab_glyph::Rect {
+                min: point(glyph.position.x + outline.bounds.min.x * hx, glyph.position.y - outline.bounds.max.y * vy),
+                max: point(glyph.position.x + outline.bounds.max.x * hx, glyph.position.y - outline.bounds.min.y * vy),
+            };
+            exact = Some(match exact {
+                None => b,
+                Some(e) => ab_glyph::Rect {
+                    min: point(e.min.x.min(b.min.x), e.min.y.min(b.min.y)),
+                    max: point(e.max.x.max(b.max.x), e.max.y.max(b.max.y)),
+                },
+            });
+        }
         if let Some(outlined) = font.outline_glyph(glyph) {
             outlines.push(outlined);
         }
@@ -122,7 +143,7 @@ fn layout(font: &FontRef<'_>, text: &str, scale: PxScale) -> (Vec<OutlinedGlyph>
             bounds.max.y = bounds.max.y.max(b.max.y);
         }
     }
-    (outlines, bounds)
+    (outlines, bounds, exact)
 }
 
 /// White digits filling the disc: as tall as fits (cap height on a whole
@@ -133,40 +154,123 @@ fn draw_text(pixmap: &mut Pixmap, font: &FontRef<'_>, text: &str, rim: f32, rese
     let size = pixmap.width() as f32;
     // Measure at a reference scale, then scale to the box.
     let reference = PxScale::from(100.0);
-    let (_, ink) = layout(font, text, reference);
+    let (_, ink, _) = layout(font, text, reference);
     let (iw, ih) = ((ink.max.x - ink.min.x).max(1.0), (ink.max.y - ink.min.y).max(1.0));
     let inner = size - 2.0 * rim;
     let max_h = (inner * if text.len() >= 3 { 0.46 } else { 0.70 }).round().max(5.0);
     let max_w = inner * if text.len() >= 3 { 0.86 } else { 0.84 } - reserve;
-    let mut k = (max_h / ih).min(max_w / iw);
+    let k = (max_h / ih).min(max_w / iw);
     // A whole-pixel cap height keeps horizontal stems and the top crisp.
     let cap = (ih * k).floor().max(5.0);
-    k = cap / ih;
-    let scale = PxScale::from(100.0 * k);
-    let (outlines, bounds) = layout(font, text, scale);
-    let (tw, th) = (bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y);
-    let dx = ((size - tw - reserve) / 2.0).round() - bounds.min.x;
-    let dy = ((size - th) / 2.0).round() - bounds.min.y;
-    let width = pixmap.width() as usize;
     let side = pixmap.width() as i32;
+    // Centre on the pixels actually drawn, not the glyphs' rounded boxes:
+    // those over-report by up to a pixel and left the digits sitting right
+    // of centre. Whole-pixel offsets keep the digits sharp; when the ink's
+    // width or height has the wrong parity for the icon (which forces a
+    // half-pixel offset), one pixel smaller usually centres exactly.
+    let mut best: Option<(Ink, (i32, i32, f32))> = None;
+    // The smaller size is only tried while the digits still fill half the icon.
+    let floor_cap = (side as f32 / 2.0).ceil();
+    for candidate in [cap, cap - 1.0].into_iter().filter(|c| *c >= 5.0 && (*c == cap || *c >= floor_cap)) {
+        let ink = rasterise(font, text, PxScale::from(100.0 * candidate / ih));
+        if ink.visible.is_none() {
+            continue;
+        }
+        let (dx, dy, residual) = ink.offset(size - reserve, size);
+        if best.as_ref().is_none_or(|(_, (_, _, r))| residual < *r - 0.05) {
+            best = Some((ink, (dx, dy, residual)));
+        }
+        if residual < 0.1 {
+            break;
+        }
+    }
+    let Some((ink, (dx, dy, _))) = best else { return (0.0, 0.0, 0.0, 0.0) };
+    let (x0, y0, x1, y1) = ink.visible.expect("chosen candidates have ink");
+    let width = pixmap.width() as usize;
     let data = pixmap.data_mut();
-    for o in &outlines {
-        let b = o.px_bounds();
-        o.draw(|x, y, coverage| {
-            let px = (b.min.x + dx) as i32 + x as i32;
-            let py = (b.min.y + dy) as i32 + y as i32;
-            if !(0..side).contains(&px) || !(0..side).contains(&py) {
-                return;
+    for (y, row) in ink.coverage.chunks(ink.width).enumerate() {
+        for (x, c) in row.iter().enumerate() {
+            let (px, py) = (x as i32 + dx, y as i32 + dy);
+            if *c <= 0.0 || !(0..side).contains(&px) || !(0..side).contains(&py) {
+                continue;
             }
             let i = (py as usize * width + px as usize) * 4;
-            let c = coverage.clamp(0.0, 1.0);
+            let c = c.clamp(0.0, 1.0);
             // Premultiplied white "over" whatever is there.
             for channel in &mut data[i..i + 4] {
                 *channel = (255.0 * c + f32::from(*channel) * (1.0 - c)).round() as u8;
             }
+        }
+    }
+    ((x0 + dx) as f32, (y0 + dy) as f32, (x1 + dx + 1) as f32, (y1 + dy + 1) as f32)
+}
+
+/// Text rasterised into a local coverage grid, with the box of the pixels
+/// that read as ink (coverage at least half).
+struct Ink {
+    coverage: Vec<f32>,
+    width: usize,
+    visible: Option<(i32, i32, i32, i32)>,
+    /// Exact outline bounds in this grid's coordinates `(l, t, r, b)`.
+    exact: (f32, f32, f32, f32),
+    /// Rows holding solid ink (coverage ≥ 0.8): the edges the eye sees.
+    solid_rows: Option<(i32, i32)>,
+}
+
+impl Ink {
+    /// Whole-pixel offset for a `w`×`h` box, and how far (in pixels) it
+    /// stays off horizontal centre. Horizontally the exact outline is
+    /// centred (rounded glyph boxes left digits a pixel right of centre);
+    /// vertically the solid rows are, since soft anti-aliased curve tops
+    /// read as empty at 16 px. Shifts are whole pixels, so nothing blurs.
+    fn offset(&self, w: f32, h: f32) -> (i32, i32, f32) {
+        let (l, t, r, b) = self.exact;
+        let ideal_x = w / 2.0 - (l + r) / 2.0;
+        let dx = ideal_x.round();
+        let dy = match self.solid_rows {
+            Some((y0, y1)) => ((h - (y1 - y0 + 1) as f32) / 2.0 - y0 as f32).round(),
+            None => (h / 2.0 - (t + b) / 2.0).round(),
+        };
+        (dx as i32, dy as i32, (ideal_x - dx).abs())
+    }
+}
+
+fn rasterise(font: &FontRef<'_>, text: &str, scale: PxScale) -> Ink {
+    let (outlines, bounds, exact) = layout(font, text, scale);
+    let (ox, oy) = (bounds.min.x.floor(), bounds.min.y.floor());
+    let exact = exact.map_or((0.0, 0.0, 0.0, 0.0), |e| (e.min.x - ox, e.min.y - oy, e.max.x - ox, e.max.y - oy));
+    let width = (bounds.max.x.ceil() - ox).max(1.0) as usize + 1;
+    let height = (bounds.max.y.ceil() - oy).max(1.0) as usize + 1;
+    let mut coverage = vec![0.0_f32; width * height];
+    for o in &outlines {
+        let b = o.px_bounds();
+        o.draw(|x, y, c| {
+            let gx = (b.min.x - ox) as usize + x as usize;
+            let gy = (b.min.y - oy) as usize + y as usize;
+            if gx < width && gy < height {
+                let cell = &mut coverage[gy * width + gx];
+                *cell = (*cell + c).min(1.0);
+            }
         });
     }
-    (bounds.min.x + dx, bounds.min.y + dy, bounds.max.x + dx, bounds.max.y + dy)
+    let mut visible: Option<(i32, i32, i32, i32)> = None;
+    for (i, c) in coverage.iter().enumerate() {
+        if *c >= 0.5 {
+            let (x, y) = ((i % width) as i32, (i / width) as i32);
+            visible = Some(match visible {
+                None => (x, y, x, y),
+                Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+            });
+        }
+    }
+    let mut solid_rows: Option<(i32, i32)> = None;
+    for (i, c) in coverage.iter().enumerate() {
+        if *c >= 0.8 {
+            let y = (i / width) as i32;
+            solid_rows = Some(solid_rows.map_or((y, y), |(a, b)| (a.min(y), b.max(y))));
+        }
+    }
+    Ink { coverage, width, visible, exact, solid_rows }
 }
 
 /// A small white "+" beside the digits' top (more than 99, at sizes too
@@ -245,15 +349,20 @@ mod tests {
     #[test]
     fn small_counts_fill_the_icon_and_stay_centred() {
         for size in [16, 20, 24, 32] {
-            for count in [3, 8, 47] {
+            for count in (0..100).chain([3, 8, 47]) {
                 let (x0, y0, x1, y1) = ink(&render_at(count, false, size), size);
                 let (w, h) = (x1 + 1 - x0, y1 + 1 - y0);
-                assert!(h * 2 >= size, "{count} at {size}px is at least half the icon tall ({h})");
-                assert!(w * 4 >= size, "{count} at {size}px is wide enough to read ({w})");
-                // Centred within a pixel either way.
+                if [3, 8, 47].contains(&count) {
+                    assert!(h * 2 >= size, "{count} at {size}px is at least half the icon tall ({h})");
+                    assert!(w * 4 >= size, "{count} at {size}px is wide enough to read ({w})");
+                }
+                // Centred to within half a pixel (whole-pixel placement keeps it sharp).
                 let (left, right) = (x0, size - 1 - x1);
                 let (top, bottom) = (y0, size - 1 - y1);
-                assert!(left.abs_diff(right) <= 2 && top.abs_diff(bottom) <= 2, "{count} at {size}px");
+                assert!(
+                    left.abs_diff(right) <= 1 && top.abs_diff(bottom) <= 1,
+                    "{count} at {size}px: l{left} r{right} t{top} b{bottom}"
+                );
             }
         }
         // More than 99 at 16 px: "99" plus a corner "+", still inside the disc.
