@@ -148,6 +148,14 @@ pub fn sla_at_risk_jql(cfg: &Config) -> Option<String> {
     Some(with_team_filter(cfg, base))
 }
 
+/// The at-risk search: [`sla_at_risk_jql`] in a stable order. Jira's
+/// default order is not stable, so with more than one page of tickets a
+/// different first page each refresh "newly" put tickets at risk and toasted
+/// them again. (Counts and the Jira link use the plain JQL.)
+pub fn sla_at_risk_search_jql(cfg: &Config) -> Option<String> {
+    sla_at_risk_jql(cfg).map(|jql| format!("{jql} ORDER BY key"))
+}
+
 /// Append the completed-today team filter in parentheses, so an `OR`
 /// inside it cannot escape the project scope.
 fn with_team_filter(cfg: &Config, base: String) -> String {
@@ -395,6 +403,12 @@ mod tests {
             assert!(sla_at_risk_jql(&cfg(off.clone())).is_none(), "{off}");
         }
         assert_eq!(at_risk_minutes(&cfg(json!({"slaAtRiskMinutes": -5}))), 0);
+        assert_eq!(
+            sla_at_risk_search_jql(&cfg(json!({"projectKey": "SD"}))).unwrap(),
+            format!("{} ORDER BY key", sla_at_risk_jql(&cfg(json!({"projectKey": "SD"}))).unwrap()),
+            "the search pages in a stable order"
+        );
+        assert!(sla_at_risk_search_jql(&cfg(json!({"projectKey": ""}))).is_none());
         assert_eq!(at_risk_minutes(&cfg(json!({"slaAtRiskMinutes": "x"}))), 30, "junk falls back to the default");
     }
 

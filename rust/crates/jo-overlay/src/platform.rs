@@ -261,6 +261,35 @@ pub fn set_window_rect(raw: isize, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
+/// Move a window without resizing, activating or re-stacking it.
+pub fn move_window(raw: isize, x: i32, y: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
+    // SAFETY: valid HWND owned by this process.
+    unsafe {
+        let _ = SetWindowPos(hwnd(raw), None, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+    }
+}
+
+/// Windows' "Animation effects" setting (`SPI_GETCLIENTAREAANIMATION`);
+/// true when it can't be read.
+pub fn animations_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    use windows::core::BOOL;
+    let mut on = BOOL(1);
+    // SAFETY: pointer to a stack BOOL, as this action expects.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_err() || on.as_bool()
+}
+
 pub fn cursor_pos() -> Option<(i32, i32)> {
     let mut p = POINT::default();
     // SAFETY: pointer to a stack value.
@@ -304,6 +333,12 @@ mod tests {
         let path = system_binary("notepad.exe");
         assert!(path.is_absolute(), "{path:?}");
         assert!(path.to_string_lossy().to_lowercase().ends_with("notepad.exe"));
+    }
+
+    #[test]
+    fn animation_setting_reads() {
+        // Whatever the machine says, reading it never fails or panics.
+        let _ = animations_enabled();
     }
 
     #[test]

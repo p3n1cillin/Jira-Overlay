@@ -21,6 +21,9 @@ use crate::util;
 
 /// Queue-count poll interval: always 5 s regardless of settings.
 pub const LIVE_POLL: Duration = Duration::from_secs(5);
+/// The longest the poller ever waits: a huge `Retry-After` (or backoff)
+/// must never park polling for good.
+pub const MAX_DELAY: Duration = Duration::from_secs(300);
 const ISSUE_LIMIT: usize = 50;
 const ISSUE_PAGES: usize = 4;
 /// Alert-queue pulls run on this many dedicated clients.
@@ -107,8 +110,10 @@ pub fn client(cfg: &Config, make: &MakeTransport) -> Jira {
 pub enum PollEvent {
     /// One poll finished (Python `_fetch_finished`).
     Fetched(Box<Snapshot>),
-    /// First run: offer the alert-queue picker.
-    OfferAlertPicker,
+    /// First run: offer the alert-queue picker with these (displayed)
+    /// queue names. Carried in the event because the snapshot holding them
+    /// is only sent after it.
+    OfferAlertPicker(Vec<String>),
     /// Several desks are accessible: ask which one (reply within 120 s).
     PickDesk { desks: Vec<Desk>, reply: Sender<Desk> },
 }
@@ -194,8 +199,8 @@ impl Poller {
                 self.data.conn_error = true;
                 let ra = retry_after.unwrap_or_default();
                 if !ra.is_empty() && ra.chars().all(|c| c.is_ascii_digit()) {
-                    let ms = ra.parse::<u64>().unwrap_or(u64::MAX / 1000).saturating_mul(1000);
-                    self.retry_after = Some(Duration::from_millis(ms).max(LIVE_POLL));
+                    let secs = ra.parse::<u64>().unwrap_or(u64::MAX).min(MAX_DELAY.as_secs());
+                    self.retry_after = Some(Duration::from_secs(secs).clamp(LIVE_POLL, MAX_DELAY));
                 }
             }
             Err(FetchError::Http { status, .. }) => {
@@ -226,7 +231,7 @@ impl Poller {
     /// factor in [0.85, 1.15] for the error backoff.
     pub fn delay(&self, jitter: f64) -> Duration {
         if let Some(wait) = self.retry_after {
-            wait
+            wait.min(MAX_DELAY)
         } else if self.data.conn_error {
             LIVE_POLL
         } else if self.error_count > 0 {
@@ -308,7 +313,7 @@ impl Poller {
         // Offer the alert-queue picker once, on first run.
         let alert_qs: HashSet<String> = util::alert_queues(&cfg).into_iter().collect();
         if alert_qs.is_empty() && !self.data.queues.is_empty() && !util::truthy(cfg.get("alertQueuesAsked")) {
-            (self.emit)(PollEvent::OfferAlertPicker);
+            (self.emit)(PollEvent::OfferAlertPicker(self.data.queues.iter().map(|q| q.name.clone()).collect()));
         }
 
         let alert_objs: Vec<&Queue> = every_queue.iter().filter(|q| alert_qs.contains(&q.name)).collect();
@@ -380,14 +385,14 @@ impl Poller {
     /// there is more than one page. A transient failure keeps the last
     /// reading; a rejected query switches the warning off for the session.
     fn fetch_at_risk(&mut self, cfg: &Config) {
-        let jql = match stats::sla_at_risk_jql(cfg) {
-            Some(jql) if !self.at_risk_unavailable && !self.sla_unavailable => jql,
+        let (jql, search) = match (stats::sla_at_risk_jql(cfg), stats::sla_at_risk_search_jql(cfg)) {
+            (Some(jql), Some(search)) if !self.at_risk_unavailable && !self.sla_unavailable => (jql, search),
             _ => {
                 self.data.at_risk = None;
                 return;
             }
         };
-        let body = json!({"jql": jql, "fields": ["summary"], "maxResults": stats::AT_RISK_PAGE});
+        let body = json!({"jql": search, "fields": ["summary"], "maxResults": stats::AT_RISK_PAGE});
         let timeout = Duration::from_secs(10);
         match self.jira.send(Method::Post, jo_jira::SEARCH_PATHS[0], &[], Some(&body), timeout, Retry::Once) {
             Ok(r) if r.ok() => {
@@ -660,7 +665,7 @@ mod tests {
             Box::new(move |e| {
                 let name = match e {
                     PollEvent::Fetched(_) => "fetched",
-                    PollEvent::OfferAlertPicker => "picker",
+                    PollEvent::OfferAlertPicker(_) => "picker",
                     PollEvent::PickDesk { .. } => "pick-desk",
                 };
                 log.lock().unwrap().push(name.to_owned());
@@ -956,6 +961,59 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_retry_after_never_stops_polling() {
+        let ra = Arc::new(Mutex::new(String::new()));
+        let r2 = ra.clone();
+        let fake = FakeJira::new(move |_| {
+            Ok(Response { status: 429, retry_after: Some(r2.lock().unwrap().clone()), body: b"{}".to_vec() })
+        });
+        let mut r = rig(base(), &fake);
+        for huge in ["86400", "18446744073709551615", "999999999999999999999999"] {
+            *ra.lock().unwrap() = huge.to_owned();
+            r.poller.fetch_cycle();
+            assert_eq!(r.poller.delay(1.0), MAX_DELAY, "Retry-After {huge} is capped at 5 minutes");
+        }
+        // The cap also keeps the wait representable as a deadline.
+        assert!(Instant::now().checked_add(r.poller.delay(1.0)).is_some());
+    }
+
+    #[test]
+    fn the_at_risk_search_pages_in_a_stable_order() {
+        let fake = slow_path_jira(json!({"issues": [], "isLast": true}));
+        let mut r = rig(alerting(), &fake);
+        r.poller.last_full_fetch = None;
+        r.poller.fetch_cycle();
+        let search = fake.requests().into_iter().find(|q| q.url.ends_with("/search/jql")).unwrap();
+        let jql = search.body.unwrap()["jql"].as_str().unwrap().to_owned();
+        assert!(jql.ends_with(" ORDER BY key"), "{jql}");
+        assert!(
+            jql.contains("= running() AND") && jql.contains("!= breached() AND"),
+            "the verified JQL is kept: {jql}"
+        );
+    }
+
+    #[test]
+    fn the_picker_offer_carries_the_queue_names() {
+        let fake = queues_then_full_pages(open_closed());
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::new(dir.path(), base()));
+        let offered = Arc::new(Mutex::new(None));
+        let log = offered.clone();
+        let mut poller = Poller::new(
+            shared,
+            fake.make(),
+            Box::new(move |e| {
+                if let PollEvent::OfferAlertPicker(names) = e {
+                    *log.lock().unwrap() = Some(names);
+                }
+            }),
+        );
+        poller.last_full_fetch = Some(Instant::now());
+        poller.fetch_cycle();
+        assert_eq!(offered.lock().unwrap().clone().unwrap(), ["Open", "Closed"], "sent before the snapshot");
+    }
+
+    #[test]
     fn unreadable_queue_list_is_a_hard_error() {
         let fake = FakeJira::new(|_| Ok(Response { status: 200, retry_after: None, body: b"<html>".to_vec() }));
         let mut r = rig(base(), &fake);
@@ -1111,7 +1169,7 @@ mod tests {
         let searches: Vec<&Request> = slow.iter().filter(|q| q.url.ends_with("/search/jql")).collect();
         assert_eq!(searches.len(), 1, "one at-risk search; no count while the page is complete");
         let body = searches[0].body.as_ref().unwrap();
-        assert_eq!(body["jql"], stats::sla_at_risk_jql(&alerting()).unwrap());
+        assert_eq!(body["jql"], stats::sla_at_risk_search_jql(&alerting()).unwrap());
         assert_eq!(body["fields"], json!(["summary"]), "only the summary is fetched");
         let counts = slow.iter().filter(|q| q.url.ends_with("approximate-count")).count();
         assert_eq!(counts, 2 + 4, "completed + SLA, then the four trend counts");

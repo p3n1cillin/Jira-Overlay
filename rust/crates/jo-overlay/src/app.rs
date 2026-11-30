@@ -85,7 +85,7 @@ pub struct GeomAnim {
     pub closing: bool,
 }
 
-pub const SETTINGS_MS: Duration = Duration::from_millis(260);
+pub const SETTINGS_MS: Duration = Duration::from_millis(240);
 
 /// A press that may become a window drag.
 #[derive(Clone, Copy)]
@@ -139,6 +139,11 @@ pub struct OverlayApp<'a> {
     /// Measured size of the alert popup (points) and its window.
     pub popup_size: Option<egui::Vec2>,
     pub popup_hwnd: Option<isize>,
+    /// When the alert popup opened (its fade/slide-in) and the alpha applied.
+    pub popup_since: Option<Instant>,
+    pub popup_alpha: f32,
+    /// The pointer was over the overlay or the alert popup last frame.
+    pub popup_pointer_inside: bool,
     /// The global hotkey thread (real app only).
     pub hotkey: Option<Hotkey>,
     /// Hover previews: per-queue cache and the queue shown, `(id, name)`.
@@ -150,6 +155,8 @@ pub struct OverlayApp<'a> {
     pub preview_inside: Option<Instant>,
     pub preview_size: Option<egui::Vec2>,
     pub preview_hwnd: Option<isize>,
+    pub preview_since: Option<Instant>,
+    pub preview_alpha: f32,
     preview_client: Option<Arc<jo_jira::Jira>>,
     /// Re-read the Windows app theme at this time (and after Settings).
     next_theme_check: Instant,
@@ -223,6 +230,9 @@ impl<'a> OverlayApp<'a> {
             snooze_anchor: egui::Rect::NOTHING,
             popup_size: None,
             popup_hwnd: None,
+            popup_since: None,
+            popup_alpha: 0.0,
+            popup_pointer_inside: false,
             hotkey: None,
             preview: crate::preview::Cache::default(),
             preview_queue: None,
@@ -230,6 +240,8 @@ impl<'a> OverlayApp<'a> {
             preview_inside: None,
             preview_size: None,
             preview_hwnd: None,
+            preview_since: None,
+            preview_alpha: 0.0,
             preview_client: None,
             next_theme_check: now + THEME_EVERY,
             theme_dirty: false,
@@ -278,6 +290,8 @@ impl<'a> OverlayApp<'a> {
         if !self.styled {
             self.has_icon_font = crate::theme::install_fonts(ctx);
             crate::theme::c::set_light(self.wants_light());
+            crate::theme::c::set_motion(self.wants_motion());
+            self.st.motion = crate::theme::c::motion();
             crate::theme::install_style(ctx);
             self.styled = true;
         }
@@ -288,14 +302,23 @@ impl<'a> OverlayApp<'a> {
         crate::theme::wants_light(crate::theme::theme_choice(&self.config()), crate::theme::system_prefers_light)
     }
 
-    /// Follow a Windows light/dark switch or a Theme change.
+    /// Windows' "Animation effects" (only the real window asks: tests keep
+    /// the default so they don't depend on the machine).
+    fn wants_motion(&self) -> bool {
+        self.hwnd.is_none() || platform::animations_enabled()
+    }
+
+    /// Follow a Windows light/dark or animation-effects switch, or a Theme change.
     fn follow_theme(&mut self, ctx: &egui::Context, now: Instant) {
         if !self.styled || (!self.theme_dirty && now < self.next_theme_check) {
             return;
         }
         self.theme_dirty = false;
         self.next_theme_check = now + THEME_EVERY;
-        if crate::theme::apply_palette(ctx, self.wants_light()) {
+        let palette = crate::theme::apply_palette(ctx, self.wants_light());
+        let motion = crate::theme::apply_motion(ctx, self.wants_motion());
+        self.st.motion = crate::theme::c::motion();
+        if palette || motion {
             ctx.request_repaint();
         }
     }
@@ -361,9 +384,11 @@ impl<'a> OverlayApp<'a> {
                 self.st.snap = *snapshot;
                 self.update_ui_logged(now);
             }
-            UiEvent::Poll(PollEvent::OfferAlertPicker) => {
-                if self.alert_picker.is_none() {
-                    self.alert_picker = Some(AlertPicker::new(&self.st.snap.queues));
+            UiEvent::Poll(PollEvent::OfferAlertPicker(names)) => {
+                // Already answered (an offer can race the answer's save).
+                let asked = util::truthy(self.config().get("alertQueuesAsked"));
+                if self.alert_picker.is_none() && !asked && !names.is_empty() {
+                    self.alert_picker = Some(AlertPicker::new(names));
                 }
             }
             UiEvent::Poll(PollEvent::PickDesk { desks, reply }) => {
@@ -436,7 +461,29 @@ impl<'a> OverlayApp<'a> {
     }
 
     fn tray_toggle(&mut self, now: Instant) {
-        if self.st.visible { self.st.user_hide(now) } else { self.st.user_show(now) }
+        if self.st.visible { self.hide_by_user(now) } else { self.st.user_show(now) }
+    }
+
+    /// Footer, tray or hotkey hide. Settings close at once first (back to
+    /// the compact size): hiding with the panel still open left the overlay
+    /// unmapped with no way to show it again.
+    pub fn hide_by_user(&mut self, now: Instant) {
+        if self.st.in_settings || self.settings.is_some() || self.geom.is_some() {
+            self.close_settings_now();
+        }
+        self.st.user_hide(now);
+    }
+
+    /// Drop the Settings panel without its collapse animation.
+    pub fn close_settings_now(&mut self) {
+        self.st.in_settings = false;
+        self.st.geom_animating = false;
+        self.geom = None;
+        self.settings = None;
+        if let Some(compact) = self.queue_geom {
+            self.set_rect(compact);
+        }
+        self.st.resize_requested = true;
     }
 
     /// Push alpha/mapping to the real window (alpha first, so a show never
@@ -484,7 +531,7 @@ impl<'a> OverlayApp<'a> {
         }
     }
 
-    fn work_area_at(&self, x: i32, y: i32) -> platform::WorkArea {
+    pub fn work_area_at(&self, x: i32, y: i32) -> platform::WorkArea {
         self.svc.platform.work_area(x, y).unwrap_or_else(|| placement::fallback_area(self.svc.platform.screen_size()))
     }
 
@@ -500,7 +547,7 @@ impl<'a> OverlayApp<'a> {
             return;
         }
         let cfg = self.config();
-        let w = (util::cfg_int(&cfg, "overlayWidth", 260) as f32 * self.ppp).round() as i32;
+        let w = (util::overlay_width(&cfg) as f32 * self.ppp).round() as i32;
         let h = ((self.content_height + 2.0) * self.ppp).round() as i32;
         let (current, screen, ppp) = ((self.rect.x, self.rect.y), self.svc.platform.screen_size(), self.ppp);
         let platform = self.svc.platform.clone();
@@ -634,8 +681,7 @@ impl<'a> OverlayApp<'a> {
 
     pub fn snooze(&mut self, minutes: i64) {
         self.snooze_popup = false;
-        let platform = self.svc.platform.clone();
-        self.st.snooze(minutes, Instant::now(), platform.as_ref());
+        self.st.snooze(minutes, Instant::now());
     }
 
     pub fn close(&mut self, ctx: &egui::Context) {
@@ -742,15 +788,16 @@ impl<'a> OverlayApp<'a> {
         let compact = self.queue_geom.unwrap_or(self.rect);
         let area = self.work_area_at(compact.x + compact.w / 2, compact.y + compact.h / 2);
         let target = placement::settings_target(compact, area, self.ppp);
-        if was_hidden {
+        if was_hidden || !self.st.motion {
             self.geom = None;
             self.set_rect(target);
-            let alpha = util::cfg_float(&self.config(), "alpha", 0.93) as f32;
-            self.st.animate_alpha(alpha, false, now);
         } else {
             self.geom = Some(GeomAnim { from: self.rect, to: target, began: now, closing: false });
             self.st.geom_animating = true;
         }
+        // Settings are read, not glanced at: fully opaque whatever the
+        // overlay's transparency (the desktop showed through the text).
+        self.st.animate_alpha(1.0, false, now);
     }
 
     fn build_settings(&self) -> SettingsPanel {
@@ -777,8 +824,18 @@ impl<'a> OverlayApp<'a> {
     pub fn close_settings(&mut self) {
         // Intent, not animation state: a click mid-collapse is not another close.
         self.st.in_settings = false;
+        let now = Instant::now();
+        // Back to the overlay's own transparency (a just-saved one included).
+        if self.st.visible {
+            let alpha = self.st.target_alpha();
+            self.st.animate_alpha(alpha, false, now);
+        }
+        if !self.st.motion {
+            self.close_settings_now();
+            return;
+        }
         let Some(compact) = self.queue_geom else { return };
-        self.geom = Some(GeomAnim { from: self.rect, to: compact, began: Instant::now(), closing: true });
+        self.geom = Some(GeomAnim { from: self.rect, to: compact, began: now, closing: true });
         self.st.geom_animating = true;
     }
 
@@ -869,7 +926,8 @@ impl<'a> OverlayApp<'a> {
     pub fn title_text(&self, ui: &egui::Ui) -> String {
         let cfg = self.config();
         let desk = config::get_str(&cfg, "serviceDeskName", "JIRA").to_owned();
-        let avail = (util::cfg_int(&cfg, "overlayWidth", 260) - 2 - 28 - 30) as f32;
+        // Overlay width less the frame insets, the gear button and a gap.
+        let avail = (util::overlay_width(&cfg) - 30 - 30 - 8) as f32;
         let font = crate::theme::bold(8.0);
         state::fit_title(&desk, avail, |t| crate::widgets::text_size(ui, t, &font).x)
     }

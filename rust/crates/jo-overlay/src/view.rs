@@ -10,11 +10,13 @@ use eframe::egui::{
 
 use crate::app::OverlayApp;
 use crate::hotkey;
+use crate::placement;
+use crate::platform;
 use crate::settings::{AT_RISK_CHOICES, REFRESH_CHOICES};
 use crate::state::{self, Tone};
 use crate::theme::{self, Icon, c};
 use crate::util;
-use crate::widgets::{self, Clickable};
+use crate::widgets::{self, Check, Clickable};
 
 pub fn tone_color(tone: Tone) -> Color32 {
     match tone {
@@ -77,7 +79,7 @@ impl OverlayApp<'_> {
         let bg = ui.interact(full, Id::unique("overlay-background"), Sense::click());
         ui.painter().rect_filled(full, CornerRadius::ZERO, c::bg());
         ui.painter().rect_stroke(full, CornerRadius::ZERO, Stroke::new(1.0, c::border()), StrokeKind::Inside);
-        let inner = Rect::from_min_max(full.min + vec2(15.0, 11.0), full.max - vec2(15.0, 11.0));
+        let inner = Rect::from_min_max(full.min + vec2(14.0, 10.0), full.max - vec2(14.0, 10.0));
         let mut actions = Actions { drag_press: bg.is_pointer_button_down_on(), ..Default::default() };
         if bg.double_clicked() {
             actions.snap_nearest = true;
@@ -134,7 +136,7 @@ impl OverlayApp<'_> {
             self.snooze_cycle();
         }
         if a.hide {
-            self.st.user_hide(now);
+            self.hide_by_user(now);
         }
         if a.check_updates {
             self.check_updates(true);
@@ -162,7 +164,7 @@ impl OverlayApp<'_> {
     fn header(&mut self, ui: &mut Ui, a: &mut Actions) {
         let width = ui.available_width();
         let title_font = theme::bold(8.0);
-        let gear_font = if self.has_icon_font { theme::icon_font(11.0) } else { theme::regular(11.0) };
+        let gear_font = if self.has_icon_font { theme::icon_font(10.5) } else { theme::regular(11.0) };
         let icon = if self.st.in_settings { Icon::Close } else { Icon::Settings };
         let gear = Clickable {
             text: icon.glyph(self.has_icon_font),
@@ -171,8 +173,9 @@ impl OverlayApp<'_> {
             hover_color: c::fg_bright(),
             bg: None,
             hover_bg: Some(c::chip()),
-            pad: vec2(6.0, 2.0),
+            pad: vec2(6.0, 4.0),
             label: Some("Settings"),
+            min_size: vec2(28.0, 26.0),
         };
         let gear_size = gear.size(ui);
         let title = self.title_text(ui);
@@ -185,14 +188,15 @@ impl OverlayApp<'_> {
         if header.double_clicked() {
             a.snap_nearest = true;
         }
-        let gear_rect = Rect::from_min_size(pos2(row.right() - gear_size.x, row.top()), gear_size);
+        let gear_rect = Rect::from_min_size(pos2(row.right() - gear_size.x + 4.0, row.top()), gear_size);
         let gear_resp = gear.show_at(ui, gear_rect, Id::unique("gear")).on_hover_text("Settings");
         if gear_resp.clicked() {
             a.settings = true;
         }
         let title_rect = Rect::from_min_size(pos2(row.left(), row.center().y - title_size.y / 2.0), title_size);
         let title_resp = ui.interact(title_rect, Id::unique("title"), Sense::click());
-        let color = if title_resp.hovered() { c::accent_hi() } else { c::accent() };
+        let t = widgets::hover_t(ui, &title_resp);
+        let color = theme::lerp(c::accent(), c::accent_hi(), t);
         ui.painter().text(title_rect.left_center(), Align2::LEFT_CENTER, &title, title_font, color);
         widgets::describe(&title_resp, Role::Button, "Open service desk in Jira");
         let title_resp = title_resp.on_hover_text("Open service desk in Jira");
@@ -209,9 +213,15 @@ impl OverlayApp<'_> {
     fn compact(&mut self, ui: &mut Ui, a: &mut Actions, now: Instant) {
         let width = ui.available_width();
         let cfg = self.config();
-        let overlay_width = util::cfg_int(&cfg, "overlayWidth", 260);
+        let overlay_width = util::overlay_width(&cfg);
         if let Some(err) = self.st.body_error.clone() {
-            let rect = centered_text(ui, &err, theme::regular(8.0), c::alert(), 0.0);
+            // The rows are gone: so are their popups (a preview left open
+            // here never closed, as nothing was hovered any more).
+            self.close_preview();
+            self.st.tooltip_open = false;
+            let font = theme::regular(8.0);
+            let shown = widgets::elided(ui, &err, &font, width);
+            let rect = centered_text(ui, &shown, font, c::alert(), 4.0);
             let resp = ui.interact(rect, Id::unique("error-label"), Sense::click());
             widgets::describe(&resp, Role::Label, &err);
             if resp.is_pointer_button_down_on() {
@@ -229,53 +239,59 @@ impl OverlayApp<'_> {
             let mut alert_hovered = false;
             let mut plain_hovered: Option<(String, String)> = None;
             let rows = self.st.rows.clone();
+            let radius = CornerRadius::same(theme::R_BUTTON);
             for row in &rows {
-                ui.add_space(1.0);
                 let name_font = theme::regular(9.0);
                 let chip_font = theme::bold(8.0);
                 let label = state::row_label(&row.name, overlay_width);
                 let text_h = widgets::text_size(ui, &label, &name_font).y;
-                let (rect, resp) = ui.allocate_exact_size(vec2(width, text_h + 6.0), Sense::click());
-                ui.add_space(1.0);
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, text_h + 8.0), Sense::click());
+                ui.add_space(2.0);
                 let hovered = resp.hovered();
-                let fill = match self.st.flash_t(&row.name, now) {
-                    Some(t) => Some(theme::lerp(c::flash(), c::bg(), t)),
-                    None => hovered.then_some(c::hover()),
-                };
-                if let Some(fill) = fill {
-                    ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+                let hover = widgets::hover_t(ui, &resp);
+                let p = ui.painter();
+                if hover > 0.0 {
+                    p.rect_filled(rect, radius, theme::alpha(c::hover(), hover));
                 }
-                let name_color = if row.is_alert { c::info() } else { c::fg() };
-                ui.painter().text(
-                    pos2(rect.left() + 4.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    &label,
-                    name_font,
-                    name_color,
-                );
-                let (chip_fg, chip_bg, dot) = match (row.is_alert, row.count > 0) {
-                    (true, true) => (c::white(), c::accent(), true),
-                    (true, false) => (c::fg_dim(), c::badge(), false),
-                    (false, true) => (c::fg_bright(), c::badge(), false),
-                    (false, false) => (c::fg_dim(), c::badge(), false),
+                // A changed count: a soft accent wash easing away.
+                let flash = self.st.flash_t(&row.name, now).map(|t| 1.0 - theme::ease_out(t));
+                if let Some(k) = flash {
+                    p.rect_filled(rect, radius, theme::alpha(c::flash(), k));
+                }
+                let live_alert = row.is_alert && row.count > 0;
+                if live_alert {
+                    // Tickets waiting: an accent bar, pulsing for a few
+                    // seconds when new ones arrive.
+                    let swell = self.st.pulse_t(&row.name, now).map_or(0.0, |t| theme::pulse(t, 3.0));
+                    if swell > 0.0 {
+                        p.rect_filled(rect, radius, theme::alpha(c::accent(), 0.16 * swell));
+                    }
+                    let bar = Rect::from_min_size(
+                        pos2(rect.left() + 1.0, rect.top() + 4.0),
+                        vec2(3.0 + 1.5 * swell, rect.height() - 8.0),
+                    );
+                    p.rect_filled(bar, CornerRadius::same(2), c::accent());
+                }
+                let base = if row.is_alert { c::info() } else { c::fg() };
+                let name_color = theme::lerp(base, c::fg_bright(), hover * 0.6);
+                p.text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, &label, name_font, name_color);
+                let (chip_fg, chip_bg) = match (row.is_alert, row.count > 0) {
+                    (true, true) => (c::white(), c::accent()),
+                    (false, true) => (c::fg_bright(), c::badge()),
+                    (_, false) => (c::fg_dim(), c::badge()),
                 };
                 let count = row.count.to_string();
-                let chip_size = widgets::text_size(ui, &count, &chip_font) + vec2(16.0, 2.0);
+                let chip_size = (widgets::text_size(ui, &count, &chip_font) + vec2(14.0, 4.0)).max(vec2(26.0, 0.0));
                 let chip = Rect::from_min_size(
                     pos2(rect.right() - 4.0 - chip_size.x, rect.center().y - chip_size.y / 2.0),
                     chip_size,
                 );
-                ui.painter().rect_filled(chip, CornerRadius::same(3), chip_bg);
-                ui.painter().text(chip.center(), Align2::CENTER_CENTER, &count, chip_font, chip_fg);
-                if dot {
-                    ui.painter().text(
-                        pos2(chip.left() - 5.0, rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        "●",
-                        theme::regular(8.0),
-                        c::info(),
-                    );
+                p.rect_filled(chip, CornerRadius::same(theme::R_CHIP), chip_bg);
+                if let Some(k) = flash {
+                    let ring = Stroke::new(1.5, theme::alpha(c::accent_hi(), k));
+                    p.rect_stroke(chip, CornerRadius::same(theme::R_CHIP), ring, StrokeKind::Outside);
                 }
+                p.text(chip.center(), Align2::CENTER_CENTER, &count, chip_font, chip_fg);
                 widgets::describe(&resp, Role::Button, &format!("{} {count}", row.name));
                 if resp.is_pointer_button_down_on() {
                     a.drag_press = true;
@@ -293,16 +309,17 @@ impl OverlayApp<'_> {
             self.preview_hover(ui.ctx(), plain_hovered, now);
         }
 
-        widgets::divider(ui, 8.0, 4.0);
+        widgets::divider(ui, 6.0, 4.0);
         // Completed today / SLA, opening the same JQL in Jira.
         let done_font = theme::regular(9.0);
         let sla_font = theme::bold(8.0);
-        let done_h = widgets::text_size(ui, &self.st.done_text, &done_font).y + 4.0;
+        let done_h = widgets::text_size(ui, &self.st.done_text, &done_font).y + 8.0;
         let (rect, resp) = ui.allocate_exact_size(vec2(width, done_h), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, c::done_hover());
+        let hover = widgets::hover_t(ui, &resp);
+        if hover > 0.0 {
+            ui.painter().rect_filled(rect, CornerRadius::same(theme::R_BUTTON), theme::alpha(c::done_hover(), hover));
         }
-        let mut right = rect.right() - 2.0;
+        let mut right = rect.right() - 6.0;
         if let Some((text, tone)) = &self.st.sla {
             let drawn = ui.painter().text(
                 pos2(right, rect.center().y),
@@ -311,19 +328,19 @@ impl OverlayApp<'_> {
                 sla_font.clone(),
                 tone_color(*tone),
             );
-            right = drawn.left() - 8.0;
+            right = drawn.left() - 10.0;
         }
         let mut risk_rect = None;
         if let Some(risk) = &self.st.at_risk {
             let size = widgets::text_size(ui, risk, &sla_font);
             let r = Rect::from_min_size(pos2(right - size.x, rect.center().y - size.y / 2.0), size);
-            right = r.left() - 8.0;
+            right = r.left() - 10.0;
             risk_rect = Some((r, risk.clone()));
         }
         // The long label when it fits beside everything else, else the short one.
         let full_w = widgets::text_size(ui, &self.st.done_text, &done_font).x;
-        let done = if rect.left() + 2.0 + full_w <= right { &self.st.done_text } else { &self.st.done_short };
-        ui.painter().text(pos2(rect.left() + 2.0, rect.center().y), Align2::LEFT_CENTER, done, done_font, c::ok());
+        let done = if rect.left() + 6.0 + full_w <= right { &self.st.done_text } else { &self.st.done_short };
+        ui.painter().text(pos2(rect.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, done, done_font, c::ok());
         widgets::describe(&resp, Role::Button, &self.st.done_text);
         let tip = match &self.st.sla_trend {
             Some(trend) => format!("Open completed tickets in Jira\nSLA over the last working days: {trend}"),
@@ -338,8 +355,16 @@ impl OverlayApp<'_> {
         }
         if let Some((r, risk)) = risk_rect {
             // Drawn after the row so it sits on top and takes the click.
-            let risk_resp = ui.interact(r.expand(2.0), Id::unique("at-risk"), Sense::click());
-            let colour = if risk_resp.hovered() { c::fg_bright() } else { c::warn() };
+            let risk_resp = ui.interact(r.expand(3.0), Id::unique("at-risk"), Sense::click());
+            let hover = widgets::hover_t(ui, &risk_resp);
+            let pill = r.expand2(vec2(5.0, 2.0));
+            // A gentle attention pulse only when the label first appears.
+            let swell = self.st.risk_pulse_t(now).map_or(0.0, |t| theme::pulse(t, 2.0));
+            let wash = (0.22 * swell).max(0.16 * hover);
+            if wash > 0.0 {
+                ui.painter().rect_filled(pill, CornerRadius::same(theme::R_CHIP), theme::alpha(c::warn(), wash));
+            }
+            let colour = theme::lerp(c::warn(), c::fg_bright(), hover * 0.7);
             ui.painter().text(r.left_center(), Align2::LEFT_CENTER, &risk, sla_font, colour);
             widgets::describe(&risk_resp, Role::Button, &risk);
             let risk_resp = risk_resp.on_hover_text("Open the tickets whose SLA is about to breach in Jira");
@@ -350,19 +375,42 @@ impl OverlayApp<'_> {
                 a.open_at_risk = true;
             }
         }
-        widgets::divider(ui, 6.0, 4.0);
+        widgets::divider(ui, 4.0, 4.0);
         self.footer(ui, a);
     }
 
-    /// Hovering an alert queue row opens the ticket popup; leaving it for
-    /// somewhere outside the overlay closes it.
+    /// Hovering an alert queue row opens the ticket popup; it closes once
+    /// the pointer leaves both the overlay and the popup (gap included).
+    /// Judged from the real cursor: egui's own hover position is empty
+    /// whenever the pointer is over the popup window, which used to close
+    /// it under the pointer and reopen it, over and over.
     fn alert_hover(&mut self, ui: &Ui, hovered: bool) {
         if hovered && !self.alert_row_hovered && !self.st.tooltip_open && !self.st.snap.new_issues.is_empty() {
             self.st.tooltip_open = true;
+            self.popup_pointer_inside = true;
             self.close_preview();
         }
-        if !hovered && self.alert_row_hovered && ui.ctx().input(|i| i.pointer.hover_pos()).is_none() {
-            self.st.tooltip_open = false;
+        if self.st.tooltip_open && !hovered {
+            match (self.hwnd, platform::cursor_pos()) {
+                (Some(_), Some(cursor)) => {
+                    let mut rects = vec![self.rect];
+                    if let Some((x, y, w, h)) = self.popup_hwnd.and_then(platform::window_rect) {
+                        rects.push(placement::Rect { x, y, w, h });
+                    }
+                    let margin = (8.0 * self.ppp).round() as i32;
+                    let inside = placement::near_any(cursor, &rects, margin);
+                    if self.popup_pointer_inside && !inside {
+                        self.st.tooltip_open = false;
+                    }
+                    self.popup_pointer_inside = inside;
+                }
+                // Headless (tests): leaving the row for outside the overlay.
+                _ => {
+                    if self.alert_row_hovered && ui.ctx().input(|i| i.pointer.hover_pos()).is_none() {
+                        self.st.tooltip_open = false;
+                    }
+                }
+            }
         }
         self.alert_row_hovered = hovered;
     }
@@ -415,11 +463,12 @@ impl OverlayApp<'_> {
         self.preview_dwell = None;
         self.preview_size = None;
         self.preview_hwnd = None;
+        self.preview_since = None;
     }
 
     fn footer(&mut self, ui: &mut Ui, a: &mut Actions) {
         let width = ui.available_width();
-        let font = if self.has_icon_font { theme::icon_font(11.0) } else { theme::regular(11.0) };
+        let font = if self.has_icon_font { theme::icon_font(10.5) } else { theme::regular(11.0) };
         let snoozed = self.now_snoozed();
         let buttons = [
             (Icon::Refresh, "Refresh now", c::fg_dim(), c::fg_bright()),
@@ -427,30 +476,26 @@ impl OverlayApp<'_> {
             (Icon::Hide, "Hide until new tickets arrive", c::fg_dim(), c::fg_bright()),
             (Icon::Close, "Quit", c::fg_dim(), c::alert()),
         ];
-        let sizes: Vec<Vec2> = buttons
-            .iter()
-            .map(|(icon, ..)| {
-                Clickable::new(icon.glyph(self.has_icon_font), font.clone(), c::fg_dim()).size(ui) + vec2(14.0, 6.0)
-            })
-            .collect();
+        let button = |icon: Icon, tip: &'static str, color, hover| Clickable {
+            text: icon.glyph(self.has_icon_font),
+            font: font.clone(),
+            color,
+            hover_color: hover,
+            bg: None,
+            hover_bg: Some(c::chip()),
+            pad: vec2(6.0, 4.0),
+            label: Some(tip),
+            min_size: vec2(28.0, 28.0),
+        };
+        let sizes: Vec<Vec2> = buttons.iter().map(|(icon, tip, c, h)| button(*icon, tip, *c, *h).size(ui)).collect();
         let height = sizes.iter().map(|s| s.y).fold(0.0, f32::max);
         let (row, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-        let mut x = row.left();
+        let mut x = row.left() - 4.0;
         for ((icon, tip, color, hover), size) in buttons.into_iter().zip(sizes) {
-            let rect = Rect::from_min_size(pos2(x, row.top()), size);
+            let rect = Rect::from_min_size(pos2(x, row.center().y - size.y / 2.0), size);
             x += size.x + 2.0;
-            let resp = Clickable {
-                text: icon.glyph(self.has_icon_font),
-                font: font.clone(),
-                color,
-                hover_color: hover,
-                bg: None,
-                hover_bg: Some(c::chip()),
-                pad: vec2(7.0, 3.0),
-                label: Some(tip),
-            }
-            .show_at(ui, rect, Id::unique(("footer", tip)))
-            .on_hover_text(tip);
+            let resp =
+                button(icon, tip, color, hover).show_at(ui, rect, Id::unique(("footer", tip))).on_hover_text(tip);
             if icon == Icon::Snooze {
                 self.snooze_anchor = rect;
             }
@@ -464,16 +509,24 @@ impl OverlayApp<'_> {
                 }
             }
         }
+        // The status gets the space the buttons leave, cut to fit (a long
+        // "Alert queue not found: …" ran under the buttons).
         let (text, tone) = &self.st.status;
+        let status_font = theme::regular(7.5);
+        let avail = (row.right() - x - 6.0).max(0.0);
+        let shown = widgets::elided(ui, text, &status_font, avail);
         let status = ui.painter().text(
             pos2(row.right(), row.center().y),
             Align2::RIGHT_CENTER,
-            text,
-            theme::regular(7.0),
+            &shown,
+            status_font,
             tone_color(*tone),
         );
         let resp = ui.interact(status, Id::unique("status-line"), Sense::hover());
         widgets::describe(&resp, Role::Label, text);
+        if shown != *text {
+            resp.on_hover_text(text.as_str());
+        }
     }
 
     fn settings_view(&mut self, ui: &mut Ui, a: &mut Actions) {
@@ -488,7 +541,9 @@ impl OverlayApp<'_> {
             .max_height((avail - footer_h).max(40.0))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                // Clear of the (floating) scroll bar.
+                ui.set_max_width(ui.available_width() - 10.0);
                 let f = &mut panel.form;
                 let dim8 = |ui: &mut Ui, text: &str| widgets::label(ui, text, theme::regular(8.0), c::fg_dim());
                 let fg8 = |ui: &mut Ui, text: &str| widgets::label(ui, text, theme::regular(8.0), c::fg());
@@ -497,13 +552,13 @@ impl OverlayApp<'_> {
                 dim8(ui, "Queue counts update live every 5 s.  This controls how often\nSLA % and Completed Today refresh (heavier queries).");
                 ui.horizontal(|ui| {
                     for (secs, label) in REFRESH_CHOICES {
-                        ui.radio_value(&mut f.refresh, secs, label);
+                        widgets::radio_value(ui, &mut f.refresh, secs, label);
                     }
                 });
 
                 widgets::section(ui, "Alerts");
-                ui.checkbox(&mut f.notifications, "Desktop notification");
-                ui.checkbox(&mut f.sound, "Sound alert");
+                ui.add(Check::new(&mut f.notifications, "Desktop notification"));
+                ui.add(Check::new(&mut f.sound, "Sound alert"));
                 fg8(ui, "Show / hide hotkey:");
                 ui.horizontal(|ui| {
                     let mut choices: Vec<String> = hotkey::CHOICES.iter().map(|c| (*c).to_owned()).collect();
@@ -526,7 +581,7 @@ impl OverlayApp<'_> {
                     // hand-edited 0.93) must survive an untouched save.
                     ui.label("Transparency");
                     let mut alpha = f.alpha;
-                    let slider = egui::Slider::new(&mut alpha, 0.3..=1.0)
+                    let slider = egui::Slider::new(&mut alpha, util::ALPHA_RANGE)
                         .step_by(0.05)
                         .fixed_decimals(2)
                         .clamping(egui::SliderClamping::Never);
@@ -536,17 +591,18 @@ impl OverlayApp<'_> {
                     ui.end_row();
                     ui.label("Width");
                     let mut width = f.width;
-                    let slider = egui::Slider::new(&mut width, 200..=420).step_by(10.0).clamping(egui::SliderClamping::Never);
+                    let slider =
+                        egui::Slider::new(&mut width, util::WIDTH_SLIDER).step_by(10.0).clamping(egui::SliderClamping::Never);
                     if ui.add(slider).changed() {
                         f.width = width;
                     }
                     ui.end_row();
                 });
-                ui.checkbox(&mut f.always_visible, "Always show (dashboard mode)");
+                ui.add(Check::new(&mut f.always_visible, "Always show (dashboard mode)"));
                 ui.horizontal(|ui| {
                     widgets::label(ui, "Theme", theme::regular(9.0), c::fg());
                     for choice in theme::THEME_CHOICES {
-                        ui.radio_value(&mut f.theme, choice.to_owned(), choice);
+                        widgets::radio_value(ui, &mut f.theme, choice.to_owned(), choice);
                     }
                 });
 
@@ -568,23 +624,23 @@ impl OverlayApp<'_> {
                     widgets::section(ui, "Queues to show");
                     for i in 0..f.queue_names.len() {
                         let name = f.queue_names[i].clone();
-                        ui.push_id(("show", i), |ui| ui.checkbox(&mut f.show[i], name));
+                        ui.push_id(("show", i), |ui| ui.add(Check::new(&mut f.show[i], name)));
                     }
                 }
                 widgets::section(ui, "Tray badge shows");
                 for i in 0..f.queue_names.len() {
                     let name = f.queue_names[i].clone();
-                    ui.push_id(("tray", i), |ui| ui.radio_value(&mut f.tray_badge, name.clone(), name));
+                    ui.push_id(("tray", i), |ui| widgets::radio_value(ui, &mut f.tray_badge, name.clone(), name));
                 }
                 widgets::section(ui, "Alert queues (trigger overlay + notifications)");
                 for i in 0..f.queue_names.len() {
                     let name = f.queue_names[i].clone();
-                    ui.push_id(("alert", i), |ui| ui.checkbox(&mut f.alerts[i], name));
+                    ui.push_id(("alert", i), |ui| ui.add(Check::new(&mut f.alerts[i], name)));
                 }
 
                 widgets::section(ui, "SLA & completed today");
-                ui.checkbox(&mut f.sla_enabled, "Show SLA compliance");
-                ui.checkbox(&mut f.weekends_off, "We don't work weekends (Sat/Sun show Friday)");
+                ui.add(Check::new(&mut f.sla_enabled, "Show SLA compliance"));
+                ui.add(Check::new(&mut f.weekends_off, "We don't work weekends (Sat/Sun show Friday)"));
                 widgets::label(ui, "SLA field names (comma-separated; any breach counts):", theme::regular(9.0), c::fg());
                 ui.add_enabled(f.sla_enabled, egui::TextEdit::singleline(&mut f.sla_field).desired_width(f32::INFINITY));
                 dim8(ui, "Plenty of teams have SLAs and don't track them.\nTurn this off and the overlay stops asking Jira about them entirely.");
@@ -594,15 +650,15 @@ impl OverlayApp<'_> {
                 ui.add_enabled_ui(f.sla_enabled, |ui| {
                     ui.horizontal(|ui| {
                         for (minutes, label) in AT_RISK_CHOICES {
-                            ui.radio_value(&mut f.at_risk_minutes, minutes, label);
+                            widgets::radio_value(ui, &mut f.at_risk_minutes, minutes, label);
                         }
                     });
                     let can_toast = f.at_risk_minutes > 0;
-                    ui.add_enabled(can_toast, egui::Checkbox::new(&mut f.at_risk_toast, "Notify when a ticket becomes at risk"));
+                    ui.add_enabled(can_toast, Check::new(&mut f.at_risk_toast, "Notify when a ticket becomes at risk"));
                 });
 
                 widgets::section(ui, "System");
-                ui.checkbox(&mut f.check_updates, "Check for application updates");
+                ui.add(Check::new(&mut f.check_updates, "Check for application updates"));
                 dim8(ui, "Updates notify only. Installation requires user/IT approval.");
                 dim8(ui, &update_status);
                 if ui.button("Check for updates").clicked() {
@@ -611,7 +667,7 @@ impl OverlayApp<'_> {
                 if ui.add_enabled(can_open, egui::Button::new("Open update download")).clicked() {
                     a.open_download = true;
                 }
-                ui.checkbox(&mut f.startup, "Run on Windows startup");
+                ui.add(Check::new(&mut f.startup, "Run on Windows startup"));
                 dim8(ui, &format!("Jira Overlay {}", jo_core::VERSION));
                 if let Some((healthy, message)) = &panel.recovery {
                     widgets::label(ui, message, theme::regular(8.0), if *healthy { c::fg_dim() } else { c::warn() });
@@ -675,29 +731,69 @@ impl OverlayApp<'_> {
 }
 
 /// The learner's 7/30-day accuracy, overall and per suggested route, with
-/// drift warnings and the routes it currently forces to review.
+/// drift warnings and the routes it currently forces to review. A fixed
+/// grid: the route column takes what the numbers leave (long names end in
+/// an ellipsis, full name on hover); the numbers are right-aligned and never
+/// wrap.
 fn accuracy_table(ui: &mut Ui, view: &crate::learner::AccuracyView) {
     use crate::learner::cell_text;
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     let small = theme::regular(8.0);
-    egui::Grid::new("learner-accuracy").num_columns(3).spacing(vec2(14.0, 2.0)).show(ui, |ui| {
-        for head in ["Accuracy", "7 days", "30 days"] {
-            widgets::label(ui, head, theme::bold(8.0), c::fg_dim());
+    let head = theme::bold(8.0);
+    let mut rows: Vec<(String, [String; 2], bool)> =
+        vec![("Overall".to_owned(), [cell_text(&view.overall[0]), cell_text(&view.overall[1])], true)];
+    rows.extend(
+        view.routes.iter().map(|(route, cells)| (route.clone(), [cell_text(&cells[0]), cell_text(&cells[1])], false)),
+    );
+    let width = ui.available_width();
+    let gap = 12.0;
+    let num_w = rows
+        .iter()
+        .flat_map(|(_, cells, _)| cells.iter())
+        .map(|t| widgets::text_size(ui, t, &head).x)
+        .chain(["7 days", "30 days"].iter().map(|t| widgets::text_size(ui, t, &head).x))
+        .fold(0.0, f32::max)
+        + 2.0;
+    let route_w = (width - 2.0 * (num_w + gap) - 8.0).max(60.0);
+    let line_h = widgets::text_size(ui, "Ag", &small).y + 6.0;
+    let cols = |rect: Rect| {
+        let first = rect.left() + 4.0 + route_w + gap + num_w;
+        [first, first + gap + num_w]
+    };
+
+    // Header.
+    let (rect, _) = ui.allocate_exact_size(vec2(width, line_h), Sense::hover());
+    let p = ui.painter();
+    p.text(pos2(rect.left() + 4.0, rect.center().y), Align2::LEFT_CENTER, "Accuracy", head.clone(), c::fg_dim());
+    for (x, label) in cols(rect).into_iter().zip(["7 days", "30 days"]) {
+        p.text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, label, head.clone(), c::fg_dim());
+    }
+    let header = ui.interact(rect, ui.scope_id().with("accuracy-head"), Sense::hover());
+    widgets::describe(&header, Role::Label, "Accuracy · 7 days · 30 days");
+    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, c::divider()));
+
+    for (i, (route, cells, overall)) in rows.iter().enumerate() {
+        let (rect, _) = ui.allocate_exact_size(vec2(width, line_h), Sense::hover());
+        let p = ui.painter();
+        if i % 2 == 1 {
+            p.rect_filled(rect, CornerRadius::same(theme::R_CHIP), theme::alpha(c::input(), 0.7));
         }
-        ui.end_row();
-        widgets::label(ui, "Overall", theme::bold(8.0), c::fg_bright());
-        for cell in &view.overall {
-            widgets::label(ui, &cell_text(cell), small.clone(), c::fg_bright());
+        let (font, colour) = if *overall { (head.clone(), c::fg_bright()) } else { (small.clone(), c::fg()) };
+        let shown = widgets::elided(ui, route, &font, route_w);
+        let route_rect = Rect::from_min_size(rect.min, vec2(route_w + 4.0, rect.height()));
+        p.text(pos2(rect.left() + 4.0, rect.center().y), Align2::LEFT_CENTER, &shown, font.clone(), colour);
+        let cell = ui.interact(route_rect, ui.scope_id().with(("accuracy-route", i)), Sense::hover());
+        widgets::describe(&cell, Role::Label, route);
+        if shown != *route {
+            cell.on_hover_text(route.as_str());
         }
-        ui.end_row();
-        for (route, cells) in &view.routes {
-            widgets::label(ui, route, small.clone(), c::fg());
-            for cell in cells {
-                widgets::label(ui, &cell_text(cell), small.clone(), c::fg());
-            }
-            ui.end_row();
+        for (j, (x, text)) in cols(rect).into_iter().zip(cells.iter()).enumerate() {
+            let drawn = ui.painter().text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, text, font.clone(), colour);
+            let cell = ui.interact(drawn, ui.scope_id().with(("accuracy-cell", i, j)), Sense::hover());
+            widgets::describe(&cell, Role::Label, text);
         }
-    });
+    }
+    ui.add_space(4.0);
     widgets::label(ui, "Per route: how often a suggestion of that route was right.", small.clone(), c::fg_dim());
     for warning in &view.warnings {
         widgets::label(ui, &format!("⚠\u{FE0E} {warning}"), small.clone(), c::warn());
