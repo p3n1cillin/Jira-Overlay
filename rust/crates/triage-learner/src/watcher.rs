@@ -12,7 +12,7 @@ use std::path::Path;
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use indexmap::{IndexMap, IndexSet};
 use jo_core::config;
-use jo_core::jql::{path_segment, quote, safe_project_key};
+use jo_core::jql::{path_segment, quote_list, safe_project_key};
 use jo_core::lifecycle::now_epoch;
 use jo_core::stop::Stop;
 use jo_jira::{Jira, Transport};
@@ -28,7 +28,7 @@ use crate::discovery::{self, Labels, as_label_map, as_name_list, json_objects};
 use crate::files::{Paths, append_jsonl, load_history, log_error, write_json};
 use crate::issue::{Details, Move, Transition, project_moves, transitions};
 use crate::metrics::{MetricsCache, checkpoint_path};
-use crate::pyfmt::{dict_repr, list_repr, pct, prefix, py_str, truthy};
+use crate::pyfmt::{dict_repr, list_repr, pct, prefix, py_str, text, truthy};
 use crate::support::{Counts, wilson_lower};
 
 pub const FAST_POLL_SECONDS: f64 = 12.0;
@@ -118,14 +118,6 @@ fn int_of(v: Option<&Value>) -> i64 {
 fn bump_int(map: &mut Map<String, Value>, key: &str, by: i64) {
     let n = int_of(map.get(key)) + by;
     map.insert(key.to_owned(), json!(n));
-}
-
-/// `str(value or "")`.
-fn text(v: Option<&Value>) -> String {
-    match v {
-        Some(v) if triage_engine::text::truthy(v) => py_str(v),
-        _ => String::new(),
-    }
 }
 
 fn io_err(e: impl std::fmt::Display) -> String {
@@ -220,7 +212,6 @@ impl Watcher {
                 .into_iter()
                 .filter(|p| safe_project_key(p))
                 .collect(),
-            project: project.clone(),
         };
         let dests = as_name_list(cfg.get("triageStatuses"));
         let mut resolved: BTreeSet<String> = as_name_list(cfg.get("resolvedStatuses")).into_iter().collect();
@@ -463,7 +454,7 @@ impl Watcher {
         }
         self.state.insert("model".into(), self.learner.model.to_value());
         self.state.insert("routeSafety".into(), Value::Object(self.learner.route_safety.clone()));
-        write_json(&self.paths.state, &Value::Object(self.state.clone()), false).map_err(io_err)?;
+        write_json(&self.paths.state, &self.state, false).map_err(io_err)?;
         if let Err(e) = crate::storage::daily_backup(&self.paths.state, &self.paths.history, &self.paths.log) {
             self.log_error(&format!("Recovery backup failed: {e}"));
         }
@@ -493,7 +484,7 @@ impl Watcher {
             use std::io::Read;
             fs::File::open(&log)?.take(prefix_size).read_to_end(&mut prefix)?;
         }
-        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&prefix));
+        let digest = crate::storage::sha256_hex(&prefix);
         let checkpoint = json!({"metrics": metrics, "pending": self.metrics.pending_json(),
                                 "prefixSize": prefix_size, "prefixHash": digest});
         write_json(&checkpoint_path(&log), &checkpoint, false)?;
@@ -584,9 +575,8 @@ impl Watcher {
     fn learn(&mut self, dest: &str, det: &Details, clone_projects: &[String], weight: f64) {
         let toks = self.features(&det.text(), &det.request_type);
         let title = tokenize(&det.summary);
-        let tuning = self.tuning.clone();
         self.learner.learn(
-            &tuning,
+            &self.tuning,
             dest,
             &toks,
             &det.request_type,
@@ -632,7 +622,7 @@ impl Watcher {
         let reads_before = self.jira.incomplete_reads();
         let base_count = int_of(self.state.get("backfillCount"));
         let mut cutoff = (self.jira_now() - Duration::days(BACKFILL_DAYS)).format("%Y-%m-%d").to_string();
-        let dest_list = self.dests.iter().map(|d| quote(d)).collect::<Vec<_>>().join(", ");
+        let dest_list = quote_list(&self.dests);
         let jql = format!(
             "project = {} AND status CHANGED TO ({dest_list}) AFTER -{BACKFILL_DAYS}d ORDER BY updated DESC",
             self.project
@@ -688,7 +678,7 @@ impl Watcher {
             self.state.insert("processStart".into(), json!(cutoff));
         }
         // Phase 2: resolved inside the intake project, never handed off.
-        let resolved_list = self.resolved.iter().map(|s| quote(s)).collect::<Vec<_>>().join(", ");
+        let resolved_list = quote_list(&self.resolved);
         let jql2 = format!(
             "project = {} AND status CHANGED TO ({resolved_list}) AFTER -{BACKFILL_DAYS}d ORDER BY updated DESC",
             self.project
@@ -862,8 +852,7 @@ impl Watcher {
                 let det = self.issue_details(issue);
                 let toks = self.features(&det.text(), &det.request_type);
                 let title = tokenize(&det.summary);
-                let tuning = self.tuning.clone();
-                let p = self.learner.predict_ex(&tuning, &toks, &det.request_type, &det.reporter, Some(&title));
+                let p = self.learner.predict_ex(&self.tuning, &toks, &det.request_type, &det.reporter, Some(&title));
                 let entry = json!({"dest": p.dest, "conf": p.conf, "plan": p.note, "second": p.second,
                     "secondConf": p.second_conf, "review": p.review, "source": p.source, "why": p.why,
                     "requestType": det.request_type, "intakeFeatures": det.intake_features(),
@@ -884,8 +873,7 @@ impl Watcher {
         }
         // Tickets still queued at intake can't have been moved.
         self.intake_keys = intake_keys;
-        let predicted = self.state["predicted"].as_object().cloned().unwrap_or_default();
-        self.write_suggestions(&predicted)?;
+        self.publish_predicted()?;
         if changed {
             self.save_state(true)?;
         }
@@ -901,7 +889,7 @@ impl Watcher {
         obj_entry(&mut self.state, "predicted", || json!({}));
         let mut seen = self.seen();
         obj_entry(&mut self.state, "stats", || json!({"predictions": 0, "correct": 0}));
-        let dest_list = self.dests.iter().map(|d| quote(d)).collect::<Vec<_>>().join(", ");
+        let dest_list = quote_list(&self.dests);
         let mut skipped = 0_u64;
         let issues = if self.dests.is_empty() {
             Vec::new()
@@ -934,7 +922,7 @@ impl Watcher {
                 skipped += 1;
             }
         }
-        let resolved_list = self.resolved.iter().map(|s| quote(s)).collect::<Vec<_>>().join(", ");
+        let resolved_list = quote_list(&self.resolved);
         let label = self.labels.resolved_label.clone();
         let issues = self.jira.search(
             &format!("project = {} AND status CHANGED TO ({resolved_list}) AFTER {since}", self.project),
@@ -973,14 +961,14 @@ impl Watcher {
         let keep = seen.len().saturating_sub(SEEN_CAP);
         self.state.insert("seenTransitions".into(), json!(seen.iter().skip(keep).collect::<Vec<_>>()));
         let cutoff = (self.jira_now() - Duration::days(30)).format("%Y-%m-%d").to_string();
-        let predicted: Map<String, Value> = self.state["predicted"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(_, v)| v.get("at").and_then(Value::as_str).unwrap_or("9999") >= cutoff.as_str())
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        self.state.insert("predicted".into(), Value::Object(predicted.clone()));
+        match self.state.get_mut("predicted") {
+            Some(Value::Object(predicted)) => {
+                predicted.retain(|_, v| v.get("at").and_then(Value::as_str).unwrap_or("9999") >= cutoff.as_str());
+            }
+            _ => {
+                self.state.insert("predicted".into(), json!({}));
+            }
+        }
         let complete = self.jira.incomplete_reads() == reads_before;
         self.state.insert("pollIncomplete".into(), json!(!complete));
         if complete {
@@ -989,7 +977,7 @@ impl Watcher {
             self.state.insert("lastSuccessfulPoll".into(), json!(poll_started));
         }
         self.save_state(false)?;
-        self.write_suggestions(&predicted)?;
+        self.publish_predicted()?;
         self.write_report()
     }
 
@@ -1355,15 +1343,31 @@ impl Watcher {
         label
     }
 
+    /// [`Self::write_suggestions`] for `state["predicted"]`.
+    fn publish_predicted(&mut self) -> Result<(), String> {
+        let cutoff = self.suggestion_cutoff();
+        let empty = Map::new();
+        let predicted = self.state.get("predicted").and_then(Value::as_object).unwrap_or(&empty);
+        self.publish_suggestions(predicted, &cutoff)
+    }
+
+    fn suggestion_cutoff(&mut self) -> String {
+        (self.jira_now() - Duration::days(7)).format("%Y-%m-%d").to_string()
+    }
+
     /// Publish current suggestions for the overlay (never touches Jira).
     /// A route the nightly tune has since flagged is shown as review.
     pub fn write_suggestions(&mut self, predicted: &Map<String, Value>) -> Result<(), String> {
-        let cutoff = (self.jira_now() - Duration::days(7)).format("%Y-%m-%d").to_string();
+        let cutoff = self.suggestion_cutoff();
+        self.publish_suggestions(predicted, &cutoff)
+    }
+
+    fn publish_suggestions(&self, predicted: &Map<String, Value>, cutoff: &str) -> Result<(), String> {
         let mut out = Map::new();
         for (key, p) in predicted {
             let Some(p) = p.as_object() else { continue };
             let at = p.get("at").and_then(Value::as_str).unwrap_or("");
-            if !truthy(p.get("dest")) || at < cutoff.as_str() {
+            if !truthy(p.get("dest")) || at < cutoff {
                 continue;
             }
             let dest = p.get("dest").map(py_str).unwrap_or_default();

@@ -3,14 +3,14 @@
 
 use std::path::Path;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenMutexW, ReleaseMutex, ResetEvent,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenMutexW, ResetEvent,
     SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
 };
 use windows::core::HSTRING;
@@ -18,7 +18,6 @@ use windows::core::HSTRING;
 pub const OVERLAY_MUTEX: &str = "JiraOverlaySingleInstance";
 pub const LEARNER_MUTEX: &str = "JiraTriageLearner";
 pub const GUARD_MUTEX: &str = "JiraOverlayGuardian";
-pub const MUTEXES: [&str; 3] = [OVERLAY_MUTEX, LEARNER_MUTEX, GUARD_MUTEX];
 pub const SHOW_EVENT: &str = "JiraOverlayShowRequest";
 
 #[derive(Debug, thiserror::Error)]
@@ -27,10 +26,6 @@ pub enum IpcError {
     Windows(#[from] windows::core::Error),
     #[error("Cannot verify whether an application is running; close both apps and retry")]
     Unverifiable,
-    #[error("An update is already in progress; please wait")]
-    Busy,
-    #[error("Apps did not stop. Quit Jira Overlay and try again; no code was replaced.")]
-    StillRunning,
 }
 
 /// An owned kernel handle, closed on drop.
@@ -43,10 +38,6 @@ unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
 
 impl Handle {
-    pub fn raw(&self) -> HANDLE {
-        self.0
-    }
-
     /// Keep the handle open until the process ends (the guardian holds its
     /// mutex so setup cannot replace files while shutdown is in progress).
     pub fn leak(self) {
@@ -122,15 +113,6 @@ pub fn component_running(name: &str) -> Result<bool, IpcError> {
     }
 }
 
-pub fn apps_running() -> Result<bool, IpcError> {
-    for name in MUTEXES {
-        if component_running(name)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Create (or open) a manual-reset, initially unsignalled named event.
 pub fn event(name: &str) -> Result<Handle, IpcError> {
     // SAFETY: plain Win32 call with an owned wide string.
@@ -151,8 +133,8 @@ pub fn signal_existing(name: &str) -> Result<bool, IpcError> {
     }
 }
 
-/// Run `callback` on a background thread when setup/the updater asks this
-/// installation's apps to stop.
+/// Run `callback` on a background thread when setup asks this installation's
+/// apps to stop.
 pub fn listen_for_stop(root: &Path, callback: impl FnOnce() + Send + 'static) -> Result<(), IpcError> {
     let handle = event(&root_object_name(root, "stop"))?;
     thread::Builder::new()
@@ -176,46 +158,11 @@ pub fn request_show(create: bool) -> Result<bool, IpcError> {
     }
 }
 
-/// Per-root update transaction lock. Abandoned counts as acquired.
-pub struct UpdateLock(Handle);
-
-impl UpdateLock {
-    pub fn acquire(root: &Path, timeout: Duration) -> Result<Self, IpcError> {
-        // SAFETY: plain Win32 call with an owned wide string.
-        let handle =
-            Handle(unsafe { CreateMutexW(None, false, &HSTRING::from(root_object_name(root, "transaction")))? });
-        if handle.wait(Some(timeout)) { Ok(Self(handle)) } else { Err(IpcError::Busy) }
-    }
-}
-
-impl Drop for UpdateLock {
-    fn drop(&mut self) {
-        // SAFETY: we acquired the mutex in `acquire`.
-        unsafe {
-            let _ = ReleaseMutex(self.0.raw());
-        }
-    }
-}
-
-/// Request graceful shutdown of this root's apps and wait until every
-/// component mutex is gone. Never force-kills.
-pub fn stop_apps(root: &Path, timeout: Duration, mut progress: impl FnMut()) -> Result<Handle, IpcError> {
-    let handle = event(&root_object_name(root, "stop"))?;
-    handle.set()?;
-    let until = Instant::now() + timeout;
-    while apps_running()? {
-        if Instant::now() >= until {
-            return Err(IpcError::StillRunning);
-        }
-        progress();
-        thread::sleep(Duration::from_millis(200));
-    }
-    Ok(handle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::time::Instant;
 
     fn unique(prefix: &str) -> String {
         format!("{prefix}-test-{}-{:?}", std::process::id(), Instant::now())
@@ -262,14 +209,5 @@ mod tests {
         listen_for_stop(dir.path(), move || tx.send(()).unwrap()).unwrap();
         event(&root_object_name(dir.path(), "stop")).unwrap().set().unwrap();
         rx.recv_timeout(Duration::from_secs(5)).expect("callback ran");
-    }
-
-    #[test]
-    fn update_lock_excludes_a_second_holder() {
-        let dir = tempfile::tempdir().unwrap();
-        let _held = UpdateLock::acquire(dir.path(), Duration::ZERO).unwrap();
-        let path = dir.path().to_path_buf();
-        let other = thread::spawn(move || UpdateLock::acquire(&path, Duration::from_millis(50)).is_err());
-        assert!(other.join().unwrap());
     }
 }

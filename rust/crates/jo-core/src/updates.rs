@@ -136,27 +136,25 @@ impl Fetch for GitHub {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
-    pub url: String,
-    pub sha256: String,
-    pub page: String,
-    pub installer: Option<(String, String)>,
 }
 
-fn verified_asset(assets: &[Value], repository: &str, tag: &str, name: &str) -> Result<Option<(String, String)>, ()> {
+/// Is the named asset present exactly once, at its canonical download URL
+/// and with a SHA-256 digest? `Err` when present but unverifiable.
+fn verified_asset(assets: &[Value], repository: &str, tag: &str, name: &str) -> Result<bool, ()> {
     let found: Vec<&Map<String, Value>> = assets
         .iter()
         .filter_map(Value::as_object)
         .filter(|a| a.get("name").and_then(Value::as_str) == Some(name))
         .collect();
     match found.as_slice() {
-        [] => Ok(None),
+        [] => Ok(false),
         [asset] => {
             let expected = format!("https://github.com/{repository}/releases/download/{tag}/{name}");
             let digest = asset.get("digest").and_then(Value::as_str).unwrap_or_default();
             if asset.get("browser_download_url").and_then(Value::as_str) == Some(&expected)
                 && DIGEST_RE.is_match(digest)
             {
-                Ok(Some((expected, digest[7..].to_owned())))
+                Ok(true)
             } else {
                 Err(())
             }
@@ -165,7 +163,8 @@ fn verified_asset(assets: &[Value], repository: &str, tag: &str, name: &str) -> 
     }
 }
 
-/// The newest stable release if it is newer than `current`.
+/// The newest stable release if it is newer than `current` and it carries a
+/// verifiable application package (and installer, when one is attached).
 pub fn latest_release(fetch: &dyn Fetch, repository: &str, current: &str) -> Result<Option<Release>, UpdateError> {
     if !REPO_RE.is_match(repository) {
         return Err(err("Invalid update repository"));
@@ -186,20 +185,14 @@ pub fn latest_release(fetch: &dyn Fetch, repository: &str, current: &str) -> Res
     }
     let version = tag.trim_start_matches('v').to_owned();
     let assets = release.get("assets").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    let (url, sha256) = match verified_asset(assets, repository, tag, &format!("JiraOverlay-{version}.zip")) {
-        Ok(Some(found)) => found,
-        Ok(None) => return Err(err("This release has no complete application package")),
+    match verified_asset(assets, repository, tag, &format!("JiraOverlay-{version}.zip")) {
+        Ok(true) => {}
+        Ok(false) => return Err(err("This release has no complete application package")),
         Err(()) => return Err(err("GitHub did not provide a verifiable package; use the release page")),
-    };
-    let installer = verified_asset(assets, repository, tag, &format!("JiraOverlay-{version}-Setup.exe"))
+    }
+    verified_asset(assets, repository, tag, &format!("JiraOverlay-{version}-Setup.exe"))
         .map_err(|()| err("GitHub did not provide a verifiable installer"))?;
-    Ok(Some(Release {
-        page: format!("https://github.com/{repository}/releases/tag/{tag}"),
-        version,
-        url,
-        sha256,
-        installer,
-    }))
+    Ok(Some(Release { version }))
 }
 
 /// The page a confirmed manual update opens: built from the configured
@@ -244,7 +237,7 @@ pub fn record_update(root: &Path, version: &str, phase: &str, detail: &str, noti
     version_key(version)?;
     let previous = update_state(root);
     let now = crate::lifecycle::now_epoch();
-    let attempted = if previous.get("version").and_then(Value::as_str) == Some(version) && phase != "downloading" {
+    let attempted = if previous.get("version").and_then(Value::as_str) == Some(version) {
         previous.get("attemptedAt").and_then(Value::as_f64).unwrap_or(now)
     } else {
         now
@@ -306,8 +299,6 @@ mod tests {
         );
         let found = latest_release(&fetch, repo, "2026.11.24").unwrap().unwrap();
         assert_eq!(found.version, "2026.12.01");
-        assert_eq!(found.page, "https://github.com/owner/repo/releases/tag/v2026.12.01");
-        assert!(found.installer.is_some());
         assert_eq!(fetch.requested.borrow()[0], "https://api.github.com/repos/owner/repo/releases/latest");
     }
 

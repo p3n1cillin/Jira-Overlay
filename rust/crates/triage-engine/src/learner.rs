@@ -684,16 +684,8 @@ impl Learner {
         }
     }
 
-    pub fn clone_project_for(&self, dest: &str) -> String {
-        clone_project_for(&self.model, dest)
-    }
-
     pub fn plan_for(&self, dest: &str) -> String {
         plan_for(&self.plans, &self.model, dest)
-    }
-
-    pub fn request_type_hint(&self, req_type: &str) -> Option<String> {
-        request_type_hint(&self.model, req_type).map(str::to_owned)
     }
 
     /// Full prediction: best destination, confidence, runner-up, margin and

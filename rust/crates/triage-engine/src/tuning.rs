@@ -110,11 +110,6 @@ impl Tuning {
         TUNE_AXES.iter().map(|(k, _)| (*k, self.get(k))).collect()
     }
 
-    /// Searched knobs as JSON, integer-typed knobs written as integers.
-    pub fn keep_json(&self) -> Map<String, Value> {
-        self.keep().into_iter().map(|(k, v)| (k.to_owned(), knob_value(k, v))).collect()
-    }
-
     pub fn balanced() -> Vec<(&'static str, f64)> {
         BALANCED.to_vec()
     }

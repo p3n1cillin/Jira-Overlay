@@ -9,7 +9,7 @@ use jo_core::lifecycle::now_epoch;
 use jo_core::stop::Stop;
 use serde_json::{Map, Value, json};
 
-use crate::watcher::{FAST_POLL_SECONDS, POLL_SECONDS, Watcher};
+use crate::watcher::{FAST_POLL_SECONDS, POLL_SECONDS, Watcher, guarded};
 
 pub const OVERLAY_FOLLOW_SECONDS: f64 = 2.0;
 const BACKFILL_RETRY_SECONDS: f64 = 300.0;
@@ -42,8 +42,6 @@ pub trait Cycle {
     fn resolve_and_learn(&mut self) -> Result<(), String>;
     fn maybe_daily_tune(&mut self) -> Result<(), String>;
     fn write_report(&mut self) -> Result<(), String>;
-    /// Release network resources (Python closed the requests session).
-    fn close(&mut self) {}
 }
 
 impl Cycle for Watcher {
@@ -76,28 +74,18 @@ impl Cycle for Watcher {
     }
 }
 
-/// Run a stage, turning a panic into an error like Python's broad guards.
-fn stage<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    crate::watcher::guarded(f)
-}
-
 fn problem(c: &mut dyn Cycle, message: &str, key: &str) {
     c.state().insert(key.into(), json!(message));
-    if let Err(e) = stage(|| c.write_report()) {
+    if let Err(e) = guarded(|| c.write_report()) {
         c.log_error(&format!("Could not publish learner health:\n{e}"));
     }
 }
 
 /// Discovery (with backoff), backfill, then the fast/slow cycle until stop.
 pub fn run_forever(c: &mut dyn Cycle) {
-    run_inner(c);
-    c.close();
-}
-
-fn run_inner(c: &mut dyn Cycle) {
     let mut delay = 30.0_f64;
     while !c.waiter().is_set() {
-        match stage(|| c.ensure_workflow_known()) {
+        match guarded(|| c.ensure_workflow_known()) {
             Ok(true) => break,
             Ok(false) => {}
             Err(e) => c.log_error(&format!("workflow discovery failed:\n{e}")),
@@ -116,7 +104,7 @@ fn run_inner(c: &mut dyn Cycle) {
     if c.waiter().is_set() {
         return;
     }
-    if let Err(e) = stage(|| c.backfill()) {
+    if let Err(e) = guarded(|| c.backfill()) {
         c.log_error(&format!("backfill failed:\n{e}"));
     }
     let mut last_backfill = Instant::now();
@@ -124,13 +112,13 @@ fn run_inner(c: &mut dyn Cycle) {
     while !c.waiter().is_set() {
         let done = c.state().get("backfillDone").is_some_and(triage_engine::text::truthy);
         if !done && last_backfill.elapsed().as_secs_f64() >= BACKFILL_RETRY_SECONDS {
-            if let Err(e) = stage(|| c.backfill()) {
+            if let Err(e) = guarded(|| c.backfill()) {
                 c.log_error(&format!("backfill retry failed:\n{e}"));
             }
             last_backfill = Instant::now();
         }
         // fast: keep suggestions fresh for tickets currently at intake
-        let intake = stage(|| {
+        let intake = guarded(|| {
             c.predict_intake()?;
             if c.state().shift_remove("intakeProblem").is_some_and(|v| triage_engine::text::truthy(&v)) {
                 c.write_report()?;
@@ -153,7 +141,7 @@ fn run_inner(c: &mut dyn Cycle) {
         }
         // slow: score past suggestions against real routings and learn
         if now_epoch() - last_slow >= POLL_SECONDS {
-            match stage(|| c.resolve_and_learn()) {
+            match guarded(|| c.resolve_and_learn()) {
                 Ok(()) => last_slow = now_epoch(),
                 Err(e) => {
                     c.log_error(&format!("resolve/learn failed:\n{e}"));
@@ -167,7 +155,7 @@ fn run_inner(c: &mut dyn Cycle) {
             if c.waiter().is_set() {
                 break;
             }
-            if let Err(e) = stage(|| c.maybe_daily_tune()) {
+            if let Err(e) = guarded(|| c.maybe_daily_tune()) {
                 c.log_error(&format!("daily tune failed:\n{e}"));
             }
         }

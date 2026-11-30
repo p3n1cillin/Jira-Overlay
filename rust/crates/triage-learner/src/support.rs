@@ -1,5 +1,6 @@
 //! Pure reporting and confidence helpers (Python `app/triage_support.py`).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use chrono::{Duration, NaiveDateTime};
@@ -67,13 +68,13 @@ pub fn iso_seconds(t: NaiveDateTime) -> String {
     t.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-fn bump(table: &mut Counts, key: String, hit: u64) {
+pub(crate) fn bump(table: &mut Counts, key: String, hit: u64) {
     let row = table.entry(key).or_insert([0, 0]);
     row[0] += 1;
     row[1] += hit;
 }
 
-fn counts_json(c: &Counts) -> Value {
+pub(crate) fn counts_json(c: &Counts) -> Value {
     Value::Object(c.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
 }
 
@@ -109,19 +110,27 @@ impl Rolling {
     }
 }
 
-fn ts_of(row: &Map<String, Value>) -> String {
-    row.get("ts").map(py_str).unwrap_or_default()
+/// `str(row.get("ts", ""))`, borrowed when it is already a string.
+pub(crate) fn ts_of(row: &Map<String, Value>) -> Cow<'_, str> {
+    match row.get("ts") {
+        Some(Value::String(s)) => Cow::Borrowed(s),
+        Some(v) => Cow::Owned(py_str(v)),
+        None => Cow::Borrowed(""),
+    }
 }
 
 /// Aggregate routing events by observation time, with known confidence only.
 pub fn rolling_metrics(records: &[Map<String, Value>], now: NaiveDateTime, days: i64) -> Rolling {
+    rolling_rows(records.iter(), now, days)
+}
+
+fn rolling_rows<'a>(records: impl Iterator<Item = &'a Map<String, Value>>, now: NaiveDateTime, days: i64) -> Rolling {
     let cutoff = iso_seconds(now - Duration::days(days));
     let end = iso_seconds(now);
     let rows: Vec<&Map<String, Value>> = records
-        .iter()
         .filter(|r| {
             let ts = ts_of(r);
-            cutoff <= ts && ts <= end
+            *cutoff <= *ts && *ts <= *end
         })
         .collect();
     let mut totals = Rolling { routed: rows.len() as u64, window_days: days, ..Rolling::default() };
@@ -194,9 +203,9 @@ impl Drift {
 /// Compare a recent week with the preceding, disjoint 21-day baseline.
 pub fn performance_drift(records: &[Map<String, Value>], now: NaiveDateTime) -> Drift {
     let split = iso_seconds(now - Duration::days(7));
-    let (recent_rows, baseline_rows): (Vec<_>, Vec<_>) = records.iter().cloned().partition(|r| ts_of(r) >= split);
-    let current = rolling_metrics(&recent_rows, now, 7);
-    let baseline = rolling_metrics(&baseline_rows, now - Duration::days(7), 21);
+    let (recent_rows, baseline_rows): (Vec<_>, Vec<_>) = records.iter().partition(|r| *ts_of(r) >= *split);
+    let current = rolling_rows(recent_rows.into_iter(), now, 7);
+    let baseline = rolling_rows(baseline_rows.into_iter(), now - Duration::days(7), 21);
     let mut comparisons = Vec::new();
     let mut compare = |kind: &'static str, label: &str, previous: [u64; 2], latest: [u64; 2], minimum: u64| {
         let ([old_n, old_ok], [new_n, new_ok]) = (previous, latest);

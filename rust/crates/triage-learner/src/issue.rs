@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use triage_engine::text::{TicketText, field_names, flatten_adf, request_type_name, truthy};
 
 use crate::discovery::json_objects;
-use crate::pyfmt::{prefix, py_str};
+use crate::pyfmt::{prefix, py_str, text};
 
 /// A link from an intake ticket to an issue in another project.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,13 +51,6 @@ fn str_field(v: Option<&Value>) -> String {
     }
 }
 
-fn text_or_empty(v: Option<&Value>) -> String {
-    match v {
-        Some(v) if truthy(v) => py_str(v),
-        _ => String::new(),
-    }
-}
-
 impl Details {
     pub fn parse(issue: &Map<String, Value>, project: &str, req_field: &str, context_fields: &[String]) -> Self {
         let empty = Map::new();
@@ -96,8 +89,8 @@ impl Details {
         }
         let reporter = str_field(obj(f.get("reporter")).and_then(|r| r.get("displayName")));
         Self {
-            key: text_or_empty(issue.get("key")),
-            summary: text_or_empty(f.get("summary")),
+            key: text(issue.get("key")),
+            summary: text(f.get("summary")),
             desc: prefix(&desc, 800),
             labels,
             components,
@@ -182,7 +175,7 @@ fn author(h: &Map<String, Value>) -> String {
 }
 
 fn when(h: &Map<String, Value>) -> String {
-    prefix(&text_or_empty(h.get("created")), 16).replace('T', " ")
+    prefix(&text(h.get("created")), 16).replace('T', " ")
 }
 
 /// (handoffs into a destination status, transitions into a resolved status).
@@ -224,7 +217,7 @@ pub fn project_moves(key: &str, changelog: &[Map<String, Value>], project: &str)
     for h in changelog {
         for item in json_objects(h.get("items")) {
             let field = item.get("field").and_then(Value::as_str).unwrap_or("");
-            let from = text_or_empty(item.get("fromString"));
+            let from = text(item.get("fromString"));
             if field == "Key" && from.starts_with(&intake) {
                 moves.push(Move {
                     id: format!("{key}:{}", h.get("id").map(py_str).unwrap_or_default()),

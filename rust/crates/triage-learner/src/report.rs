@@ -1,6 +1,8 @@
 //! `TRIAGE_REPORT.md` and its machine-readable twin `triage_status.json`.
 
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 
 use chrono::{Local, TimeZone};
 use serde_json::{Map, Value, json};
@@ -22,6 +24,35 @@ fn int(v: Option<&Value>) -> i64 {
 /// `100 * a // b` for non-negative counts.
 fn floor_pct(a: u64, b: u64) -> u64 {
     100 * a / b
+}
+
+/// Log lines scanned for the report's recent activity.
+const RECENT_LINES: usize = 60;
+
+/// The end of `path` holding at least its last `lines` lines: the whole file,
+/// or a suffix starting just after a newline. (The activity log can reach
+/// 20 MB before rotation; the report only shows its tail.)
+fn read_tail(path: &Path, lines: usize) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut chunk: u64 = 64 * 1024;
+    loop {
+        let start = len.saturating_sub(chunk);
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = Vec::new();
+        file.by_ref().take(len - start).read_to_end(&mut buf)?;
+        if start == 0 {
+            return Ok(buf);
+        }
+        // A final newline ends the last line rather than starting another.
+        let body = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        if body.iter().filter(|b| **b == b'\n').count() > lines {
+            let first = buf.iter().position(|b| *b == b'\n').expect("counted above");
+            buf.drain(..=first);
+            return Ok(buf);
+        }
+        chunk = chunk.saturating_mul(4);
+    }
 }
 
 fn shown(v: Option<&Value>, default: &str) -> String {
@@ -128,7 +159,7 @@ impl Watcher {
         }
 
         let labels = self.labels.clone();
-        let live = self.metrics.live(&|d| labels.canonical_dest(d)).clone();
+        let live = self.metrics.live(&|d| labels.canonical_dest(d));
         let naive_now = now.naive_local();
         let windows = [
             (7, rolling_metrics(&live.recent_events, naive_now, 7)),
@@ -405,7 +436,7 @@ impl Watcher {
         if let Some(Value::Object(confusion)) = self.state.get("confusion").filter(|c| truthy(Some(c))) {
             let split = |pair: &str| -> Option<(String, String)> {
                 let parts: Vec<&str> = pair.split(" → ").collect();
-                (parts.len() == 2).then(|| (self.canonical_dest(parts[0]), self.canonical_dest(parts[1])))
+                (parts.len() == 2).then(|| (labels.canonical_dest(parts[0]), labels.canonical_dest(parts[1])))
             };
             let mut per: indexmap::IndexMap<String, [i64; 2]> = indexmap::IndexMap::new();
             for (pair, count) in confusion {
@@ -464,11 +495,11 @@ impl Watcher {
         }
 
         lines.extend(["## Recent activity (newest first)".into(), String::new()]);
-        match fs::read(&self.paths.log) {
+        match read_tail(&self.paths.log, RECENT_LINES) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
                 let all: Vec<&str> = text.lines().collect();
-                let tail = &all[all.len().saturating_sub(60)..];
+                let tail = &all[all.len().saturating_sub(RECENT_LINES)..];
                 let mut count = 0;
                 for raw in tail.iter().rev() {
                     if count >= 15 {
@@ -487,7 +518,7 @@ impl Watcher {
                             Some(p) if triage_engine::text::truthy(p) => format!(" — I said **{}** {mark}", py_str(p)),
                             _ => String::new(),
                         };
-                        let actual = self.canonical_dest(&shown(rec.get("dest"), "unknown"));
+                        let actual = labels.canonical_dest(&shown(rec.get("dest"), "unknown"));
                         let clones = match rec.get("clones") {
                             Some(Value::Array(c)) if !c.is_empty() => {
                                 c.iter().map(py_str).collect::<Vec<_>>().join(", ")

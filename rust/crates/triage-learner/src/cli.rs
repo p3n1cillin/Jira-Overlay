@@ -16,10 +16,11 @@ use triage_engine::Tuning;
 use triage_engine::replay::{Metrics, Record, replay, self_tune};
 
 use crate::discovery::as_name_list;
-use crate::files::{Paths, load_history, read_object, write_json};
+use crate::files::{Paths, load_history, write_json};
 use crate::pyfmt::{ascii_escape, list_repr, pct, prefix, py_str, truthy};
 use crate::support::threshold_experiment;
 use crate::watcher::{BACKFILL_CAP, BACKFILL_DAYS, TUNE_WINDOW, Watcher};
+use jo_core::atomic::read_object;
 
 /// `triage_eval.py` equivalent.
 pub fn eval(root: &Path, args: &[String]) -> i32 {
@@ -353,7 +354,7 @@ fn build(paths: &Paths, out: &mut dyn Write, connect: Connect<'_>) -> Result<(),
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let fields: Vec<String> = wch.issue_fields.clone();
     let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
-    let dest_list = wch.dests.iter().map(|d| jo_core::jql::quote(d)).collect::<Vec<_>>().join(", ");
+    let dest_list = jo_core::jql::quote_list(&wch.dests);
     let jql = format!(
         "project = {} AND status CHANGED TO ({dest_list}) AFTER -{BACKFILL_DAYS}d ORDER BY updated DESC",
         wch.project
@@ -373,7 +374,7 @@ fn build(paths: &Paths, out: &mut dyn Write, connect: Connect<'_>) -> Result<(),
     }
     w(out, format!("routings: {}", records.len()))?;
     let n0 = records.len();
-    let resolved_list = wch.resolved.iter().map(|s| jo_core::jql::quote(s)).collect::<Vec<_>>().join(", ");
+    let resolved_list = jo_core::jql::quote_list(&wch.resolved);
     let jql = format!(
         "project = {} AND status CHANGED TO ({resolved_list}) AFTER -{BACKFILL_DAYS}d ORDER BY updated DESC",
         wch.project

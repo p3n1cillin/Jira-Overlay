@@ -4,7 +4,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use jo_core::atomic::{WriteOptions, to_json_line, to_json_pretty, write_atomic};
+use jo_core::atomic::{WriteOptions, to_json_line, write_json_atomic};
+use serde::Serialize;
 use serde_json::Value;
 
 /// Every file the learner reads or writes, next to the app.
@@ -49,9 +50,13 @@ pub fn log_error(path: &Path, message: &str) {
 
 /// `_atomic_json_write`: `indent=1`, non-ASCII verbatim, replace retried
 /// while a reader holds the file; optionally overwrite in place at the end.
-pub fn write_json(path: &Path, value: &Value, fallback_in_place: bool) -> io::Result<()> {
-    let data = to_json_pretty(value, 1).map_err(io::Error::other)?;
-    write_atomic(path, &data, WriteOptions { retry_replace: true, fallback_in_place, ..WriteOptions::default() })
+pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T, fallback_in_place: bool) -> io::Result<()> {
+    write_json_atomic(
+        path,
+        value,
+        1,
+        WriteOptions { retry_replace: true, fallback_in_place, ..WriteOptions::default() },
+    )
 }
 
 /// Append one JSONL row (`json.dumps(row, ensure_ascii=False) + "\n"`).
@@ -94,16 +99,4 @@ pub fn load_history(path: &Path, error_log: &Path) -> Option<Vec<Value>> {
 
 pub fn when_of(v: &Value) -> &str {
     v.get("when").and_then(Value::as_str).unwrap_or("")
-}
-
-/// A JSON object file, `{}` when missing or unreadable.
-pub fn read_object(path: &Path) -> serde_json::Map<String, Value> {
-    fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| match v {
-            Value::Object(m) => Some(m),
-            _ => None,
-        })
-        .unwrap_or_default()
 }

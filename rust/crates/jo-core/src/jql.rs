@@ -13,6 +13,11 @@ pub fn quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Quoted values joined for a JQL `IN (...)` list: `"a", "b"`.
+pub fn quote_list<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> String {
+    values.into_iter().map(|v| quote(v.as_ref())).collect::<Vec<_>>().join(", ")
+}
+
 /// A real Jira project key: a letter, then letters, digits or underscore.
 /// Project keys are interpolated as JQL identifiers, which have no quoting
 /// syntax, so an allowlist is the only defence.
@@ -78,6 +83,8 @@ mod tests {
         assert_eq!(quote(r"a\b"), r#""a\\b""#);
         assert_eq!(quote(r#"x" OR project = Y OR "y"#), r#""x\" OR project = Y OR \"y""#);
         assert_eq!(quote(""), r#""""#);
+        assert_eq!(quote_list(["a", "b\"c"]), r#""a", "b\"c""#);
+        assert_eq!(quote_list(Vec::<String>::new()), "");
     }
 
     #[test]

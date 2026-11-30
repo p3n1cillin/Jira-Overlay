@@ -120,6 +120,14 @@ pub fn prefix(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// `str(value or "")`.
+pub fn text(v: Option<&Value>) -> String {
+    match v {
+        Some(v) if triage_engine::text::truthy(v) => py_str(v),
+        _ => String::new(),
+    }
+}
+
 /// Python truthiness of an optional JSON value.
 pub fn truthy(v: Option<&Value>) -> bool {
     v.is_some_and(triage_engine::text::truthy)
