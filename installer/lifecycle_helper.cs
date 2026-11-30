@@ -223,7 +223,7 @@ public static class JiraInstaller {
                 RemoveStartup(roots,enable);
                 if (enable) {
                     string command = args.ContainsKey("Native")
-                        ? "\"" + Path.Combine(root,NativeExe) + "\""
+                        ? "\"" + Path.Combine(root,NativeExe) + "\" --startup"
                         : "\"" + Path.Combine(root,@"runtime\pythonw.exe") + "\" \"" + Path.Combine(root,"launch_installed.pyw") + "\"";
                     using (var key = Registry.CurrentUser.CreateSubKey(RunKey)) {
                         if (!Same(key.GetValue("JiraOverlay") as string,command)) key.SetValue("JiraOverlay",command,RegistryValueKind.String);

@@ -127,7 +127,7 @@ def main(native, python):
     marker = (ROOT / "app_release.py").read_text(encoding="utf-8")
     check("version marker kept for older installers' downgrade check", 'VERSION = "' in marker)
     check("startup preference preserved and pointed at the exe",
-          run_value() == f'"{ROOT / "JiraOverlay.exe"}"', run_value())
+          run_value() == f'"{ROOT / "JiraOverlay.exe"}" --startup', run_value())
     entries = uninstall_entries()
     check("exactly one uninstall entry at the same location",
           len(entries) == 1 and Path(entries[0]).resolve() == ROOT.resolve(), str(entries))
