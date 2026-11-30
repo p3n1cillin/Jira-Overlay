@@ -87,7 +87,9 @@ impl Jira {
         let host = jo_core::jql::normalise_domain(domain);
         let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{email}:{token}"));
         Self {
-            domain: if host.is_empty() { domain.to_owned() } else { host },
+            // An unusable domain stays empty: every request then fails
+            // instead of sending the credentials to whatever was typed.
+            domain: host,
             auth: format!("Basic {credentials}"),
             transport,
             stop: None,

@@ -238,3 +238,22 @@ fn eval_build_writes_the_dataset_read_only() {
     );
     assert!(fake.queries().iter().all(|q| q.starts_with("project = HD")));
 }
+
+#[test]
+fn the_security_hold_stops_the_offline_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(jo_core::SECURITY_HOLD), b"").unwrap();
+    let called = std::cell::Cell::new(false);
+    let connect = || -> Result<Box<dyn Transport>, String> {
+        called.set(true);
+        Err("offline".into())
+    };
+    let mut out = Vec::new();
+    assert_eq!(eval_with(dir.path(), &["build".into()], &mut out, &connect), 1);
+    assert!(!called.get() && out.is_empty(), "Jira is never contacted");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let args = ["--case".to_owned(), "x".into(), "--note".into(), "y".into()];
+    assert_eq!(review_with(dir.path(), &args, &mut out, &mut err), 1);
+    assert!(String::from_utf8(err).unwrap().contains("security hold"));
+    assert!(!dir.path().join("triage_reviews.json").exists(), "nothing saved");
+}

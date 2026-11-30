@@ -9,7 +9,7 @@ publish.workspace = true
 jo-core = { version = "0.1.0", path = "../jo-core" }
 jo-overlay = { version = "0.1.0", path = "../jo-overlay" }
 triage-learner = { version = "0.1.0", path = "../triage-learner" }
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_System_Threading"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

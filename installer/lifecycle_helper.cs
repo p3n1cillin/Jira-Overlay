@@ -59,6 +59,8 @@ public static class JiraInstaller {
         foreach (string name in names) {
             try { using (Mutex mutex = Mutex.OpenExisting(name)) return true; }
             catch (WaitHandleCannotBeOpenedException) { }
+            // Exists but cannot be opened: unverifiable counts as running.
+            catch (UnauthorizedAccessException) { return true; }
         }
         return false;
     }
@@ -74,7 +76,10 @@ public static class JiraInstaller {
                     var handle = EventWaitHandle.OpenExisting(name, System.Security.AccessControl.EventWaitHandleRights.Modify);
                     handles.Add(handle);
                     handle.Set();
-                } catch (WaitHandleCannotBeOpenedException) { }
+                } catch (WaitHandleCannotBeOpenedException) {
+                } catch (UnauthorizedAccessException) {
+                    throw new IOException("The running app's shutdown signal could not be opened. Choose Quit on the Jira tray icon, then Retry.");
+                }
             }
             FailureCode = "JIRA-I111";
             if (handles.Count == 0 && Running(names)) throw new IOException("Choose Quit on BOTH Jira tray icons, then Retry. Older builds have no safe shutdown listener. Nothing was force-killed.");
@@ -180,6 +185,11 @@ public static class JiraInstaller {
         root = Canonical(root);
         if (Same(root,Canonical(Path.GetPathRoot(root))) || new[] {Environment.SpecialFolder.UserProfile,Environment.SpecialFolder.LocalApplicationData,Environment.SpecialFolder.Windows}.Any(p => Same(root,Canonical(Environment.GetFolderPath(p)))))
             throw new IOException("Choose a dedicated application folder, not a drive/profile/system root.");
+        // Per-user only: %LOCALAPPDATA% is private to this account, so no other
+        // user can read the ticket data or plant files beside the executable.
+        string local = Canonical(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+        if (!root.StartsWith(local.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Install inside %LOCALAPPDATA%, a per-user folder other accounts cannot read or change.");
         string ancestor = root;
         while (!Exists(ancestor)) ancestor = Path.GetDirectoryName(ancestor);
         SafeTree(ancestor, Same(ancestor,root));

@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::Method;
 
 /// One prepared request. Credentials travel only in `authorization`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Request {
     pub method: Method,
     pub url: String,
@@ -16,6 +16,20 @@ pub struct Request {
     pub body: Option<Value>,
     pub authorization: String,
     pub timeout: Duration,
+}
+
+impl std::fmt::Debug for Request {
+    /// Never prints the credentials.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("query", &self.query)
+            .field("body", &self.body)
+            .field("authorization", &"<redacted>")
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -58,7 +72,10 @@ impl Http {
     pub fn new() -> Result<Self, TransportError> {
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::limited(5))
+            // Jira's REST API does not redirect. Following one could resend
+            // the search POST (with its credentials) to another path, past
+            // the read-only allowlist, so a redirect is an error instead.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| TransportError(e.to_string()))?;
         Ok(Self { client })
@@ -82,6 +99,11 @@ impl Transport for Http {
         }
         let response = builder.send().map_err(|e| TransportError(e.to_string()))?;
         let status = response.status().as_u16();
+        if response.status().is_redirection() {
+            return Err(TransportError(format!(
+                "Jira answered with a redirect (HTTP {status}); check the site address in Settings"
+            )));
+        }
         let retry_after = response.headers().get("Retry-After").and_then(|v| v.to_str().ok()).map(str::to_owned);
         let mut body = Vec::new();
         response.take(MAX_BODY).read_to_end(&mut body).map_err(|e| TransportError(e.to_string()))?;

@@ -368,8 +368,10 @@ impl Poller {
         if complete {
             self.data.new_issues = issues;
         }
-        self.data.alert_count =
-            alert_objs.iter().map(|q| reconciled.get(&q.name).copied().unwrap_or(q.issue_count)).sum();
+        self.data.alert_count = alert_objs
+            .iter()
+            .map(|q| reconciled.get(&q.name).copied().unwrap_or(q.issue_count))
+            .fold(0, u64::saturating_add);
         self.data.reconciled = reconciled;
 
         // Slow path: SLA & completed today, every refreshSeconds.

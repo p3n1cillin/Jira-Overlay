@@ -170,10 +170,40 @@ pub fn normalise(cfg: &mut Config) {
     }
 }
 
+fn sibling(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// Does this config text hold a plain-text token?
+fn has_plain_token(bytes: &[u8]) -> bool {
+    bytes.windows(7).any(|w| w == b"\"token\"")
+}
+
+/// Keep an unreadable config as `.bad` for diagnosis, unless it may hold a
+/// plain-text token: that is deleted rather than kept indefinitely.
 fn move_aside(path: &Path) {
-    let mut bad = path.as_os_str().to_owned();
-    bad.push(".bad");
-    let _ = fs::rename(path, bad);
+    if fs::read(path).is_ok_and(|bytes| has_plain_token(&bytes)) {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    let _ = fs::rename(path, sibling(path, ".bad"));
+}
+
+/// "Reconfigure credentials": remove the config and every copy of it
+/// (`.bak`, `.bad`) so no token blob outlives the user's decision.
+pub fn forget(path: &Path) -> io::Result<()> {
+    for file in [sibling(path, ".bak"), sibling(path, ".bad")] {
+        match fs::remove_file(file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Load and normalise the config. `None` means "run setup": the file is
@@ -266,10 +296,18 @@ fn finish_token(merged: &mut Config, supplied: Option<Option<&Value>>) -> io::Re
 }
 
 fn write_config(path: &Path, merged: &Config) -> io::Result<()> {
-    if path.exists() {
-        let mut bak = path.as_os_str().to_owned();
-        bak.push(".bak");
-        let _ = fs::copy(path, bak);
+    if let Ok(previous) = fs::read(path) {
+        let bak = sibling(path, ".bak");
+        if has_plain_token(&previous) {
+            // Migrating a plain-text token: the backup never keeps it.
+            let mut clean = read_object(path);
+            clean.shift_remove("token");
+            if let Ok(text) = to_json_pretty(&clean, 2) {
+                let _ = write_atomic(&bak, &text, WriteOptions::default());
+            }
+        } else {
+            let _ = fs::copy(path, bak);
+        }
     }
     let data = to_json_pretty(merged, 2).map_err(io::Error::other)?;
     // Retry the replace: antivirus or the other component reading the file
@@ -397,6 +435,25 @@ mod tests {
         let on_disk = disk(&path);
         assert!(!on_disk.contains_key("token"));
         assert!(on_disk.contains_key("tokenProtected"));
+        let bak = fs::read_to_string(sibling(&path, ".bak")).unwrap();
+        assert!(!bak.contains("plain") && !bak.contains("\"token\""), "the backup never keeps a plain token: {bak}");
+        assert!(bak.contains("a.b"));
+    }
+
+    #[test]
+    fn corrupt_files_with_a_plain_token_are_not_kept_and_forget_removes_copies() {
+        let (_d, path) = setup();
+        fs::write(&path, r#"{"token":"plain", broken"#).unwrap();
+        assert!(load(&path).is_none());
+        assert!(!sibling(&path, ".bad").exists(), "a corrupt file holding a token is deleted, not kept");
+        assert!(!path.exists());
+
+        fs::write(&path, b"{}").unwrap();
+        fs::write(sibling(&path, ".bak"), b"{\"tokenProtected\":\"x\"}").unwrap();
+        fs::write(sibling(&path, ".bad"), b"{").unwrap();
+        forget(&path).unwrap();
+        assert!(!path.exists() && !sibling(&path, ".bak").exists() && !sibling(&path, ".bad").exists());
+        forget(&path).unwrap();
     }
 
     #[test]

@@ -43,8 +43,13 @@ impl Paths {
     }
 }
 
-/// `_log_error`: one timestamped line; never fails.
+/// The learner's error log rotates past this size, keeping one `.old` copy.
+pub const ERROR_LOG_MAX: u64 = 1024 * 1024;
+
+/// `_log_error`: one timestamped line; never fails. The log is rotated to
+/// `<name>.old` once it passes [`ERROR_LOG_MAX`].
 pub fn log_error(path: &Path, message: &str) {
+    jo_core::errlog::rotate(path, ERROR_LOG_MAX, "old");
     jo_core::errlog::append_line(path, message);
 }
 
@@ -99,4 +104,24 @@ pub fn load_history(path: &Path, error_log: &Path) -> Option<Vec<Value>> {
 
 pub fn when_of(v: &Value) -> &str {
     v.get("when").and_then(Value::as_str).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_error_log_rotates_one_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("triage_learner.log");
+        fs::write(&log, vec![b'x'; ERROR_LOG_MAX as usize + 1]).unwrap();
+        log_error(&log, "fresh line");
+        let old = dir.path().join("triage_learner.log.old");
+        assert_eq!(fs::metadata(&old).unwrap().len(), ERROR_LOG_MAX + 1, "the full log moved aside");
+        let now = fs::read_to_string(&log).unwrap();
+        assert!(now.ends_with("  fresh line\n") && now.len() < 100, "{now}");
+        log_error(&log, "second");
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2, "under the cap: appended");
+        assert_eq!(fs::metadata(&old).unwrap().len(), ERROR_LOG_MAX + 1, "one old copy only");
+    }
 }

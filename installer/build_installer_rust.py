@@ -8,9 +8,12 @@ an ``app_release.py`` version marker: older Python installers read that file's
     python installer/build_installer_rust.py --compiler <ISCC.exe> [--output dist/native]
         [--update-key <update-signing.pub>] [--build-version YYYY.MM.DD.N|next]
 
-``--update-key`` (or the environment variable ``JIRA_UPDATE_PUBKEY``) stages
+``--update-key`` (or the environment variable ``JIRA_UPDATE_PUBKEY``) names
 the PUBLIC key file that installations trust for signed share updates
-(``jo-release keygen`` creates it). Without it the build stays notify-only.
+(``jo-release keygen`` creates it). Its keys are compiled into the executable
+(``JIRA_UPDATE_KEYS``), so a key file beside a copied executable is never
+trusted; the file is also staged for reference. Without it the build stays
+notify-only.
 ``--build-version`` overrides the version compiled into the executable; it
 exists only so CI can build a newer copy of the same source for the update
 smoke test.
@@ -36,6 +39,7 @@ from build_helper import build_helper, sign_if_configured  # noqa: E402
 
 DOCS = ("README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE")
 VERSION_OVERRIDE = "JIRA_OVERLAY_VERSION_OVERRIDE"
+EMBEDDED_KEYS = "JIRA_UPDATE_KEYS"
 KEY_LINE = re.compile(r"[A-Za-z0-9+/]{43}=")
 VERSION_FORMAT = re.compile(r"\d{4}\.\d{2}\.\d{2}(?:\.\d+)?")
 
@@ -80,9 +84,11 @@ def build(compiler: Path, output: Path, update_key: Path | None = None, build_ve
         raise RuntimeError("--build-version must be YYYY.MM.DD, YYYY.MM.DD.N or next")
     version = build_version or native_version()
     key_text = update_key_text(update_key) if update_key else None
-    env = {k: v for k, v in os.environ.items() if k != VERSION_OVERRIDE}
+    env = {k: v for k, v in os.environ.items() if k not in (VERSION_OVERRIDE, EMBEDDED_KEYS)}
     if build_version:
         env[VERSION_OVERRIDE] = build_version
+    if key_text is not None:
+        env[EMBEDDED_KEYS] = key_text
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "jira-overlay"], cwd=ROOT / "rust", check=True,
                    env=env)
     exe = ROOT / "rust" / "target" / "release" / "jira-overlay.exe"

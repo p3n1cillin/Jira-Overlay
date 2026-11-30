@@ -22,20 +22,65 @@ use crate::support::threshold_experiment;
 use crate::watcher::{BACKFILL_CAP, BACKFILL_DAYS, TUNE_WINDOW, Watcher};
 use jo_core::atomic::read_object;
 
-/// `triage_eval.py` equivalent.
+/// `triage_eval.py` equivalent. Refused under the security hold; `build`
+/// (which contacts Jira and may save the learner's config and state) also
+/// holds the learner's single-instance mutex for its whole run, so it never
+/// writes alongside a running learner.
 pub fn eval(root: &Path, args: &[String]) -> i32 {
     let mut out = io::stdout().lock();
+    if refuse_if_held(root, &mut io::stderr().lock()) {
+        return 1;
+    }
+    let _learner = if args.first().map(String::as_str) == Some("build") {
+        match learner_lock() {
+            Ok(handle) => Some(handle),
+            Err(message) => {
+                eprintln!("{message}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     let connect = || -> Result<Box<dyn Transport>, String> {
         jo_jira::Http::new().map(|h| Box::new(h) as Box<dyn Transport>).map_err(|e| e.to_string())
     };
     eval_with(root, args, &mut out, &connect)
 }
 
-/// `triage_review.py` equivalent.
+/// `triage_review.py` equivalent (refused under the security hold). It
+/// writes only `triage_reviews.json`, which the learner never touches.
 pub fn review(root: &Path, args: &[String]) -> i32 {
     let mut out = io::stdout().lock();
     let mut err = io::stderr().lock();
     review_with(root, args, &mut out, &mut err)
+}
+
+/// True (after saying why) when the installation is under the incident
+/// security hold, which keeps every component, these tools included, shut.
+pub fn refuse_if_held(root: &Path, err: &mut dyn Write) -> bool {
+    let held = jo_core::security_hold(root);
+    if held {
+        let _ = writeln!(
+            err,
+            "Jira Overlay is under a security hold ({} is present in {}); nothing was run.",
+            jo_core::SECURITY_HOLD,
+            root.display()
+        );
+    }
+    held
+}
+
+/// The learner's single-instance mutex, held while a tool saves the
+/// learner's files; refused while the learner itself runs.
+fn learner_lock() -> Result<jo_core::ipc::Handle, String> {
+    match jo_core::ipc::single_instance(jo_core::ipc::LEARNER_MUTEX) {
+        Ok(Some(handle)) => Ok(handle),
+        Ok(None) => Err("The triage learner is running. `--triage-eval build` saves the learner's config and state, so \
+                         it is refused while the learner runs; quit Jira Overlay (which stops the learner) and try again."
+            .into()),
+        Err(e) => Err(format!("Could not check whether the triage learner is running ({e}); nothing was run.")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -79,6 +124,9 @@ const DEFAULT_CFG: [(&str, f64); 15] = [
 type Connect<'a> = &'a dyn Fn() -> Result<Box<dyn Transport>, String>;
 
 pub fn eval_with(root: &Path, args: &[String], out: &mut dyn Write, connect: Connect<'_>) -> i32 {
+    if refuse_if_held(root, &mut io::stderr()) {
+        return 1;
+    }
     let paths = Paths::new(root);
     let mode = args.first().map_or("tune", String::as_str);
     let result = match mode {
@@ -837,6 +885,9 @@ fn usage_error(err: &mut dyn Write, message: &str) -> i32 {
 }
 
 pub fn review_with(root: &Path, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if refuse_if_held(root, err) {
+        return 1;
+    }
     match review_inner(root, args, out, err) {
         Ok(code) => code,
         Err(e) => {

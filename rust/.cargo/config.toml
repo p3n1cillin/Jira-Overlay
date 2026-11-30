@@ -1,0 +1,9 @@
+# Hardening for the shipped executable (security audit, 2026-11-30):
+# - crt-static: link the C runtime statically, so JiraOverlay.exe needs no
+#   VCRUNTIME140.dll (which Windows would otherwise search for beside the exe
+#   and on PATH, and which is missing on PCs without the VC++ redistributable).
+# - /DEPENDENTLOADFLAG:0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32): the loader
+#   resolves the exe's own DLL imports from System32 only, never from the
+#   application folder. Run-time loads are restricted in main().
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]

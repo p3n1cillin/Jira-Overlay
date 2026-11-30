@@ -17,6 +17,7 @@ pub const REGISTRY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run"
 /// Python-era launch scripts this installation may own.
 const LEGACY_SCRIPTS: [&str; 3] = ["jira_overlay.pyw", "triage_learner.pyw", "launch_installed.pyw"];
 
+static FIRST_QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^\s*"([^"\r\n]+)""#).expect("valid regex"));
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^\s*"([^"\r\n]+)"(?:\s+"([^"\r\n]+)")?(?:\s+--startup)?\s*$"#).expect("valid regex")
 });
@@ -93,7 +94,10 @@ pub fn owned(value: &str, root: &Path, exe: &Path) -> bool {
     match command_paths(value).as_deref() {
         Some([single]) => same_file(single, exe),
         Some([_, script]) => LEGACY_SCRIPTS.iter().any(|s| same_file(script, &root.join(s))),
-        _ => false,
+        // Any other command that starts this executable (extra arguments
+        // such as `--root`) is ours too: turning startup off removes it,
+        // as setup does. `enabled` still reports only the exact command.
+        _ => FIRST_QUOTED.captures(value).is_some_and(|c| same_file(Path::new(&c[1]), exe)),
     }
 }
 
@@ -172,6 +176,12 @@ mod tests {
         set_enabled(root, &exe, false, &mut reg).unwrap();
         assert!(!reg.values.contains_key(PRIMARY));
         assert!(reg.values.contains_key("Other"), "never touches other apps");
+
+        let odd = format!(r#""{}" --root \\host\x --startup"#, exe.display());
+        reg.values.insert(PRIMARY.into(), odd);
+        assert!(!enabled(&exe, &reg), "only the exact command counts as enabled");
+        set_enabled(root, &exe, false, &mut reg).unwrap();
+        assert!(!reg.values.contains_key(PRIMARY), "a command that starts this exe with other arguments is removed");
     }
 
     #[test]

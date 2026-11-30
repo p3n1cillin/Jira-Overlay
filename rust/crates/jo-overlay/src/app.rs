@@ -1164,7 +1164,8 @@ impl<'a> OverlayApp<'a> {
         if !self.svc.platform.ask_yes_no("Reconfigure", "Clear saved credentials and restart setup?") {
             return;
         }
-        let _ = std::fs::remove_file(self.shared().config_path());
+        // The config and its .bak/.bad copies: no token blob outlives this.
+        let _ = jo_core::config::forget(&self.shared().config_path());
         self.exit = Exit::Restart;
         self.close(ctx);
     }

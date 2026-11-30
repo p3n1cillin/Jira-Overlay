@@ -42,6 +42,10 @@ pub const TUNE_WINDOW: usize = 6000;
 pub const MIN_DRIFT_SAMPLE: u64 = 30;
 pub const MOVE_LOOKUPS_PER_CYCLE: usize = 20;
 pub const LOG_ROTATE_BYTES: u64 = 20 * 1024 * 1024;
+/// Issues one uncapped learner search reads at most (200 pages of 100). No
+/// ordinary desk's routing window comes near it; it only stops a runaway
+/// (or hostile) pagination.
+pub const SEARCH_CEILING: usize = 20_000;
 pub const ROUTE_ACTIVITY_DAYS: i64 = 21;
 pub const MIN_ROUTE_RECENT_ACTUAL: u64 = 3;
 pub const MIN_ROUTE_FIRM_PREDICTIONS: u64 = 10;
@@ -118,6 +122,24 @@ fn int_of(v: Option<&Value>) -> i64 {
 fn bump_int(map: &mut Map<String, Value>, key: &str, by: i64) {
     let n = int_of(map.get(key)) + by;
     map.insert(key.to_owned(), json!(n));
+}
+
+/// Outcome names in the learner's own state: the model's tables and the
+/// confusion counts (for spotting legacy labels; see
+/// [`discovery::LEGACY_MOVED_INFIX`]).
+fn state_dests(state: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(Value::Object(model)) = state.get("model") {
+        for table in ["seen", "priors"] {
+            if let Some(Value::Object(t)) = model.get(table) {
+                out.extend(t.keys().cloned());
+            }
+        }
+    }
+    if let Some(Value::Object(confusion)) = state.get("confusion") {
+        out.extend(confusion.keys().flat_map(|pair| pair.split(" → ").map(str::to_owned)));
+    }
+    out
 }
 
 fn io_err(e: impl std::fmt::Display) -> String {
@@ -197,7 +219,7 @@ impl Watcher {
         };
         let found = discovery::fields(&jira, &cfg);
         let resolved_label = text(cfg.get("resolvedLabel"));
-        let labels = Labels {
+        let mut labels = Labels {
             resolved_label: if resolved_label.is_empty() {
                 RESOLVED_LABEL_FMT.replace("{project}", &project)
             } else {
@@ -212,6 +234,11 @@ impl Watcher {
                 .into_iter()
                 .filter(|p| safe_project_key(p))
                 .collect(),
+            legacy_moved_prefix: None,
+        };
+        labels.legacy_moved_prefix = match cfg.get(discovery::LEGACY_MOVED_PREFIX_KEY) {
+            Some(v) => Some(text(Some(v))).filter(|p| !p.trim().is_empty()),
+            None => labels.detect_legacy_prefix(state_dests(&state).iter().map(String::as_str)),
         };
         let dests = as_name_list(cfg.get("triageStatuses"));
         let mut resolved: BTreeSet<String> = as_name_list(cfg.get("resolvedStatuses")).into_iter().collect();
@@ -880,6 +907,19 @@ impl Watcher {
         Ok(())
     }
 
+    /// Every issue matching a polling-window search, up to
+    /// [`SEARCH_CEILING`]: a search that reaches it stops there and says so
+    /// in the error log rather than paging on without end.
+    pub fn search_window(&self, jql: &str) -> Vec<Map<String, Value>> {
+        let issues = self.jira.search(jql, &self.fields(), Some(SEARCH_CEILING));
+        if issues.len() >= SEARCH_CEILING {
+            self.log_error(&format!(
+                "search stopped at the {SEARCH_CEILING}-issue ceiling; later matches were not read: {jql}"
+            ));
+        }
+        issues
+    }
+
     /// SLOW loop: score earlier suggestions against the team's decisions and
     /// train on them.
     pub fn resolve_and_learn(&mut self) -> Result<(), String> {
@@ -894,11 +934,7 @@ impl Watcher {
         let issues = if self.dests.is_empty() {
             Vec::new()
         } else {
-            self.jira.search(
-                &format!("project = {} AND status CHANGED TO ({dest_list}) AFTER {since}", self.project),
-                &self.fields(),
-                None,
-            )
+            self.search_window(&format!("project = {} AND status CHANGED TO ({dest_list}) AFTER {since}", self.project))
         };
         for issue in &issues {
             let outcome = guarded(|| {
@@ -924,11 +960,10 @@ impl Watcher {
         }
         let resolved_list = quote_list(&self.resolved);
         let label = self.labels.resolved_label.clone();
-        let issues = self.jira.search(
-            &format!("project = {} AND status CHANGED TO ({resolved_list}) AFTER {since}", self.project),
-            &self.fields(),
-            None,
-        );
+        let issues = self.search_window(&format!(
+            "project = {} AND status CHANGED TO ({resolved_list}) AFTER {since}",
+            self.project
+        ));
         for issue in &issues {
             let outcome = guarded(|| {
                 let det = self.issue_details(issue);
@@ -1144,6 +1179,10 @@ impl Watcher {
         }
         self.state.insert("model".into(), lr.model.to_value());
         self.learner = lr;
+        if self.labels.legacy_moved_prefix.is_none() && !self.cfg.contains_key(discovery::LEGACY_MOVED_PREFIX_KEY) {
+            let found = self.labels.detect_legacy_prefix(self.learner.model.seen.keys().map(String::as_str));
+            self.labels.legacy_moved_prefix = found;
+        }
     }
 
     /// Which outcomes have earned a confident live label, judged by recent
