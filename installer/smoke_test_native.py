@@ -41,7 +41,8 @@ RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 ROOT = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "JiraOverlay"
 PERSONAL = {
     "jira_config.json": json.dumps({"domain": "example.invalid", "email": "smoke@example.invalid",
-                                    "token": "FAKE-smoke-token", "triageStatuses": ["With DEV"]}).encode(),
+                                    "token": "FAKE-smoke-token", "projectKey": "SD", "serviceDeskId": 1,
+                                    "serviceDeskName": "Smoke Desk", "triageStatuses": ["With DEV"]}).encode(),
     "triage_state.json": b'{"model": {}, "seenTransitions": []}',
     "triage_history.jsonl": b'{"key": "SD-1", "dest": "With DEV", "summary": "fake"}\n',
     "TRIAGE_REPORT.md": b"# fake report\n",
