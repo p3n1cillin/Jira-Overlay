@@ -77,7 +77,6 @@ pub struct Jira {
     stop: Option<Stop>,
     refusals: Mutex<HashSet<u16>>,
     incomplete_reads: AtomicU64,
-    last_success_epoch: Mutex<f64>,
     approx_count_ok: AtomicBool,
     log: Box<dyn Fn(&str) + Send + Sync>,
 }
@@ -94,7 +93,6 @@ impl Jira {
             stop: None,
             refusals: Mutex::default(),
             incomplete_reads: AtomicU64::new(0),
-            last_success_epoch: Mutex::new(0.0),
             approx_count_ok: AtomicBool::new(true),
             log: Box::new(|_| {}),
         }
@@ -126,10 +124,6 @@ impl Jira {
 
     fn incomplete(&self) {
         self.incomplete_reads.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub fn last_success_epoch(&self) -> f64 {
-        *self.last_success_epoch.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// HTTP status codes currently refusing access (401/403/404).
@@ -216,7 +210,6 @@ impl Jira {
     fn note_refusal(&self, method: Method, path: &str, status: u16) {
         let mut refusals = self.refusals.lock().unwrap_or_else(|p| p.into_inner());
         if status < 400 {
-            *self.last_success_epoch.lock().unwrap_or_else(|p| p.into_inner()) = jo_core::lifecycle::now_epoch();
             if path.contains("/search") {
                 refusals.clear();
             }

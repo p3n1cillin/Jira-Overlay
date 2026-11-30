@@ -9,10 +9,9 @@ use std::path::{Path, PathBuf};
 use chrono::{Duration, Local};
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::pyfmt::{py_str, truthy};
-use crate::support::{Counts, coverage_reason, segment_name};
+use crate::support::{Counts, bump, counts_json, coverage_reason, segment_name, ts_of};
 
 /// Unresolved intake predictions kept for context.
 pub const PENDING_CAP: usize = 4000;
@@ -85,16 +84,6 @@ fn counts(v: Option<&Value>) -> Counts {
     v.and_then(Value::as_object)
         .map(|m| m.iter().map(|(k, v)| (k.clone(), pair(Some(v)))).collect())
         .unwrap_or_default()
-}
-
-fn counts_json(c: &Counts) -> Value {
-    Value::Object(c.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
-}
-
-fn bump(table: &mut Counts, key: String, hit: u64) {
-    let row = table.entry(key).or_insert([0, 0]);
-    row[0] += 1;
-    row[1] += hit;
 }
 
 /// The cumulative metrics dict (`_metrics`).
@@ -236,6 +225,7 @@ impl LiveMetrics {
         cutoff: &str,
         canonical: &dyn Fn(&str) -> String,
     ) {
+        let empty = Map::new();
         for raw in text.lines() {
             if raw.trim().is_empty() {
                 continue;
@@ -254,10 +244,10 @@ impl LiveMetrics {
                 continue;
             }
             self.routed += 1;
-            let context: Map<String, Value> = if rec.get("review").is_some_and(|r| !r.is_null()) {
-                rec.clone()
+            let context: &Map<String, Value> = if rec.get("review").is_some_and(|r| !r.is_null()) {
+                &rec
             } else {
-                pending.get(&key).cloned().unwrap_or_default()
+                pending.get(&key).unwrap_or(&empty)
             };
             let reason = coverage_reason(&rec, pending.get(&key), self.routed_keys.contains(&key));
             *self.coverage_reasons.entry(reason.to_owned()).or_insert(0) += 1;
@@ -368,7 +358,7 @@ impl MetricsCache {
         if file.by_ref().take(size).read_to_end(&mut prefix).is_err() {
             return;
         }
-        if prefix.len() as u64 == size && hex::encode(Sha256::digest(&prefix)) == hash {
+        if prefix.len() as u64 == size && crate::storage::sha256_hex(&prefix) == hash {
             self.offset = size;
         }
     }
@@ -379,8 +369,7 @@ impl MetricsCache {
             self.reset();
         }
         let cutoff = (Local::now().naive_local() - Duration::days(30)).format("%Y-%m-%d %H:%M:%S").to_string();
-        let expire =
-            |m: &mut LiveMetrics| m.recent_events.retain(|r| r.get("ts").map(py_str).unwrap_or_default() >= cutoff);
+        let expire = |m: &mut LiveMetrics| m.recent_events.retain(|r| *ts_of(r) >= *cutoff);
         expire(self.metrics.as_mut().expect("reset above"));
         let Ok(size) = fs::metadata(&self.log).map(|m| m.len()) else { return self.metrics.as_ref().expect("set") };
         if size < self.offset {
@@ -413,9 +402,5 @@ impl MetricsCache {
 
     pub fn pending_json(&self) -> Value {
         Value::Object(self.pending.iter().map(|(k, v)| (k.clone(), Value::Object(v.clone()))).collect())
-    }
-
-    pub fn log(&self) -> &Path {
-        &self.log
     }
 }

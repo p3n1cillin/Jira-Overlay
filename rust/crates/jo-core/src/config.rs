@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
-use crate::atomic::{WriteOptions, to_json_pretty, write_atomic};
+use crate::atomic::{WriteOptions, read_object, to_json_pretty, write_atomic};
 use crate::{dpapi, jql};
 
 pub type Config = Map<String, Value>;
@@ -208,17 +208,6 @@ pub fn load(path: &Path) -> Option<Config> {
     Some(cfg)
 }
 
-fn read_object(path: &Path) -> Config {
-    fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| match v {
-            Value::Object(m) => Some(m),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
 /// The overlay's save: a read-merge-write of the file on disk.
 ///
 /// * Overlay-owned keys come from `cfg`; ones absent from `cfg` are removed
@@ -283,7 +272,9 @@ fn write_config(path: &Path, merged: &Config) -> io::Result<()> {
         let _ = fs::copy(path, bak);
     }
     let data = to_json_pretty(merged, 2).map_err(io::Error::other)?;
-    write_atomic(path, &data, WriteOptions::default())
+    // Retry the replace: antivirus or the other component reading the file
+    // can hold it for a moment (the learner saves this file too).
+    write_atomic(path, &data, WriteOptions { retry_replace: true, ..Default::default() })
 }
 
 /// Read-only view used by the guardian: are credentials present?

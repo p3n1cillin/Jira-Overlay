@@ -174,10 +174,13 @@ pub fn outcome_statuses(
     (picked, rest)
 }
 
+/// How versions before configurable move labels named a ticket moved into
+/// another project: `Proclaim bug (moved to <KEY>)`.
+const LEGACY_MOVED_PREFIX: &str = "Proclaim bug (moved to ";
+
 /// Outcome labels and the legacy-label mapping.
 #[derive(Clone, Debug, Default)]
 pub struct Labels {
-    pub project: String,
     pub resolved_label: String,
     pub moved_label_fmt: String,
     pub moved_label_overrides: Map<String, Value>,
@@ -195,11 +198,13 @@ impl Labels {
 
     /// Map labels written by older versions to today's outcome names.
     pub fn canonical_dest(&self, dest: &str) -> String {
-        for project_key in &self.move_targets {
-            let legacy = format!("Proclaim bug (moved to {project_key})");
-            let current = self.moved_label(project_key);
-            if dest == legacy && current != legacy {
-                return current;
+        // Only `<LEGACY_MOVED_PREFIX><project key>)` can be a legacy label.
+        if let Some(key) = dest.strip_prefix(LEGACY_MOVED_PREFIX).and_then(|rest| rest.strip_suffix(')')) {
+            for project_key in self.move_targets.iter().filter(|p| *p == key) {
+                let current = self.moved_label(project_key);
+                if current != dest {
+                    return current;
+                }
             }
         }
         dest.to_owned()
@@ -244,7 +249,6 @@ mod tests {
     #[test]
     fn labels() {
         let labels = Labels {
-            project: "HD".into(),
             resolved_label: "Passed to Networks".into(),
             moved_label_fmt: "Moved to {project}".into(),
             moved_label_overrides: json!({"PPS": "Proclaim bug"}).as_object().unwrap().clone(),

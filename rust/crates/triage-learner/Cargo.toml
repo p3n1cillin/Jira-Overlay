@@ -12,15 +12,12 @@ hex = "0.4.3"
 indexmap = { version = "2.14.2", features = ["serde"] }
 jo-core = { version = "0.1.0", path = "../jo-core" }
 jo-jira = { version = "0.1.0", path = "../jo-jira" }
-regex = "1.13.2"
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.11.2"
 triage-engine = { version = "0.1.0", path = "../triage-engine" }
 tempfile = "3.27.0"
 zip = "9.8.2"
+serde = "1.0.229"
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tempfile = "3.27.0"

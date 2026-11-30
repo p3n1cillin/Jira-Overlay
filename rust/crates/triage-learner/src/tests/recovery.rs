@@ -99,9 +99,6 @@ impl Cycle for Fake {
         self.events.borrow_mut().push("health");
         Ok(())
     }
-    fn close(&mut self) {
-        self.events.borrow_mut().push("closed");
-    }
 }
 
 fn runtime(cancel: bool) -> Fake {
@@ -118,11 +115,11 @@ fn discovery_retries_and_quit_interrupts_its_backoff() {
     let mut w = runtime(false);
     run_forever(&mut w);
     assert_eq!(*w.stop.waits.borrow(), [30.0]);
-    assert_eq!(*w.events.borrow(), ["health", "backfill", "predict", "closed"]);
+    assert_eq!(*w.events.borrow(), ["health", "backfill", "predict"]);
 
     let mut w = runtime(true);
     run_forever(&mut w);
-    assert_eq!(*w.events.borrow(), ["health", "closed"]);
+    assert_eq!(*w.events.borrow(), ["health"]);
     assert!(w.state.get("runtimeProblem").is_some_and(|p| p.as_str().is_some_and(|s| !s.is_empty())));
 }
 
