@@ -61,6 +61,9 @@ Type: files; Name: "{app}\setup.bat"
 Type: files; Name: "{app}\setup.ps1"
 Type: files; Name: "{app}\update.bat"
 Type: files; Name: "{app}\requirements.txt"
+; Trusted update keys come only from the build being installed: a build
+; without update-signing.pub leaves automatic installation off (notify-only).
+Type: files; Name: "{app}\update-signing.pub"
 
 #endif
 [Files]
@@ -96,6 +99,9 @@ var
   StartupSelectionRoot: String;
   RequestedStartup: Boolean;
   PreparedSource: String;
+#ifdef Native
+  AppsStopped, Relaunched: Boolean;
+#endif
 
 function ReadResult(var Value: String): Boolean;
 var Data: AnsiString;
@@ -117,6 +123,58 @@ begin Result := not HasFlag('NOSHORTCUTS'); end;
 
 function LaunchApplication: Boolean;
 begin Result := not HasFlag('NOLAUNCH') and not FileExists(ExpandConstant('{app}\.jira-overlay-security-hold')); end;
+
+#ifdef Native
+// /RELAUNCH (the app's signed share update): start the apps again after a
+// successful install. /NOLAUNCH and the security hold always win.
+function RelaunchApplication: Boolean;
+begin Result := HasFlag('RELAUNCH') and LaunchApplication; end;
+
+// /UPDATESOURCE="\\server\share\folder" or "X:\folder": the update source preset.
+function UpdateSourceValid(Value: String): Boolean;
+var I: Integer;
+begin
+  Result := Value = '';
+  if Result then exit;
+  if (Length(Value) > 1024) or (Pos('"', Value) > 0) or (Pos('/', Value) > 0) or (Pos('..', Value) > 0) then exit;
+  if Length(Value) < 3 then exit;
+  for I := 1 to Length(Value) do
+    if Ord(Value[I]) < 32 then exit;
+  // \\server\share (not \\?\ or \\.\ device paths) or X:\
+  if Copy(Value, 1, 2) = '\\' then
+    Result := (Copy(Value, 3, 1) <> '?') and (Copy(Value, 3, 1) <> '.')
+  else
+    Result := (Copy(Value, 2, 2) = ':\') and (Pos(Uppercase(Copy(Value, 1, 1)), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') > 0);
+end;
+
+procedure WriteUpdateSource;
+var Value: String;
+begin
+  Value := ExpandConstant('{param:UPDATESOURCE|}');
+  if Value = '' then exit; // keep any earlier preset (silent updates pass none)
+  if not SaveStringToFile(ExpandConstant('{app}\update_source.txt'), UTF8Encode(Value) + #13#10, False) then
+    RaiseException('[JIRA-I140] Cannot write update_source.txt. Program files are installed. Run setup again.');
+end;
+
+procedure RelaunchAfterUpdate;
+var Code: Integer;
+begin
+  if Relaunched or not RelaunchApplication then exit;
+  if not FileExists(InstallRoot + '\JiraOverlay.exe') then exit;
+  Relaunched := True;
+  if not ExecAsOriginalUser(InstallRoot + '\JiraOverlay.exe', '--resume', InstallRoot,
+    SW_SHOWNORMAL, ewNoWait, Code) then
+    Log('Relaunch failed: ' + SysErrorMessage(Code));
+end;
+
+// A silent update that failed or was cancelled after Prepare closed the apps:
+// start the version that is still installed rather than leave them closed
+// until the next sign-in. The hold and /NOLAUNCH still win.
+procedure DeinitializeSetup;
+begin
+  if AppsStopped then RelaunchAfterUpdate;
+end;
+#endif
 
 function HasExistingLearner(Root: String): Boolean;
 begin
@@ -230,6 +288,12 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var Source, Detail: String;
 begin
   Result := '';
+#ifdef Native
+  if not UpdateSourceValid(ExpandConstant('{param:UPDATESOURCE|}')) then begin
+    Result := '[JIRA-I140] /UPDATESOURCE must be a UNC (\\server\share\folder) or drive (X:\folder) path. Nothing was changed.';
+    exit;
+  end;
+#endif
   InstallRoot := WizardDirValue;
   AlreadyInstalled := FileExists(InstallRoot + '\unins000.exe');
   RequestedStartup := WizardIsTaskSelected('startup');
@@ -246,6 +310,9 @@ begin
   PreparationPage.Show;
   ShowingPreparation := True;
   try
+#ifdef Native
+    AppsStopped := True;
+#endif
     if not RunHelper('Prepare', Source, Helper, False) then begin
       if not ReadResult(Detail) then Detail := 'Preparation failed. No application code was replaced.';
       Result := Detail;
@@ -265,7 +332,14 @@ begin
       if not ReadResult(Detail) then Detail := '[JIRA-I130] Startup registration failed.';
       RaiseException(Detail + ' Program files are installed. Run setup again to repair startup registration.');
     end;
+#ifdef Native
+    WriteUpdateSource;
+#endif
   end;
+#ifdef Native
+  // ssDone comes only after a successful install.
+  if CurStep = ssDone then RelaunchAfterUpdate;
+#endif
 end;
 
 function InitializeUninstall: Boolean;

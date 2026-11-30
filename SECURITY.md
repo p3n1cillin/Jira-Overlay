@@ -32,6 +32,98 @@ Updates trust HTTPS and the publisher account at
 the package manifest protect integrity, not against a compromised publisher
 account. Packages contain code only. The updater does not send Jira credentials
 or ticket data, and never replaces personal configuration or learner files.
+The GitHub check stays notify-only: nothing downloaded from GitHub is executed.
+
+## Signed automatic updates from an IT share (native build, opt-in)
+
+The native build can install updates by itself, but only from a folder or file
+share that the organisation's IT runs, and only when **both** are true:
+
+- an update source is configured: `updateSource` in `jira_config.json`, or the
+  install-time preset `/UPDATESOURCE="\\server\share\folder"` (stored in
+  `update_source.txt`; an empty `updateSource` overrides it and turns it off);
+- the installed build ships `update-signing.pub`, the Ed25519 public key(s) the
+  installation trusts, staged by `build_installer_rust.py --update-key`.
+
+Without either, behaviour is unchanged (GitHub notify-only). Nothing is
+hard-coded: the source, the keys and the schedule come from the deployment.
+How IT publishes and presets the source is in
+[docs/INSTALLATION.md](docs/INSTALLATION.md#automatic-updates-from-an-it-share-optional).
+
+### Threat model
+
+The share is **not** trusted: assume anyone who can write to it may replace
+any file. The trust anchor is the public key file in the installation folder,
+which only an installer build (or a signed update) can change. Each release is
+`latest.json` (product, version, installer name, size, SHA-256, published
+time), `latest.json.sig` (an Ed25519 signature over the manifest's exact bytes)
+and `JiraOverlay-<version>-Setup.exe`.
+
+| Attack | Defence |
+| --- | --- |
+| Replace or modify the installer | Size and SHA-256 come from the signed manifest; a mismatch is never staged (`JIRA-U311`). The staged copy is hashed again immediately before setup starts, under a handle that denies writes, renames and deletes (`JIRA-U320`). |
+| Forge or edit the manifest, or remove the signature | Strict Ed25519 verification (`verify_strict`) over the exact bytes, before the JSON is even parsed (`JIRA-U303`). |
+| Replay an older signed release (downgrade) | Only a version strictly newer than the running build is accepted; setup also refuses downgrades. |
+| Withhold updates (freeze) or delete files | Signing cannot prevent this; it only delays updates. A release withdrawn from the share is not installed later from the local stage. Watch `app_update_status.json`. |
+| Path or name tricks | The installer must be the bare name `JiraOverlay-<version>-Setup.exe` for the signed version; the source must be an absolute UNC or drive path; staging folders refuse links/junctions. |
+| Resource exhaustion | Manifest ≤ 16 KB, signature ≤ 1 KB, key file ≤ 4 KB, installer ≤ 150 MB; failures back off for 6 hours. |
+| Stolen signing key | Anyone holding it and able to write to the share can run code on every client. Hence the key custody and ACL rules below. |
+| Local attacker who can write the installation folder | Out of scope: they could replace `JiraOverlay.exe` directly. The security hold file still blocks staging and installing. |
+
+### Defender-relevant behaviour
+
+The earlier Python auto-updater was flagged (incident 7831) for a PowerShell
+monitor with an execution-policy override, scheduled-task registration and a
+silent installer launched from a script chain. The share updater avoids all of
+these:
+
+- no PowerShell, script host, scheduled task, service, execution-policy change,
+  remote-memory API or forced termination;
+- the installer is copied into the app-owned `<install>\.app-updates\staged\`
+  folder, never `%TEMP%`, and only after its signature and hash verify;
+- `JiraOverlay.exe` starts it directly as an ordinary child process with fixed
+  arguments (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOMIGRATE /RELAUNCH
+  /DIR=... /LOG=...`); setup's log stays in `.app-updates`;
+- setup closes the apps through the existing per-installation stop event and
+  waits for them to save; `/RELAUNCH` starts `JiraOverlay.exe --resume` as the
+  same user only after a successful install and never under the security hold;
+- updates install when the user has been idle for 10 minutes, or at the next
+  start-up before the apps open, or when the user chooses to install now.
+
+Inno Setup itself still unpacks its setup engine and the lifecycle helper into
+a temporary folder, exactly as a manual install does. This removes the
+behaviours behind the earlier alert; it is not a promise of zero alerts.
+Authenticode-signing the installer (see above) is still recommended so endpoint
+policy can identify the publisher. Never add folder exclusions for it.
+
+### Share permissions
+
+- **Users:** Read (and list) on the release folder only. Clients never write to it.
+- **IT release managers:** Modify. Nobody else gets write, including through
+  inherited "Everyone/Authenticated Users: Change" permissions on a parent share.
+- Audit writes to the folder if your file server supports it.
+
+Signatures keep a widely writable share from distributing tampered code, but
+write access still lets anyone delete or withhold releases.
+
+### Signing-key custody and rotation
+
+- Create the key pair with `jo-release keygen` on the release manager's PC. The
+  private key (`%USERPROFILE%\.jira-overlay-signing\update-signing.key`) is
+  created with a DACL that allows only the current user; keygen never
+  overwrites a key.
+- Back the private key up offline straight away, e.g. as an attachment in the
+  IT KeePass vault. Without it, clients can only be moved to a new key by a
+  manual reinstall.
+- Never copy the private key to the share, the repository, a build agent's
+  workspace or an installer. `build_installer_rust.py` refuses a private key.
+- **Rotation:** create the new key; build a release whose `update-signing.pub`
+  lists the old and the new key (one per line) and publish it signed with the
+  old key; once every client runs it, sign with the new key; later builds can
+  drop the old key.
+- **Suspected compromise:** stop publishing, place the security hold where
+  needed, build with only a new key and redeploy it manually (an attacker
+  holding the old key could otherwise race a signed rotation).
 
 ## Reporting a vulnerability
 

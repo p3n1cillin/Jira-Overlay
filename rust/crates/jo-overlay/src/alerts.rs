@@ -1,10 +1,12 @@
-//! New-ticket detection, toast text and the alert popup's grouping.
+//! New-ticket detection, notification-card text and the alert popup's
+//! grouping.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
 use crate::model::Issue;
+use crate::notify::{Kind, Line, Notice, Target, Tone};
 use crate::util;
 
 /// The seen-set with its two-poll grace (Python `_seen_newly_ids` and
@@ -52,108 +54,83 @@ pub fn suggestion_hint(label: &str, review: bool) -> String {
     if review { format!("⚠\u{FE0E} {core}") } else { format!("→ {core}") }
 }
 
-/// Title/body for a new-ticket toast (Python `_compose_alert`). `truly_new`
-/// keeps the order tickets were seen in.
-pub fn compose_alert(
-    truly_new: &[String],
-    summaries: &HashMap<String, String>,
-    queues_by_key: &HashMap<String, String>,
-    suggestions: &Map<String, Value>,
-) -> (String, String) {
-    let empty = String::new();
+/// The card for new alert-queue tickets. `truly_new` keeps the order the
+/// tickets were seen in. One ticket: its queue in the title, the key and
+/// summary, then the learner's hint; clicking opens it in quick view.
+/// Several: how many (and the queue when they share one), the first one or
+/// two; clicking opens the alert queue's list.
+pub fn new_tickets_notice(truly_new: &[String], issues: &[Issue], suggestions: &Map<String, Value>) -> Notice {
+    let find = |key: &str| issues.iter().find(|i| i.key == key);
+    let queues: HashSet<&str> =
+        truly_new.iter().filter_map(|k| find(k)).map(|i| i.queue.as_str()).filter(|q| !q.is_empty()).collect();
+    let queue = (queues.len() == 1).then(|| queues.iter().next().copied()).flatten();
     if let [key] = truly_new {
-        let summary = summaries.get(key).unwrap_or(&empty);
-        let src = queues_by_key.get(key).unwrap_or(&empty);
-        let title = format!("Jira — {key}");
-        let mut body = if !summary.is_empty() {
-            util::take_chars(summary, 120)
-        } else if !src.is_empty() {
-            format!("New ticket in {src}")
-        } else {
-            "New ticket in alert queue".to_owned()
-        };
-        // The queue it landed in says where the desk wants it to go.
-        if !summary.is_empty() && !src.is_empty() {
-            body.push_str(&format!("\nIn {src}"));
-        }
+        let title = queue.map_or_else(|| "New ticket".to_owned(), |q| format!("New ticket in {q}"));
+        let mut lines = vec![Line::ticket(key, find(key).and_then(|i| i.summary.as_deref()))];
         if let Some((label, review)) = suggestion(suggestions, key) {
-            body.push_str(&format!("\n{} {label}", if review { "⚠" } else { "💡" }));
+            lines.push(Line::text(suggestion_hint(&label, review), if review { Tone::Warn } else { Tone::Ok }));
         }
-        return (title, body);
+        return Notice::new(Kind::NewTicket, title, lines, Target::Ticket(key.clone()), format!("new:{key}"));
     }
-    let title = format!("Jira — {} new tickets", truly_new.len());
-    let mut lines: Vec<String> = truly_new
-        .iter()
-        .take(3)
-        .map(|key| {
-            let summary = summaries.get(key).unwrap_or(&empty);
-            let src = queues_by_key.get(key).unwrap_or(&empty);
-            let mut line = if !summary.is_empty() {
-                format!("{key}: {}", util::take_chars(summary, 60))
-            } else if !src.is_empty() {
-                format!("{key} · {src}")
-            } else {
-                key.clone()
-            };
-            if let Some((label, review)) = suggestion(suggestions, key) {
-                line.push_str(&format!(" {} {label}", if review { "⚠" } else { "💡" }));
-            }
-            line
-        })
-        .collect();
-    if truly_new.len() > 3 {
-        lines.push(format!("…and {} more", truly_new.len() - 3));
-    }
-    (title, lines.join("\n"))
+    let n = truly_new.len();
+    let title = match queue {
+        Some(q) => format!("{n} new tickets in {q}"),
+        None => format!("{n} new tickets"),
+    };
+    let lines = ticket_lines(truly_new, |k| find(k).and_then(|i| i.summary.clone()));
+    Notice::new(Kind::NewTicket, title, lines, Target::AlertQueue, format!("new:{}", truly_new.join(",")))
 }
 
-/// One `KEY: summary` line (summary cut at 60), or the bare key.
-fn key_line(key: &str, summary: Option<&str>) -> String {
-    match summary.filter(|s| !s.is_empty()) {
-        Some(summary) => format!("{key}: {}", util::take_chars(summary, 60)),
-        None => key.to_owned(),
+/// Up to two body lines for `keys`: each ticket, or the first and "and n
+/// more".
+pub fn ticket_lines(keys: &[String], summary: impl Fn(&str) -> Option<String>) -> Vec<Line> {
+    match keys {
+        [] => Vec::new(),
+        [one] => vec![Line::ticket(one, summary(one).as_deref())],
+        [a, b] => vec![Line::ticket(a, summary(a).as_deref()), Line::ticket(b, summary(b).as_deref())],
+        [first, rest @ ..] => {
+            vec![
+                Line::ticket(first, summary(first).as_deref()),
+                Line::text(format!("and {} more", rest.len()), Tone::Dim),
+            ]
+        }
     }
 }
 
-/// The one toast after a snooze: how many arrived, and up to three keys.
-pub fn compose_catch_up(keys: &[String], summaries: &HashMap<String, String>) -> (String, String) {
+/// The one card after a snooze: how many arrived, and which.
+pub fn catch_up_notice(keys: &[String], issues: &[Issue]) -> Notice {
     let n = keys.len();
-    let title = format!("Jira — {n} {} arrived while snoozed", if n == 1 { "ticket" } else { "tickets" });
-    let mut lines: Vec<String> =
-        keys.iter().take(3).map(|k| key_line(k, summaries.get(k).map(String::as_str))).collect();
-    if n > 3 {
-        lines.push(format!("…and {} more", n - 3));
-    }
-    (title, lines.join("\n"))
+    let title = format!("{n} {} arrived while snoozed", if n == 1 { "ticket" } else { "tickets" });
+    let lines = ticket_lines(keys, |k| issues.iter().find(|i| i.key == k).and_then(|i| i.summary.clone()));
+    let target = match keys {
+        [one] => Target::Ticket(one.clone()),
+        _ => Target::AlertQueue,
+    };
+    Notice::new(Kind::CatchUp, title, lines, target, format!("catchup:{}", keys.join(",")))
 }
 
-/// Toast for tickets whose SLA newly has under `minutes` left.
-pub fn compose_at_risk(newly: &[(String, Option<String>)], minutes: i64) -> (String, String) {
+/// The card for tickets whose SLA newly has under `minutes` left. Several
+/// open `open_many` (the at-risk list in Jira) when given.
+pub fn at_risk_notice(newly: &[(String, Option<String>)], minutes: i64, open_many: Option<String>) -> Notice {
     let left = format!("Under {minutes} min of SLA left");
+    let keys: Vec<String> = newly.iter().map(|(k, _)| k.clone()).collect();
     if let [(key, summary)] = newly {
-        let body = match summary.as_deref().filter(|s| !s.is_empty()) {
-            Some(summary) => format!("{}\n{left}", util::take_chars(summary, 120)),
-            None => left,
-        };
-        return (format!("SLA at risk — {key}"), body);
+        let lines = vec![Line::ticket(key, summary.as_deref()), Line::text(left, Tone::Warn)];
+        return Notice::new(Kind::AtRisk, "SLA at risk", lines, Target::Ticket(key.clone()), format!("risk:{key}"));
     }
-    let mut lines: Vec<String> = newly.iter().take(3).map(|(k, s)| key_line(k, s.as_deref())).collect();
-    if newly.len() > 3 {
-        lines.push(format!("…and {} more", newly.len() - 3));
-    }
-    lines.push(left);
-    (format!("SLA at risk — {} tickets", newly.len()), lines.join("\n"))
-}
-
-/// Toast inputs from the fetched tickets: `(summaries, queues_by_key)`.
-pub fn lookups(issues: &[Issue]) -> (HashMap<String, String>, HashMap<String, String>) {
-    let mut summaries = HashMap::new();
-    let mut queues = HashMap::new();
-    for issue in issues {
-        summaries.insert(issue.key.clone(), issue.summary.clone().unwrap_or_default());
-        queues.insert(issue.key.clone(), issue.queue.clone());
-    }
-    (summaries, queues)
+    let (first, summary) = &newly[0];
+    let lines = vec![
+        Line::ticket(first, summary.as_deref()),
+        Line::text(format!("and {} more · under {minutes} min left", newly.len() - 1), Tone::Warn),
+    ];
+    let target = open_many.map_or(Target::Overlay, Target::Url);
+    Notice::new(
+        Kind::AtRisk,
+        format!("{} tickets near SLA breach", newly.len()),
+        lines,
+        target,
+        format!("risk:{}", keys.join(",")),
+    )
 }
 
 /// Group issues by source queue, one entry per ticket (Python
@@ -332,20 +309,23 @@ mod tests {
     }
 
     #[test]
-    fn catch_up_and_at_risk_toasts() {
-        let s: HashMap<String, String> = [("SD-1".to_owned(), "Printer on fire".to_owned())].into();
+    fn catch_up_and_at_risk_cards() {
+        let issues = [Issue::new("SD-1", Some("Printer on fire"), "Open")];
         let keys: Vec<String> = (1..=5).map(|i| format!("SD-{i}")).collect();
-        let (title, body) = compose_catch_up(&keys, &s);
-        assert_eq!(title, "Jira — 5 tickets arrived while snoozed");
-        assert_eq!(body, "SD-1: Printer on fire\nSD-2\nSD-3\n…and 2 more");
-        assert_eq!(compose_catch_up(&keys[..1], &s).0, "Jira — 1 ticket arrived while snoozed");
+        let n = catch_up_notice(&keys, &issues);
+        assert_eq!(n.text(), "5 tickets arrived while snoozed\nSD-1 Printer on fire\nand 4 more");
+        assert_eq!(n.target, Target::AlertQueue);
+        let one = catch_up_notice(&keys[..1], &issues);
+        assert_eq!(one.title, "1 ticket arrived while snoozed");
+        assert_eq!(one.target, Target::Ticket("SD-1".into()));
 
-        let (title, body) = compose_at_risk(&[("SD-7".into(), Some("VPN down".into()))], 30);
-        assert_eq!((title.as_str(), body.as_str()), ("SLA at risk — SD-7", "VPN down\nUnder 30 min of SLA left"));
+        let n = at_risk_notice(&[("SD-7".into(), Some("VPN down".into()))], 30, Some("https://x/list".into()));
+        assert_eq!(n.text(), "SLA at risk\nSD-7 VPN down\nUnder 30 min of SLA left");
+        assert_eq!((n.target, n.dedupe.as_str()), (Target::Ticket("SD-7".into()), "risk:SD-7"));
         let many: Vec<(String, Option<String>)> = (1..=4).map(|i| (format!("SD-{i}"), None)).collect();
-        let (title, body) = compose_at_risk(&many, 15);
-        assert_eq!(title, "SLA at risk — 4 tickets");
-        assert_eq!(body, "SD-1\nSD-2\nSD-3\n…and 1 more\nUnder 15 min of SLA left");
+        let n = at_risk_notice(&many, 15, Some("https://x/list".into()));
+        assert_eq!(n.text(), "4 tickets near SLA breach\nSD-1 (no summary)\nand 3 more · under 15 min left");
+        assert_eq!(n.target, Target::Url("https://x/list".into()), "several open the at-risk list");
     }
 
     #[test]
@@ -358,40 +338,29 @@ mod tests {
     }
 
     #[test]
-    fn toast_text() {
-        let s = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let (title, body) = compose_alert(
-            &["SD-9".into()],
-            &s(&[("SD-9", "Printer on fire")]),
-            &s(&[("SD-9", "Escalations")]),
-            &Map::new(),
-        );
-        assert_eq!(title, "Jira — SD-9");
-        assert_eq!(body, "Printer on fire\nIn Escalations");
+    fn new_ticket_cards() {
+        let mut issues = vec![Issue::new("SD-9", Some("Printer on fire"), "Escalations")];
+        let n = new_tickets_notice(&["SD-9".into()], &issues, &Map::new());
+        assert_eq!(n.text(), "New ticket in Escalations\nSD-9 Printer on fire");
+        assert_eq!((n.kind, n.target.clone()), (Kind::NewTicket, Target::Ticket("SD-9".into())));
 
-        let (_, body) =
-            compose_alert(&["SD-9".into()], &s(&[("SD-9", "")]), &s(&[("SD-9", "Escalations")]), &Map::new());
-        assert_eq!(body, "New ticket in Escalations");
-        let (_, body) = compose_alert(&["SD-9".into()], &s(&[]), &s(&[]), &Map::new());
-        assert_eq!(body, "New ticket in alert queue");
+        let hint = map(json!({"SD-9": {"label": "Power cycle — because: printer", "review": true}}));
+        let n = new_tickets_notice(&["SD-9".into()], &issues, &hint);
+        assert_eq!(n.lines[1], Line::text("⚠\u{FE0E} Power cycle", Tone::Warn), "the learner's hint, short");
+        let hint = map(json!({"SD-9": {"label": "With DEV · 92%"}}));
+        assert_eq!(new_tickets_notice(&["SD-9".into()], &issues, &hint).lines[1].tone, Tone::Ok);
 
-        let keys: Vec<String> = (0..5).map(|i| format!("SD-{i}")).collect();
-        let (title, body) = compose_alert(&keys, &s(&[]), &s(&[]), &map(json!({"SD-1": {"label": "Password reset"}})));
-        assert_eq!(title, "Jira — 5 new tickets");
-        assert_eq!(body.lines().count(), 4);
-        assert!(body.ends_with("…and 2 more"));
-        assert!(body.contains("SD-1 💡 Password reset"));
+        let n = new_tickets_notice(&["SD-1".into()], &[], &Map::new());
+        assert_eq!(n.text(), "New ticket\nSD-1 (no summary)", "nothing known but the key");
 
-        let (_, body) = compose_alert(
-            &["SD-9".into()],
-            &s(&[("SD-9", "Printer on fire")]),
-            &s(&[("SD-9", "Escalations")]),
-            &map(json!({"SD-9": {"label": "Power cycle", "review": true}})),
-        );
-        assert_eq!(body, "Printer on fire\nIn Escalations\n⚠ Power cycle");
-
-        let long = "y".repeat(200);
-        let (_, body) = compose_alert(&["A".into(), "B".into()], &s(&[("A", &long)]), &s(&[("B", "Q")]), &Map::new());
-        assert_eq!(body, format!("A: {}\nB · Q", "y".repeat(60)));
+        issues.push(Issue::new("SD-10", None, "Escalations"));
+        let n = new_tickets_notice(&["SD-9".into(), "SD-10".into()], &issues, &Map::new());
+        assert_eq!(n.text(), "2 new tickets in Escalations\nSD-9 Printer on fire\nSD-10 (no summary)");
+        assert_eq!(n.target, Target::AlertQueue);
+        issues.push(Issue::new("SD-11", None, "Billing"));
+        let keys: Vec<String> = ["SD-9", "SD-10", "SD-11"].map(String::from).to_vec();
+        let n = new_tickets_notice(&keys, &issues, &Map::new());
+        assert_eq!(n.text(), "3 new tickets\nSD-9 Printer on fire\nand 2 more", "two queues: none named");
+        assert_eq!(n.dedupe, "new:SD-9,SD-10,SD-11");
     }
 }

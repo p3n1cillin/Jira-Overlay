@@ -69,9 +69,6 @@ pub fn status(code: u16) -> Result<Response, TransportError> {
 pub struct Recorded {
     pub urls: Vec<String>,
     pub opened: Vec<PathBuf>,
-    pub toasts: Vec<(String, String)>,
-    /// What clicking each toast would open, in toast order.
-    pub toast_urls: Vec<Option<String>>,
     pub beeps: usize,
     pub messages: Vec<(String, String)>,
     pub questions: Vec<(String, String)>,
@@ -86,6 +83,8 @@ pub struct FakePlatform {
     pub startup_on: Mutex<bool>,
     pub open_fails: Mutex<bool>,
     pub work_area: Mutex<Option<WorkArea>>,
+    /// Windows' "do not disturb" as this platform reports it.
+    pub quiet: Mutex<bool>,
 }
 
 impl Default for FakePlatform {
@@ -97,6 +96,7 @@ impl Default for FakePlatform {
             startup_on: Mutex::new(false),
             open_fails: Mutex::new(false),
             work_area: Mutex::new(Some(WorkArea { left: 0, top: 0, right: 1920, bottom: 1032 })),
+            quiet: Mutex::new(false),
         }
     }
 }
@@ -122,11 +122,6 @@ impl Platform for FakePlatform {
     fn open_document(&self, path: &Path) {
         self.log.lock().unwrap().opened.push(path.to_path_buf());
     }
-    fn toast(&self, title: &str, body: &str, open: Option<&str>) {
-        let mut log = self.log.lock().unwrap();
-        log.toasts.push((title.to_owned(), body.to_owned()));
-        log.toast_urls.push(open.map(str::to_owned));
-    }
     fn beep(&self) {
         self.log.lock().unwrap().beeps += 1;
     }
@@ -146,6 +141,9 @@ impl Platform for FakePlatform {
     fn set_startup(&self, enable: bool) -> bool {
         self.log.lock().unwrap().startup.push(enable);
         *self.startup_ok.lock().unwrap()
+    }
+    fn do_not_disturb(&self) -> bool {
+        *self.quiet.lock().unwrap()
     }
     fn work_area(&self, _x: i32, _y: i32) -> Option<WorkArea> {
         *self.work_area.lock().unwrap()

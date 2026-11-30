@@ -8,7 +8,28 @@ use crate::{hotkey, stats, theme, util};
 /// Settings this build added after `jo_core::config::OVERLAY_KEYS` was
 /// fixed. The shared save treats unknown keys as another tool's and keeps
 /// the copy on disk, so `Shared::save` writes these explicitly.
-pub const EXTRA_KEYS: [&str; 5] = ["slaAtRiskMinutes", "slaAtRiskToast", "hotkey", "theme", "compactRows"];
+pub const EXTRA_KEYS: [&str; 11] = [
+    "slaAtRiskMinutes",
+    "slaAtRiskToast",
+    "hotkey",
+    "theme",
+    "compactRows",
+    "searchHotkey",
+    "alertAssigned",
+    "alertReplies",
+    "alertMentions",
+    "alertMineAtRisk",
+    "overlayView",
+];
+
+/// The smart alerts' switches: `(config key, Settings label)`, all on by
+/// default.
+pub const SMART_ALERTS: [(&str, &str); 4] = [
+    ("alertAssigned", "A ticket is assigned to me"),
+    ("alertReplies", "A customer replies on one of my tickets"),
+    ("alertMentions", "I'm mentioned in a comment"),
+    ("alertMineAtRisk", "One of my tickets nears its SLA breach"),
+];
 
 /// At-risk warning choices (minutes left; 0 = off).
 pub const AT_RISK_CHOICES: [(i64, &str); 4] = [(0, "Off"), (15, "15 min"), (30, "30 min"), (60, "1 hour")];
@@ -41,7 +62,13 @@ pub struct SettingsForm {
     pub theme: String,
     /// Tighter queue rows for long lists (`compactRows`).
     pub compact_rows: bool,
+    /// The quick-search hotkey (`searchHotkey`).
+    pub search_hotkey: String,
+    /// The smart alerts, in [`SMART_ALERTS`] order.
+    pub smart: [bool; 4],
     was_width: i64,
+    was_search_hotkey: String,
+    was_smart: [bool; 4],
     was_at_risk_minutes: i64,
     was_at_risk_toast: bool,
     was_hotkey: String,
@@ -90,7 +117,11 @@ impl SettingsForm {
             hotkey: hotkey::configured(cfg),
             theme: theme::theme_choice(cfg).to_owned(),
             compact_rows: config::is_true(cfg, "compactRows"),
+            search_hotkey: hotkey::configured_search(cfg),
+            smart: SMART_ALERTS.map(|(key, _)| config::truthy(cfg, key, true)),
             was_width: util::cfg_int(cfg, "overlayWidth", 260),
+            was_search_hotkey: hotkey::configured_search(cfg),
+            was_smart: SMART_ALERTS.map(|(key, _)| config::truthy(cfg, key, true)),
             was_at_risk_minutes: stats::at_risk_minutes(cfg),
             was_at_risk_toast: config::truthy(cfg, "slaAtRiskToast", true),
             was_hotkey: hotkey::configured(cfg),
@@ -208,6 +239,14 @@ impl SettingsForm {
         }
         if self.compact_rows != self.was_compact_rows {
             cfg.insert("compactRows".into(), Value::Bool(self.compact_rows));
+        }
+        if self.search_hotkey != self.was_search_hotkey {
+            cfg.insert("searchHotkey".into(), json!(self.search_hotkey));
+        }
+        for (i, (key, _)) in SMART_ALERTS.iter().enumerate() {
+            if self.smart[i] != self.was_smart[i] {
+                cfg.insert((*key).into(), Value::Bool(self.smart[i]));
+            }
         }
         self.sla_enabled != self.was_sla_enabled
             || self.sla_field.trim() != self.was_sla_field
@@ -333,6 +372,17 @@ mod tests {
         assert_eq!(saved["slaAtRiskToast"], false);
         assert_eq!(saved["hotkey"], "Off");
         assert_eq!(saved["theme"], "Light");
+
+        let mut form = SettingsForm::from_config(&saved, vec![], false);
+        assert_eq!((form.search_hotkey.as_str(), form.smart), ("Ctrl+Alt+K", [true; 4]), "on by default");
+        form.search_hotkey = "Ctrl+Shift+F11".into();
+        form.smart[1] = false;
+        form.apply(&mut saved);
+        assert_eq!(saved["searchHotkey"], "Ctrl+Shift+F11");
+        assert_eq!(saved["alertReplies"], false);
+        assert!(!saved.contains_key("alertAssigned") && !saved.contains_key("alertMentions"), "only what changed");
+        let form = SettingsForm::from_config(&saved, vec![], false);
+        assert_eq!(form.smart, [true, false, true, true]);
 
         // Hand-edited values the form can't show survive an untouched save.
         let mut odd = cfg(json!({"slaAtRiskMinutes": 7, "hotkey": "Ctrl+Alt+Nope", "theme": "neon",

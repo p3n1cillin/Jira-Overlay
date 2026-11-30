@@ -535,6 +535,11 @@ pub fn paint_icon(p: &Painter, icon: Icon, centre: Pos2, size: f32, color: Color
             p.line_segment([at(-0.26, -0.26), at(0.26, 0.26)], stroke);
             p.line_segment([at(0.26, -0.26), at(-0.26, 0.26)], stroke);
         }
+        Icon::Search => {
+            // A lens and its handle, the pair centred in the square.
+            p.circle_stroke(at(-0.06, -0.06), 0.25 * s, stroke);
+            p.line_segment([at(0.13, 0.13), at(0.33, 0.33)], Stroke::new(w + 0.25, color));
+        }
         Icon::Settings => {
             // Six broad teeth round a ring, and an open hub.
             let (outer, inner, teeth) = (0.47 * s, 0.35 * s, 6);

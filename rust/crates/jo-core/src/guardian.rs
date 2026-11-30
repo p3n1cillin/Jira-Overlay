@@ -137,6 +137,9 @@ pub enum Launch {
     Held,
     /// Native install: guardian ensured, overlay asked to show itself.
     Supervised,
+    /// A staged, verified update is being installed silently; setup
+    /// relaunches the apps when it succeeds.
+    Updating(String),
     /// Portable/dev folder: the caller should run the overlay itself.
     RunOverlay,
 }
@@ -154,6 +157,11 @@ pub fn launch(root: &Path, exe: &Path, resume: bool, root_override: bool) -> io:
         for role in Role::ALL {
             lifecycle::set_wanted(root, role.name(), true)?;
         }
+    }
+    // Before anything starts: install an already staged, signed update (only
+    // when automatic installation is configured and nothing is running).
+    if let Some(version) = crate::autoupdate::apply_at_startup(root) {
+        return Ok(Launch::Updating(version));
     }
     if !ipc::component_running(ipc::GUARD_MUTEX).unwrap_or(true) {
         let mut cmd = Command::new(exe);

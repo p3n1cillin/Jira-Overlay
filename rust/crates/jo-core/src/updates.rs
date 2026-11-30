@@ -234,6 +234,19 @@ pub fn update_state(root: &Path) -> Map<String, Value> {
 }
 
 pub fn record_update(root: &Path, version: &str, phase: &str, detail: &str, notified: bool) -> Result<(), UpdateError> {
+    record_update_with(root, version, phase, detail, notified, Map::new())
+}
+
+/// [`record_update`] plus extra non-secret fields (the share updater adds
+/// `channel`, `code` and `updatedAt`). Extras never replace the base schema.
+pub fn record_update_with(
+    root: &Path,
+    version: &str,
+    phase: &str,
+    detail: &str,
+    notified: bool,
+    extra: Map<String, Value>,
+) -> Result<(), UpdateError> {
     version_key(version)?;
     let previous = update_state(root);
     let now = crate::lifecycle::now_epoch();
@@ -243,8 +256,13 @@ pub fn record_update(root: &Path, version: &str, phase: &str, detail: &str, noti
         now
     };
     let truncate = |s: &str| s.chars().take(1500).collect::<String>();
-    let value = json!({"schema": 1, "version": version, "attemptedAt": attempted, "phase": phase,
-                       "detail": truncate(detail), "notified": notified, "log": ""});
+    let mut value = json!({"schema": 1, "version": version, "attemptedAt": attempted, "phase": phase,
+                           "detail": truncate(detail), "notified": notified, "log": ""});
+    if let Some(map) = value.as_object_mut() {
+        for (key, field) in extra {
+            map.entry(key).or_insert(field);
+        }
+    }
     let root = canonical(root).map_err(|e| UpdateError(e.to_string()))?;
     let path = inside_file(&root, UPDATE_STATE).map_err(|e| UpdateError(e.to_string()))?;
     let data = to_json_line(&value).map_err(|e| UpdateError(e.to_string()))?;

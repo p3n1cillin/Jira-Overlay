@@ -62,6 +62,7 @@ and launch are automatic, respecting the user's existing startup preference.
 | `JIRA-I113` | Legacy quit bridge failed or was blocked. Quit both icons manually; ask IT if policy blocked it. |
 | `JIRA-I120` | Personal-data migration failed or would merge learners. Original data is retained; follow the specific copy/destination reason. |
 | `JIRA-I130` | Windows startup registration/cleanup failed. Check the log and rerun setup to repair. |
+| `JIRA-I140` | `/UPDATESOURCE` was not a UNC (`\\server\share\folder`) or drive (`X:\folder`) path, or `update_source.txt` could not be written. |
 | `JIRA-I900` | PowerShell helper could not run/complete. The log includes its Windows/helper status; ask IT about policy restrictions. |
 
 These diagnostic codes are displayed in the message and log; the setup process
@@ -73,7 +74,9 @@ source, or developers can continue using Git and `setup.bat` instead.
 
 ## Updates
 
-Run the newest Setup EXE again: it reuses the installed folder, preserves personal
+Organisations can let the native build install signed updates from their own
+share: see [Automatic updates from an IT share](#automatic-updates-from-an-it-share-optional).
+Otherwise run the newest Setup EXE again: it reuses the installed folder, preserves personal
 files, repairs managed files and updates the private runtime. Settings offers
 **Check for updates** and **Update and restart** too. Native installations
 download the complete installer, verify GitHub's SHA-256 digest, and run the same
@@ -107,6 +110,100 @@ restart. Do not disable corporate security controls to bypass a policy error.
 Legacy source ZIP users can still use their transactional code-only updater and
 `update.bat --rollback`. Native users should rerun the current installer to
 repair the installation; do not apply a code-only rollback to its private runtime.
+
+## Automatic updates from an IT share (optional)
+
+The native build can update itself from a folder or file share your IT team
+controls. It is off unless the installed build carries a trusted update key
+**and** an update source is configured; otherwise the app only announces new
+GitHub releases, as described below. Every release on the share is signed;
+the app installs nothing whose signature, version or SHA-256 does not verify.
+The threat model and key-custody rules are in [SECURITY.md](../SECURITY.md).
+
+### One-time setup (IT)
+
+1. Build the release tool (it is never shipped) and create the signing key on
+   the release manager's PC:
+
+   ```powershell
+   cd rust; cargo build --release --locked -p jo-release
+   .\target\release\jo-release.exe keygen
+   ```
+
+   This writes `%USERPROFILE%\.jira-overlay-signing\update-signing.key`
+   (private, readable only by you) and `update-signing.pub`. Back the private
+   key up offline now (for example in the IT KeePass vault).
+2. Build installers that trust the key (or set `JIRA_UPDATE_PUBKEY` to the file):
+
+   ```powershell
+   python installer/build_installer_rust.py --compiler <ISCC.exe> --update-key "$env:USERPROFILE\.jira-overlay-signing\update-signing.pub"
+   ```
+
+3. Create the release folder on the share: users **Read**, IT release
+   managers **Modify**, nobody else write.
+4. Install (or upgrade) each user with the source preset, under the user's
+   account. A drive letter works if every user has it mapped; a UNC path does
+   not depend on mappings:
+
+   ```powershell
+   .\JiraOverlay-<version>-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOMIGRATE /NOLAUNCH /UPDATESOURCE="\\server\share\Jira Overlay"
+   ```
+
+   The preset is kept in `update_source.txt` in the installation folder and
+   survives updates (an install without `/UPDATESOURCE` leaves it unchanged).
+   `updateSource` in `jira_config.json` overrides it; an empty `"updateSource": ""`
+   turns automatic installation off for that user.
+
+### Publishing a release
+
+Build the installer with `--update-key` as above, then:
+
+```powershell
+jo-release publish --installer dist\native\JiraOverlay-<version>-Setup.exe --key "$env:USERPROFILE\.jira-overlay-signing\update-signing.key" --to "\\server\share\Jira Overlay"
+jo-release verify --from "\\server\share\Jira Overlay" --pub "$env:USERPROFILE\.jira-overlay-signing\update-signing.pub"
+```
+
+`publish` copies the installer (older installers stay for audit and manual
+rollback), writes `latest.json.sig` and then `latest.json` atomically and
+reads the result back with the public key. It refuses to publish a version
+older than the one on the share or to change the bytes of a published version.
+To withdraw a release, publish a newer fixed one; clients that have not
+installed a withdrawn release yet discard it once the share no longer offers it.
+
+### What each PC does
+
+- Checks the share 20 seconds after the overlay starts and then every 3 hours
+  (`updateCheckHours` in `jira_config.json`, 0.25 to 168). An unreachable share
+  (VPN down, laptop at home) is retried at the next check.
+- Copies a newer, signed release into `<install>\.app-updates\staged\` and
+  verifies its size and SHA-256. Only the newest staged installer is kept.
+- Installs it silently once the user has been idle for 10 minutes and no alert
+  is showing, or at the next start of Jira Overlay before the apps open. Setup
+  asks the apps to save and close, installs, and starts them again. Personal
+  data, credentials, the startup preference and the preset are kept.
+- `JiraOverlay.exe --update-now` checks and installs immediately, ignoring the
+  idle rule and the failure back-off; exit code 0 means setup started or the
+  PC is already up to date.
+- Nothing is staged or installed while the `.jira-overlay-security-hold` file
+  exists. Git checkouts and portable folders are never updated.
+
+`app_update_status.json` records the phase (`staged`, `applying`, `installed`,
+`failed`), version, time and code. Setup's log is
+`<install>\.app-updates\install-<version>.log`. After a failure the PC waits
+six hours before trying again automatically.
+
+| Code | Meaning |
+| --- | --- |
+| `JIRA-U300` | The share or its `latest.json` is unreachable. Not an error; retried at the next check. |
+| `JIRA-U301` | The update source or `update-signing.pub` is missing or invalid. |
+| `JIRA-U302` | `latest.json` is malformed, for another product, or names an unexpected installer. |
+| `JIRA-U303` | `latest.json` is unsigned or not signed by a trusted key. |
+| `JIRA-U310` | Copying the installer into the staging folder failed. |
+| `JIRA-U311` | The installer on the share does not match the signed size/SHA-256. Treat as tampering until explained. |
+| `JIRA-U320` | The staged installer changed before setup started; it was discarded. |
+| `JIRA-U321` | Windows (or application control) refused to start the staged installer. |
+| `JIRA-U322` | Setup ran but the version did not change; see the setup log. |
+| `JIRA-U330` | Refused by policy: security hold, setup already running, or not newer. |
 
 ## User-session recovery and security approval
 
@@ -151,8 +248,12 @@ the target user's account:
 ```
 
 Optional flags: `/NOSTARTUP`, `/NOSHORTCUTS`, `/DIR="dedicated application path"`,
-`/LEGACYDIR="old application folder"` (omit `/NOMIGRATE` to import it) and
-`/LOG="installer log path"`. Avoid system-account deployment: this application
+`/LEGACYDIR="old application folder"` (omit `/NOMIGRATE` to import it),
+`/LOG="installer log path"`, and for the native build
+`/UPDATESOURCE="\\server\share\folder"` (see
+[Automatic updates from an IT share](#automatic-updates-from-an-it-share-optional))
+and `/RELAUNCH` (start the apps after a successful install; ignored with
+`/NOLAUNCH` or under the security hold). Avoid system-account deployment: this application
 and its credentials are per-user. Silent uninstall uses the installed
 `unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
 

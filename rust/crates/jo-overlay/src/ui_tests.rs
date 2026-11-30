@@ -331,9 +331,12 @@ fn alert_popup_lists_tickets_and_dismisses() {
     f.harness.get_by_label("Open 2").hover();
     f.steps(4);
     assert!(f.app().st.tooltip_open);
-    assert!(f.has_text("ALERT QUEUE — click to open"));
+    assert!(f.has_text("ALERT QUEUE — click a ticket for details"));
     f.click("SD-2 Printer SD-2");
-    assert!(f.platform.with(|r| r.urls.contains(&"https://e.atlassian.net/browse/SD-2".to_owned())));
+    assert_eq!(f.app().quick.as_ref().map(|q| q.key.as_str()), Some("SD-2"), "a ticket opens in quick view");
+    assert!(f.platform.with(|r| r.urls.is_empty()), "not the browser");
+    f.app().close_quick_view();
+    f.steps(2);
     f.click("✓  Dismiss — hide until new tickets");
     assert!(!f.app().st.tooltip_open && f.app().st.dismissed && !f.app().st.visible);
 }
@@ -915,7 +918,7 @@ fn hovering_a_queue_previews_its_newest_tickets() {
     let request = jira.requests().into_iter().find(|r| r.url.ends_with("/queue/2/issue")).unwrap();
     assert_eq!(request.method, jo_jira::Method::Get, "read-only");
     f.click("SD-9 Laptop 9");
-    assert!(f.platform.with(|r| r.urls.contains(&"https://e.atlassian.net/browse/SD-9".to_owned())));
+    assert_eq!(f.app().quick.as_ref().map(|q| q.key.as_str()), Some("SD-9"), "quick view, not the browser");
 
     // Hovering again within a minute reuses what was fetched.
     f.app().close_preview();
@@ -990,7 +993,7 @@ fn learner_accuracy_table_renders_in_settings() {
 }
 
 #[test]
-fn toast_clicks_and_the_hotkey() {
+fn card_links_and_the_hotkeys() {
     let mut f = fixture(wiring_config());
     f.steps(2);
     let tx = f.app().tx.clone();
@@ -999,7 +1002,7 @@ fn toast_clicks_and_the_hotkey() {
         "https://evil.example/browse/SD-1",
         "https://e.atlassian.net.evil.example/x",
     ] {
-        tx.send(UiEvent::OpenUrl(url.into())).unwrap();
+        f.app().card_target(crate::notify::Target::Url(url.into()));
     }
     f.steps(2);
     assert_eq!(
@@ -1015,6 +1018,11 @@ fn toast_clicks_and_the_hotkey() {
     tx.send(UiEvent::Hotkey).unwrap();
     f.steps(2);
     assert_eq!(f.app().st.visible, visible);
+
+    assert!(f.app().search.is_none());
+    tx.send(UiEvent::SearchHotkey).unwrap();
+    f.steps(2);
+    assert!(f.app().search.is_some(), "the quick-search hotkey opens the search box");
 }
 
 #[test]
@@ -1543,4 +1551,283 @@ fn a_minimal_config_against_a_different_desk_works_end_to_end() {
     );
     let ctx = f.harness.ctx.clone();
     f.app().close(&ctx);
+}
+
+// ── Notification cards, quick view, quick search and Mine ────────────────
+
+fn new_ticket_snapshots(f: &mut Fixture) {
+    f.feed(snapshot(&[("Open", 1)], &[("SD-1", "Open")]));
+    f.feed(snapshot(&[("Open", 2)], &[("SD-1", "Open"), ("SD-2", "Open")]));
+}
+
+#[test]
+fn new_tickets_raise_a_card_that_opens_quick_view() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    new_ticket_snapshots(&mut f);
+    assert_eq!(f.app().cards.stack.visible().len(), 1, "one card for the new ticket");
+    assert_eq!(f.platform.with(|r| r.beeps), 1, "with the sound");
+    let label = "New ticket in Open · SD-2 Printer SD-2";
+    assert!(f.has_text(label), "the card shows (embedded in the test harness)");
+    f.click(label);
+    assert_eq!(f.app().quick.as_ref().map(|q| q.key.as_str()), Some("SD-2"));
+    f.steps(2);
+    let now = Instant::now() + crate::notify::ANIM;
+    f.app().cards.stack.tick(now, false);
+    assert!(f.app().cards.stack.visible().is_empty(), "a clicked card closes");
+}
+
+#[test]
+fn cards_close_on_their_x_and_respect_settings_and_quiet_hours() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    new_ticket_snapshots(&mut f);
+    f.harness.get_by_label("New ticket in Open · SD-2 Printer SD-2").hover();
+    f.steps(2);
+    f.click("Close notification");
+    assert!(f.app().quick.is_none(), "the close button opens nothing");
+    assert!(f.app().cards.stack.visible().is_empty());
+
+    // Windows' "do not disturb": no cards (the overlay still updates).
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    *f.platform.quiet.lock().unwrap() = true;
+    new_ticket_snapshots(&mut f);
+    assert!(f.app().cards.stack.is_empty());
+    assert_eq!(f.app().st.rows[0].count, 2);
+
+    // "Show notification cards" off.
+    let mut c = wiring_config();
+    c["notificationsEnabled"] = json!(false);
+    let mut f = fixture(c);
+    f.steps(2);
+    new_ticket_snapshots(&mut f);
+    assert!(f.app().cards.stack.is_empty());
+}
+
+#[test]
+fn a_card_for_several_tickets_opens_the_alert_list() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 0)], &[]));
+    f.app().st.user_hide(Instant::now());
+    f.feed(snapshot(&[("Open", 3)], &[("SD-1", "Open"), ("SD-2", "Open"), ("SD-3", "Open")]));
+    let card = f.app().cards.stack.visible()[0].notice.clone();
+    assert_eq!(card.target, crate::notify::Target::AlertQueue);
+    f.app().card_target(card.target);
+    assert!(f.app().st.visible && f.app().st.tooltip_open, "the overlay shows with its alert list open");
+}
+
+fn ticket_jira() -> FakeJira {
+    FakeJira::new(|req| {
+        let path = req.url.trim_start_matches("https://e.atlassian.net");
+        let now = chrono::Utc::now().timestamp_millis();
+        match path {
+            "/rest/api/3/issue/SD-7" => {
+                // Slow enough for the skeleton to be seen.
+                std::thread::sleep(Duration::from_millis(250));
+                ok_json(json!({"key": "SD-7", "fields": {
+                "summary": "VPN drops every hour",
+                "status": {"name": "Waiting for support", "statusCategory": {"key": "indeterminate"}},
+                "priority": {"name": "High"}, "reporter": {"displayName": "Ana Lima"},
+                "created": "2026-11-29T09:00:00.000+0000",
+                "description": {"type": "doc", "content": [{"type": "bulletList", "content": [
+                    {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Drops at :00"}]}]}]}]},
+                "issuelinks": [{"type": {"outward": "blocks"}, "outwardIssue": {"key": "SD-9", "fields": {"summary": "Firewall"}}}],
+                "attachment": [{"filename": "vpn.log", "size": 2048}]}}))
+            }
+            "/rest/api/3/issue/SD-7/comment" => ok_json(json!({"comments": [
+                {"id": "1", "author": {"displayName": "Ana Lima"}, "created": "2026-11-30T08:00:00.000+0000", "jsdPublic": true,
+                 "body": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Still dropping"}]}]}},
+                {"id": "2", "author": {"displayName": "Sam Carter"}, "created": "2026-11-30T09:00:00.000+0000", "jsdPublic": false,
+                 "body": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Checking the tunnel"}]}]}}]})),
+            "/rest/servicedeskapi/request/SD-7/sla" => ok_json(json!({"values": [
+                {"name": "Time to first response", "ongoingCycle": {"breachTime": {"epochMillis": now + 65 * 60_000 + 30_000}}},
+                {"name": "Time to resolution", "ongoingCycle": {"breached": true, "remainingTime": {"millis": -600_000}}}]})),
+            "/rest/servicedeskapi/request/SD-7" => ok_json(json!({"requestType": {"name": "Get IT help"}})),
+            _ => crate::testing::status(404),
+        }
+    })
+}
+
+#[test]
+fn quick_view_shows_a_ticket_and_only_reads() {
+    let jira = ticket_jira();
+    let mut f = fixture_in(tempfile::tempdir().unwrap(), cfg(wiring_config()), jira.clone(), None);
+    f.steps(2);
+    f.app().open_ticket("sd-7");
+    f.steps(2);
+    assert!(f.has_text("Loading ticket…"), "a skeleton while it loads");
+    wait_for(&mut f, |f| matches!(f.app().tickets.get("SD-7"), Some(Ok(_))));
+    for text in [
+        "VPN drops every hour",
+        "Status: Waiting for support",
+        "Priority: High",
+        "Request type: Get IT help",
+        "Reporter: Ana Lima",
+        "Assignee: Unassigned",
+        "Time to first response: 1h 05m left",
+        "Time to resolution: Breached 10m ago",
+        "Drops at :00",
+        "Checking the tunnel",
+        "blocks SD-9",
+        "vpn.log 2 KB",
+    ] {
+        assert!(f.has_text(text), "{text}");
+    }
+    assert!(f.has_text("COMMENTS · 2"));
+    assert!(jira.requests().iter().all(|r| r.method == jo_jira::Method::Get), "GETs only");
+    f.click("Open in Jira");
+    assert_eq!(f.platform.with(|r| r.urls.clone()), ["https://e.atlassian.net/browse/SD-7"]);
+    f.click("Copy key");
+    assert!(f.app().quick.is_some());
+    assert!(f.app().quick_view_ticks(), "a running SLA ticks every second");
+    // A linked ticket replaces it; Escape closes.
+    // Below the fold in the scrolling body: clicked the way a screen reader would.
+    f.harness.get_by_label("blocks SD-9").click_accesskit();
+    f.steps(3);
+    assert_eq!(f.app().quick.as_ref().map(|q| q.key.as_str()), Some("SD-9"));
+    wait_for(&mut f, |f| f.app().tickets.get("SD-9").is_some());
+    assert!(f.has_text("This ticket doesn't exist, or you can't see it"));
+    f.harness.key_press(egui::Key::Escape);
+    f.steps(2);
+    assert!(f.app().quick.is_none());
+    let fetched = jira.requests().iter().filter(|r| r.url.ends_with("/issue/SD-7")).count();
+    f.app().open_ticket("SD-7");
+    f.steps(2);
+    assert_eq!(jira.requests().iter().filter(|r| r.url.ends_with("/issue/SD-7")).count(), fetched, "cached");
+}
+
+#[test]
+fn quick_search_finds_and_opens_tickets() {
+    let jira = FakeJira::new(|req| {
+        if req.url.ends_with("/search/jql") {
+            return ok_json(json!({"issues": [
+                {"key": "SD-1", "fields": {"summary": "VPN down", "status": {"name": "Open", "statusCategory": {"key": "new"}}}},
+                {"key": "SD-2", "fields": {"summary": "VPN slow", "assignee": {"displayName": "Sam Carter"}}}]}));
+        }
+        crate::testing::status(404)
+    });
+    let mut f = fixture_in(tempfile::tempdir().unwrap(), cfg(wiring_config()), jira.clone(), None);
+    f.steps(2);
+    f.click("Search tickets");
+    assert!(f.app().search.is_some(), "the footer's search button opens the box");
+    f.steps(2);
+    f.harness.get_by_role(Role::TextInput).type_text("vpn \"x\"");
+    f.steps(2);
+    assert!(jira.requests().is_empty(), "debounced: nothing while typing");
+    std::thread::sleep(crate::search::DEBOUNCE + Duration::from_millis(30));
+    f.steps(2);
+    wait_for(&mut f, |f| f.has_text("SD-2 VPN slow"));
+    let body = jira.requests()[0].body.clone().unwrap();
+    assert_eq!(body["jql"], r#"project = SD AND text ~ "vpn x" ORDER BY updated DESC"#);
+    assert_eq!(jira.requests()[0].method, jo_jira::Method::Post);
+    assert!(jira.requests()[0].url.ends_with("/rest/api/3/search/jql"), "the read-only search endpoint");
+    f.harness.key_press(egui::Key::ArrowDown);
+    f.steps(1);
+    f.harness.key_press(egui::Key::Enter);
+    f.steps(2);
+    assert!(f.app().search.is_none(), "Enter closes the box...");
+    assert_eq!(f.app().quick.as_ref().map(|q| q.key.as_str()), Some("SD-2"), "...and opens the highlighted ticket");
+}
+
+fn mine_update(tickets: Value, notices: Vec<crate::notify::Notice>) -> UiEvent {
+    let now = chrono::Utc::now().timestamp_millis();
+    let list = crate::mine::parse_tickets(&json!({ "issues": tickets }), &["cf_1".into()], now);
+    UiEvent::Mine(Box::new(crate::mine::MineUpdate {
+        me: Some(crate::mine::Me { account_id: "me".into(), name: "Me".into() }),
+        list: list.map(crate::mine::MineList::new),
+        notices,
+    }))
+}
+
+fn my_tickets() -> Value {
+    let soon = chrono::Utc::now().timestamp_millis() + 12 * 60_000 + 30_000;
+    json!([
+        {"key": "SD-3", "fields": {"summary": "Printer jam", "priority": {"name": "Low"}}},
+        {"key": "SD-4", "fields": {"summary": "VPN for new starter", "cf_1": {"ongoingCycle": {"breachTime": {"epochMillis": soon}}}}}
+    ])
+}
+
+#[test]
+fn mine_lists_my_tickets_most_urgent_first() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 1)], &[]));
+    assert!(!f.has_text("My tickets"), "no switch until Mine is known to work");
+    let tx = f.app().tx.clone();
+    tx.send(mine_update(my_tickets(), vec![])).unwrap();
+    f.steps(3);
+    f.click("My tickets");
+    assert!(f.app().mine.showing());
+    assert_eq!(f.app().config()["overlayView"], "Mine", "remembered");
+    let labels = f.labels(Role::Button);
+    let first = labels.iter().position(|l| l == "SD-4 VPN for new starter").unwrap();
+    let second = labels.iter().position(|l| l == "SD-3 Printer jam").unwrap();
+    assert!(first < second, "nearest breach first: {labels:?}");
+    let now = Instant::now();
+    let wall = chrono::Local::now();
+    f.app().st.status_ticks = false;
+    assert!(f.app().next_tick(now, wall).is_some(), "the time left ticks while Mine shows");
+    f.click("SD-4 VPN for new starter");
+    assert_eq!(f.app().quick.as_ref().map(|q| q.key.as_str()), Some("SD-4"));
+    f.click("All queues");
+    assert!(!f.app().mine.showing() && f.has_text("Open 1"));
+
+    // An empty list says so; an unavailable Mine hides the switch.
+    f.click("My tickets");
+    tx.send(mine_update(json!([]), vec![])).unwrap();
+    f.steps(3);
+    assert!(f.has_text("No open tickets assigned to you"));
+    tx.send(UiEvent::Mine(Box::new(crate::mine::MineUpdate { me: None, list: None, notices: vec![] }))).unwrap();
+    f.steps(3);
+    assert!(!f.app().mine.showing() && !f.has_text("My tickets") && f.has_text("Open 1"));
+}
+
+#[test]
+fn smart_alerts_raise_cards_unless_snoozed_or_switched_off() {
+    use crate::notify::{Kind, Line, Notice, Target};
+    let notice = || {
+        let lines = vec![Line::ticket("SD-4", Some("VPN"))];
+        Notice::new(Kind::Assigned, "Assigned to you", lines, Target::Ticket("SD-4".into()), "assigned:SD-4".into())
+    };
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    let tx = f.app().tx.clone();
+    tx.send(mine_update(my_tickets(), vec![notice()])).unwrap();
+    f.steps(3);
+    assert_eq!(f.app().cards.stack.visible().len(), 1);
+    assert_eq!(f.platform.with(|r| r.beeps), 1);
+    assert!(f.has_text("Assigned to you · SD-4 VPN"));
+
+    f.app().snooze(15);
+    let mut snoozed = notice();
+    snoozed.dedupe = "assigned:SD-5".into();
+    tx.send(mine_update(my_tickets(), vec![snoozed])).unwrap();
+    f.steps(3);
+    assert_eq!(f.app().cards.stack.len(), 1, "snoozed: no new card");
+
+    let mut c = wiring_config();
+    c["notificationsEnabled"] = json!(false);
+    let mut f = fixture(c);
+    f.steps(2);
+    f.app().tx.clone().send(mine_update(my_tickets(), vec![notice()])).unwrap();
+    f.steps(3);
+    assert!(f.app().cards.stack.is_empty() && f.platform.with(|r| r.beeps == 0));
+}
+
+#[test]
+fn the_new_settings_save_only_when_changed() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    f.click("Settings");
+    finish_opening(&mut f);
+    assert!(f.has_text("Show notification cards"));
+    f.click("I'm mentioned in a comment");
+    f.click("✓  Save");
+    let saved = config::load(&f.dir.path().join(config::FILE_NAME)).unwrap();
+    assert_eq!(saved["alertMentions"], false);
+    for key in ["alertAssigned", "alertReplies", "alertMineAtRisk", "searchHotkey"] {
+        assert!(!saved.contains_key(key), "{key} untouched, not written");
+    }
 }
