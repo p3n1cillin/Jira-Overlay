@@ -126,7 +126,7 @@ pub struct OverlayState {
     live_at: Option<DateTime<Local>>,
     /// When the "Live" dot last pulsed.
     pub live_pulse: Option<Instant>,
-    /// Times the overlay has been shown (each show re-staggers the rows in).
+    /// Times the overlay has been shown (each show fades the rows in again).
     pub shows: u64,
 }
 

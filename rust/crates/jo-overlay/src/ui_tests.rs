@@ -665,7 +665,7 @@ fn team_report_counts_exports_and_picks_people() {
 }
 
 #[test]
-fn at_risk_shows_on_the_completed_row_and_opens_its_jql() {
+fn at_risk_gets_its_own_line_under_the_completed_row_and_opens_its_jql() {
     use crate::model::{AtRisk, SlaTrend};
     let mut f = fixture(wiring_config());
     f.steps(2);
@@ -673,9 +673,13 @@ fn at_risk_shows_on_the_completed_row_and_opens_its_jql() {
     snap.at_risk = Some(AtRisk { count: 2, tickets: vec![("SD-1".into(), None), ("SD-2".into(), None)] });
     snap.sla_trend = Some(SlaTrend { five: Some(94), twenty: Some(95) });
     f.feed(snap);
-    assert!(f.has_text("⚠ 2 at risk"));
+    let risk = "⚠ 2 tickets near SLA breach";
+    assert!(f.has_text(risk));
     assert_eq!(f.app().st.sla_trend.as_deref(), Some("5d 94% · 20d 95%"));
-    f.click("⚠ 2 at risk");
+    let (line, done) = (f.harness.get_by_label(risk).rect(), f.harness.get_by_label("✓  Completed today — 5").rect());
+    assert!(line.top() >= done.bottom() - 0.5, "a line of its own, under the completed row: {line:?} {done:?}");
+    assert_eq!(line.left(), done.left(), "with the same left edge");
+    f.click(risk);
     let urls = f.platform.with(|r| r.urls.clone());
     assert_eq!(urls.len(), 1, "the at-risk label takes the click, not the completed row: {urls:?}");
     assert!(urls[0].contains("running%28%29") && urls[0].contains("remaining%28%2230m%22%29"), "{urls:?}");
@@ -1003,7 +1007,8 @@ fn without_slas_the_status_line_shows_only_the_completed_count() {
     f.feed(snap);
     assert!(f.app().st.sla.is_none() && f.app().st.at_risk.is_none());
     assert!(f.has_text("✓  Completed today — 5"));
-    assert!(!f.texts().iter().any(|t| t.contains("at risk") || t.starts_with("SLA")), "no empty SLA placeholders");
+    let sla_text = |t: &String| t.contains("at risk") || t.contains("SLA breach") || t.starts_with("SLA");
+    assert!(!f.texts().iter().any(sla_text), "no empty SLA placeholders");
 }
 
 #[test]
@@ -1078,4 +1083,45 @@ fn long_names_and_huge_counts_stay_inside_the_overlay() {
     let title = f.harness.get_by_label("Open service desk in Jira").rect();
     let gear = f.harness.get_by_label("Settings").rect();
     assert!(title.right() <= gear.left() + 4.0, "a long desk name is cut before the gear: {title:?} {gear:?}");
+}
+
+#[test]
+fn the_overlay_is_compact_and_keeps_one_left_and_one_right_edge() {
+    use crate::model::AtRisk;
+    use crate::view::grid;
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    let names = ["Assigned to me", "Open", "Newly Opened", "ON Hold", "In Progress", "Approval Needed", "Scheduled"];
+    let queues: Vec<(&str, u64)> = names.iter().map(|n| (*n, 7)).collect();
+    f.feed(snapshot(&queues, &[]));
+    f.steps(2);
+    let h = f.app().rect.h;
+    assert!((240..=265).contains(&h), "seven queues at 260 px wide: about the older layout's height ({h} px)");
+
+    let row = f.harness.get_by_label("In Progress 7").rect();
+    let done = f.harness.get_by_label("✓  Completed today — 5").rect();
+    let title = f.harness.get_by_label("Open service desk in Jira").rect();
+    let gear = f.harness.get_by_label("Settings").rect();
+    let live =
+        f.harness.query_all(By::new().role(Role::Label)).find(|n| text_of(n).is_some_and(|t| t.contains("Live")));
+    let live = live.expect("the status").rect();
+    assert_eq!(row.height(), grid::ROW_H);
+    assert_eq!(done.height(), grid::STATUS_H);
+    for (what, left) in [("title", title.left()), ("completed", done.left())] {
+        assert_eq!(left, row.left(), "{what} starts on the rows' left edge");
+    }
+    for (what, right) in [("completed", done.right()), ("status", live.right())] {
+        assert!((right - row.right()).abs() < 0.5, "{what} ends on the rows' right edge: {right} vs {}", row.right());
+    }
+    let glyph_right = gear.center().x + grid::ICON / 2.0;
+    assert!((glyph_right - row.right()).abs() < 0.5, "the gear's glyph ends there too");
+
+    // The at-risk warning is a slim line of its own, adding just its height.
+    let mut snap = snapshot(&queues, &[]);
+    snap.at_risk = Some(AtRisk { count: 1, tickets: vec![("SD-1".into(), None)] });
+    f.feed(snap);
+    f.steps(2);
+    let line = f.harness.get_by_label("⚠ 1 ticket near SLA breach").rect();
+    assert_eq!(line.left(), row.left());
+    assert_eq!(f.app().rect.h, h + grid::RISK_H as i32, "only the line's own height");
 }

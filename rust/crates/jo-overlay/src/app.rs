@@ -143,7 +143,7 @@ pub struct OverlayApp<'a> {
     /// Measured size of the alert popup (points) and its window.
     pub popup_size: Option<egui::Vec2>,
     pub popup_hwnd: Option<isize>,
-    /// When the alert popup opened (its fade/slide-in) and the alpha applied.
+    /// When the alert popup opened (its fade-in) and the alpha applied.
     pub popup_since: Option<Instant>,
     pub popup_alpha: f32,
     /// The pointer was over the overlay or the alert popup last frame.
@@ -939,17 +939,19 @@ impl<'a> OverlayApp<'a> {
     pub fn title_text(&self, ui: &egui::Ui) -> String {
         let cfg = self.config();
         let desk = config::get_str(&cfg, "serviceDeskName", "JIRA").to_owned();
-        // Overlay width less the frame insets, the gear button and a gap.
-        let avail = (util::overlay_width(&cfg) - 30 - 30 - 8) as f32;
-        let font = crate::theme::display_cond(8.5);
-        // Letter-spaced candidates are measured as the header draws them.
-        let measure = |t: &str| match t.strip_prefix("● ") {
-            Some(name) if name.contains('\u{2009}') => {
-                let plain = name.replace('\u{2009}', "");
-                crate::widgets::text_size(ui, "● ", &font).x
-                    + crate::widgets::tracked_width(ui.painter(), &plain, &font, crate::widgets::TRACKING)
-            }
-            _ => crate::widgets::text_size(ui, t, &font).x,
+        // Overlay width less the padding, the gear's glyph and a gap.
+        let grid = |v: f32| v as i64;
+        let avail =
+            (util::overlay_width(&cfg) - 2 * grid(crate::view::grid::PAD_X) - grid(crate::view::grid::ICON) - 10)
+                as f32;
+        let font = crate::theme::title();
+        // Measured as the header draws them: the dot's lead, then the name,
+        // letter-spaced when the candidate carries (thin-space) tracking.
+        let measure = |t: &str| {
+            let name = t.strip_prefix("● ").unwrap_or(t);
+            let spacing = if name.contains('\u{2009}') { crate::theme::TITLE_TRACKING } else { 0.0 };
+            let plain = name.replace('\u{2009}', "");
+            crate::view::grid::TITLE_LEAD + crate::widgets::spaced_width(ui.painter(), &plain, &font, spacing)
         };
         state::fit_title(&desk, avail, measure)
     }
