@@ -138,6 +138,47 @@ pub fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// Where a popup goes, in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PopupSpot {
+    pub x: i32,
+    pub y: i32,
+    /// Above the overlay (else below it).
+    pub above: bool,
+}
+
+/// A `size` popup (physical px) for the overlay at `anchor`: above it with
+/// `gap` when the overlay's own monitor (`area`) has room, else below, else
+/// on the roomier side; left edges aligned and always inside `area` (which
+/// may sit at negative coordinates on a secondary monitor).
+pub fn popup_spot(anchor: Rect, size: (i32, i32), area: WorkArea, gap: i32) -> PopupSpot {
+    let (w, h) = size;
+    let x = anchor.x.min(area.right - w).max(area.left);
+    let above_y = anchor.y - gap - h;
+    let below_y = anchor.y + anchor.h + gap;
+    let (y, above) = if above_y >= area.top {
+        (above_y, true)
+    } else if below_y + h <= area.bottom {
+        (below_y, false)
+    } else if anchor.y - area.top >= area.bottom - (anchor.y + anchor.h) {
+        (area.top, true)
+    } else {
+        (area.bottom - h, false)
+    };
+    PopupSpot { x, y: y.min(area.bottom - h).max(area.top), above }
+}
+
+/// Whether `point` is within `margin` px of any of `rects` (the pointer
+/// still "belongs" to the overlay and its popup, gap included).
+pub fn near_any(point: (i32, i32), rects: &[Rect], margin: i32) -> bool {
+    rects.iter().any(|r| {
+        point.0 >= r.x - margin
+            && point.0 < r.x + r.w + margin
+            && point.1 >= r.y - margin
+            && point.1 < r.y + r.h + margin
+    })
+}
+
 pub fn lerp_rect(a: Rect, b: Rect, k: f32) -> Rect {
     let mix = |p: i32, q: i32| (p as f32 + (q - p) as f32 * k).round() as i32;
     Rect { x: mix(a.x, b.x), y: mix(a.y, b.y), w: mix(a.w, b.w), h: mix(a.h, b.h) }
@@ -221,5 +262,45 @@ mod tests {
         let a = Rect { x: 0, y: 0, w: 100, h: 100 };
         let b = Rect { x: 100, y: 50, w: 300, h: 500 };
         assert_eq!(lerp_rect(a, b, 0.5), Rect { x: 50, y: 25, w: 200, h: 300 });
+    }
+
+    #[test]
+    fn alert_popup_flips_below_near_the_top_of_the_screen() {
+        let overlay = Rect { x: 600, y: 400, w: 260, h: 180 };
+        assert_eq!(popup_spot(overlay, (360, 120), MONITOR, 6), PopupSpot { x: 600, y: 274, above: true });
+        // Snapped to the top: above would be clamped onto the overlay itself.
+        let top = Rect { y: 10, ..overlay };
+        let spot = popup_spot(top, (360, 120), MONITOR, 6);
+        assert_eq!(spot, PopupSpot { x: 600, y: 196, above: false }, "below, never covering the overlay");
+        assert!(spot.y >= top.y + top.h);
+        // No room either side: the roomier side, inside the screen.
+        let tall = popup_spot(Rect { y: 300, ..overlay }, (360, 900), MONITOR, 6);
+        assert!(tall.y >= 0 && tall.y + 900 <= 1032);
+    }
+
+    #[test]
+    fn popups_stay_on_the_overlays_own_monitor() {
+        // A secondary monitor left of the primary (negative coordinates).
+        let left = WorkArea { left: -1920, top: 0, right: 0, bottom: 1032 };
+        let overlay = Rect { x: -270, y: 800, w: 260, h: 200 };
+        let spot = popup_spot(overlay, (540, 180), left, 9);
+        assert_eq!((spot.x, spot.y), (-540, 611), "kept on that monitor, not clamped to x >= 0");
+        // A 150% monitor right of the primary: sizes are physical pixels.
+        let right = WorkArea { left: 1920, top: 0, right: 3840, bottom: 1032 };
+        let overlay = Rect { x: 3440, y: 600, w: 390, h: 300 };
+        let spot = popup_spot(overlay, (600, 200), right, 9);
+        assert_eq!((spot.x, spot.y, spot.above), (3240, 391, true), "within that monitor's right edge");
+    }
+
+    #[test]
+    fn the_pointer_belongs_to_the_overlay_and_its_popup() {
+        let overlay = Rect { x: 100, y: 300, w: 260, h: 200 };
+        let popup = Rect { x: 100, y: 170, w: 360, h: 124 };
+        let both = [overlay, popup];
+        assert!(near_any((150, 350), &both, 8), "on the overlay");
+        assert!(near_any((400, 200), &both, 8), "on the popup");
+        assert!(near_any((150, 297), &both, 8), "crossing the gap between them");
+        assert!(!near_any((700, 200), &both, 8), "elsewhere");
+        assert!(!near_any((150, 600), &both, 8));
     }
 }

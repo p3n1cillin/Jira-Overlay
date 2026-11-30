@@ -23,11 +23,21 @@ pub mod c {
         pub border: Color32,
         pub divider: Color32,
         pub input: Color32,
+        /// Text-field and unchecked-box fill.
+        pub field: Color32,
+        /// Popups and menus.
+        pub surface: Color32,
+        /// Outline of unchecked boxes, radios, fields and outlined buttons
+        /// (at least 3:1 against the background, as WCAG asks of controls).
+        pub control: Color32,
         pub fg: Color32,
         pub fg_bright: Color32,
+        /// Secondary text: still at least 4.5:1 on the background and popups.
         pub fg_dim: Color32,
         pub accent: Color32,
         pub accent_hi: Color32,
+        /// Accent-tinted fill (pressed buttons, selections).
+        pub accent_soft: Color32,
         pub alert: Color32,
         pub warn: Color32,
         pub ok: Color32,
@@ -37,6 +47,8 @@ pub mod c {
         pub badge: Color32,
         pub flash: Color32,
         pub done_hover: Color32,
+        /// Drop shadow under popups and menus (premultiplied).
+        pub shadow: Color32,
         /// Text on the accent fill (both palettes).
         pub white: Color32,
     }
@@ -44,48 +56,58 @@ pub mod c {
     pub const DARK: Palette = Palette {
         bg: rgb(0x11151d),
         bg_dark: rgb(0x0c0f15),
-        border: rgb(0x232c39),
-        divider: rgb(0x1b222c),
+        border: rgb(0x2a3441),
+        divider: rgb(0x1f2731),
         input: rgb(0x1a212b),
-        fg: rgb(0x98a4b6),
+        field: rgb(0x0d1117),
+        surface: rgb(0x1a212b),
+        control: rgb(0x55657c),
+        fg: rgb(0xa9b4c4),
         fg_bright: rgb(0xf2f5fa),
-        fg_dim: rgb(0x5c6675),
+        fg_dim: rgb(0x8590a2),
         accent: rgb(0x4d9dff),
         accent_hi: rgb(0x74b4ff),
+        accent_soft: rgb(0x1d3150),
         alert: rgb(0xff6363),
         warn: rgb(0xf7c065),
         ok: rgb(0x41d392),
         info: rgb(0x5fc8e8),
         hover: rgb(0x1e2733),
         chip: rgb(0x26313f),
-        badge: rgb(0x212a36),
+        badge: rgb(0x222b37),
         flash: rgb(0x28405e),
         done_hover: rgb(0x16281f),
+        shadow: Color32::from_rgba_premultiplied(0, 0, 0, 120),
         white: Color32::WHITE,
     };
 
     /// The same roles on a light base; status colours are darkened so they
-    /// keep their contrast against white.
+    /// keep 4.5:1 against the light background.
     pub const LIGHT: Palette = Palette {
         bg: rgb(0xf7f8fa),
         bg_dark: rgb(0xeef1f5),
-        border: rgb(0xcfd6e0),
-        divider: rgb(0xe1e6ec),
+        border: rgb(0xc5cdd8),
+        divider: rgb(0xdde3ea),
         input: rgb(0xebeef3),
-        fg: rgb(0x46505f),
+        field: rgb(0xffffff),
+        surface: rgb(0xffffff),
+        control: rgb(0x74808f),
+        fg: rgb(0x3d4655),
         fg_bright: rgb(0x111722),
-        fg_dim: rgb(0x7d8796),
-        accent: rgb(0x1f6fe5),
-        accent_hi: rgb(0x3d86f0),
-        alert: rgb(0xd23a3a),
-        warn: rgb(0xa86a08),
-        ok: rgb(0x16895a),
-        info: rgb(0x0b7fa3),
+        fg_dim: rgb(0x5f6877),
+        accent: rgb(0x1863d0),
+        accent_hi: rgb(0x2a74e0),
+        accent_soft: rgb(0xdce8fb),
+        alert: rgb(0xbd2f2f),
+        warn: rgb(0x8f5c05),
+        ok: rgb(0x11754c),
+        info: rgb(0x096e90),
         hover: rgb(0xe6ebf1),
         chip: rgb(0xdbe2eb),
         badge: rgb(0xe2e7ee),
         flash: rgb(0xcde0fa),
         done_hover: rgb(0xe0f2e9),
+        shadow: Color32::from_rgba_premultiplied(4, 6, 10, 46),
         white: Color32::WHITE,
     };
 
@@ -93,6 +115,16 @@ pub mod c {
         // Per thread: the UI thread paints, and parallel tests never see
         // each other's choice.
         static LIGHT_ON: Cell<bool> = const { Cell::new(false) };
+        static MOTION: Cell<bool> = const { Cell::new(true) };
+    }
+
+    /// Whether to animate (Windows "Animation effects").
+    pub fn set_motion(on: bool) {
+        MOTION.with(|m| m.set(on));
+    }
+
+    pub fn motion() -> bool {
+        MOTION.with(Cell::get)
     }
 
     pub fn set_light(light: bool) {
@@ -121,6 +153,21 @@ pub mod c {
     }
     pub fn input() -> Color32 {
         palette().input
+    }
+    pub fn field() -> Color32 {
+        palette().field
+    }
+    pub fn surface() -> Color32 {
+        palette().surface
+    }
+    pub fn control() -> Color32 {
+        palette().control
+    }
+    pub fn accent_soft() -> Color32 {
+        palette().accent_soft
+    }
+    pub fn shadow() -> Color32 {
+        palette().shadow
     }
     pub fn fg() -> Color32 {
         palette().fg
@@ -177,10 +224,45 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
-/// Tk point sizes on a 96-DPI display, in egui points.
+/// Half a point added to every Tk size: the original 7-9 pt type was hard
+/// to read on a dense desktop.
+pub const TYPE_BUMP: f32 = 0.5;
+
+/// Tk point sizes (plus [`TYPE_BUMP`]) on a 96-DPI display, in egui points.
 pub fn pt(size: f32) -> f32 {
-    size * 96.0 / 72.0
+    (size + TYPE_BUMP) * 96.0 / 72.0
 }
+
+/// An animation's duration in seconds, or zero when Windows' animation
+/// effects are off.
+pub fn secs(duration: f32) -> f32 {
+    if c::motion() { duration } else { 0.0 }
+}
+
+/// Cubic ease-out (fast start, gentle landing).
+pub fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// A soft attention pulse over `0..1`: `cycles` swells that fade out and
+/// end at rest.
+pub fn pulse(t: f32, cycles: f32) -> f32 {
+    if !(0.0..1.0).contains(&t) {
+        return 0.0;
+    }
+    let wave = (t * cycles * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2).sin() * 0.5 + 0.5;
+    wave * (1.0 - t)
+}
+
+/// `color` at `alpha` (0..1).
+pub fn alpha(color: Color32, alpha: f32) -> Color32 {
+    color.gamma_multiply(alpha.clamp(0.0, 1.0))
+}
+
+/// One radius family: chips, buttons and fields, popups and menus.
+pub const R_CHIP: u8 = 4;
+pub const R_BUTTON: u8 = 5;
+pub const R_POPUP: u8 = 7;
 
 pub fn regular(size: f32) -> FontId {
     FontId::new(pt(size), FontFamily::Proportional)
@@ -324,30 +406,55 @@ pub fn install_style(ctx: &egui::Context) {
         let v = &mut style.visuals;
         *v = if c::is_light() { egui::Visuals::light() } else { egui::Visuals::dark() };
         v.panel_fill = c::bg();
-        v.window_fill = c::bg();
-        v.extreme_bg_color = c::input();
+        v.window_fill = c::surface();
+        v.window_stroke = egui::Stroke::new(1.0, c::border());
+        v.window_corner_radius = egui::CornerRadius::same(R_POPUP);
+        v.menu_corner_radius = egui::CornerRadius::same(R_POPUP);
+        let shadow = egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: c::shadow() };
+        v.popup_shadow = shadow;
+        v.window_shadow = shadow;
+        v.extreme_bg_color = c::field();
+        v.text_edit_bg_color = Some(c::field());
         v.faint_bg_color = c::input();
         v.override_text_color = None;
-        v.selection.bg_fill = c::accent();
+        // Selections and the focus ring: an accent tint with accent text.
+        v.selection.bg_fill = c::accent_soft();
+        v.selection.stroke = egui::Stroke::new(1.0, c::accent());
         v.hyperlink_color = c::accent();
-        for w in [&mut v.widgets.inactive, &mut v.widgets.noninteractive] {
-            w.bg_fill = c::input();
-            w.weak_bg_fill = c::input();
-            w.fg_stroke.color = c::fg();
-            w.bg_stroke = egui::Stroke::NONE;
+        v.weak_text_color = Some(c::fg_dim());
+        let radius = egui::CornerRadius::same(R_BUTTON);
+        // Every control keeps a visible outline: the field fill alone
+        // vanished against the panel.
+        let w = &mut v.widgets;
+        w.noninteractive.bg_fill = c::bg();
+        w.noninteractive.weak_bg_fill = c::bg();
+        w.noninteractive.fg_stroke.color = c::fg();
+        w.noninteractive.bg_stroke = egui::Stroke::new(1.0, c::divider());
+        w.inactive.bg_fill = c::chip();
+        w.inactive.weak_bg_fill = c::input();
+        w.inactive.fg_stroke.color = c::fg();
+        w.inactive.bg_stroke = egui::Stroke::new(1.0, c::control());
+        w.hovered.bg_fill = c::chip();
+        w.hovered.weak_bg_fill = c::chip();
+        w.hovered.fg_stroke.color = c::fg_bright();
+        w.hovered.bg_stroke = egui::Stroke::new(1.0, c::accent_hi());
+        w.hovered.expansion = 0.0;
+        w.active.bg_fill = c::accent();
+        w.active.weak_bg_fill = c::accent_soft();
+        w.active.fg_stroke.color = c::fg_bright();
+        w.active.bg_stroke = egui::Stroke::new(1.0, c::accent());
+        w.active.expansion = 0.0;
+        w.open.bg_fill = c::chip();
+        w.open.weak_bg_fill = c::chip();
+        w.open.bg_stroke = egui::Stroke::new(1.0, c::accent());
+        for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            state.corner_radius = radius;
         }
-        v.widgets.noninteractive.bg_fill = c::bg();
-        v.widgets.noninteractive.weak_bg_fill = c::bg();
-        v.widgets.hovered.bg_fill = c::chip();
-        v.widgets.hovered.weak_bg_fill = c::chip();
-        v.widgets.hovered.fg_stroke.color = c::fg_bright();
-        v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-        v.widgets.active.bg_fill = c::accent();
-        v.widgets.active.weak_bg_fill = c::accent();
-        v.widgets.active.fg_stroke.color = c::white();
-        v.widgets.open.bg_fill = c::chip();
-        style.spacing.item_spacing = egui::vec2(6.0, 2.0);
-        style.interaction.tooltip_delay = 0.6;
+        style.spacing.item_spacing = egui::vec2(6.0, 3.0);
+        style.spacing.button_padding = egui::vec2(8.0, 3.0);
+        style.spacing.interact_size.y = 22.0;
+        style.animation_time = secs(0.14);
+        style.interaction.tooltip_delay = 0.5;
         style.text_styles.insert(egui::TextStyle::Body, regular(9.0));
         style.text_styles.insert(egui::TextStyle::Button, regular(9.0));
         style.text_styles.insert(egui::TextStyle::Small, regular(8.0));
@@ -394,6 +501,17 @@ pub fn apply_palette(ctx: &egui::Context, light: bool) -> bool {
     true
 }
 
+/// Follow Windows' animation-effects setting (this thread) and restyle
+/// `ctx`; true when it changed.
+pub fn apply_motion(ctx: &egui::Context, on: bool) -> bool {
+    if c::motion() == on {
+        return false;
+    }
+    c::set_motion(on);
+    install_style(ctx);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,14 +542,33 @@ mod tests {
         for (name, p) in [("dark", c::DARK), ("light", c::LIGHT)] {
             assert!(contrast(p.fg_bright, p.bg) >= 7.0, "{name}: headline text");
             assert!(contrast(p.fg, p.bg) >= 4.5, "{name}: body text");
-            assert!(contrast(p.fg_dim, p.bg) >= 3.0, "{name}: dim text");
-            for (role, colour) in [("accent", p.accent), ("ok", p.ok), ("warn", p.warn), ("alert", p.alert)] {
-                assert!(contrast(colour, p.bg) >= 3.0, "{name}: {role} against the background");
+            // Secondary text is small: AA's 4.5:1 on every surface it sits on.
+            for (surface, colour) in [("background", p.bg), ("input", p.input), ("popup", p.surface)] {
+                assert!(contrast(p.fg_dim, colour) >= 4.5, "{name}: dim text on the {surface}");
+            }
+            // Unchecked boxes, radios and fields stay visible.
+            assert!(contrast(p.control, p.bg) >= 3.0, "{name}: control outlines");
+            let roles = [("accent", p.accent), ("ok", p.ok), ("warn", p.warn), ("alert", p.alert), ("info", p.info)];
+            for (role, colour) in roles {
+                assert!(contrast(colour, p.bg) >= 4.5, "{name}: {role} against the background");
             }
             // The original dark accent carries white bold labels at ~2.7:1.
             assert!(contrast(p.white, p.accent) >= 2.5, "{name}: text on the accent");
         }
         assert!(luminance(c::LIGHT.bg) > luminance(c::LIGHT.fg) && luminance(c::DARK.bg) < luminance(c::DARK.fg));
+    }
+
+    #[test]
+    fn motion_helpers() {
+        assert_eq!(pulse(0.0, 2.0), 0.0);
+        assert_eq!(pulse(1.0, 2.0), 0.0, "a pulse ends at rest");
+        assert!(pulse(0.25, 2.0) > 0.5, "and swells in between");
+        assert_eq!(ease_out(0.0), 0.0);
+        assert_eq!(ease_out(1.0), 1.0);
+        c::set_motion(false);
+        assert_eq!(secs(0.2), 0.0, "reduced motion: no animation");
+        c::set_motion(true);
+        assert_eq!(secs(0.2), 0.2);
     }
 
     #[test]

@@ -370,14 +370,24 @@ fn reconfigure_removes_the_config_and_restarts() {
     assert!(f.app().closing);
 }
 
+/// A node's text: labels carry it as their value.
+fn text_of(node: &egui_kittest::Node<'_>) -> Option<String> {
+    let n = node.accesskit_node();
+    n.value().or_else(|| n.label())
+}
+
+fn offer_picker(f: &mut Fixture, names: &[&str]) {
+    let tx = f.app().tx.clone();
+    tx.send(UiEvent::Poll(PollEvent::OfferAlertPicker(names.iter().map(|n| (*n).to_owned()).collect()))).unwrap();
+}
+
 #[test]
 fn first_run_alert_queue_picker() {
     let mut f = fixture(json!({"domain": "e.atlassian.net"}));
     f.steps(2);
+    // The poller's real order: the offer, then the snapshot.
+    offer_picker(&mut f, &["Open", "Closed"]);
     f.feed(snapshot(&[("Open", 1), ("Closed", 2)], &[]));
-    let tx = f.app().tx.clone();
-    tx.send(UiEvent::Poll(PollEvent::OfferAlertPicker)).unwrap();
-    f.steps(3);
     assert!(f.has_text("Which queues should trigger alerts?"));
     f.harness
         .query_all(By::new().role(Role::CheckBox))
@@ -394,14 +404,151 @@ fn first_run_alert_queue_picker() {
     // Declining is remembered too.
     let mut f = fixture(json!({"domain": "e.atlassian.net"}));
     f.steps(2);
+    offer_picker(&mut f, &["Open"]);
     f.feed(snapshot(&[("Open", 1)], &[]));
-    let tx = f.app().tx.clone();
-    tx.send(UiEvent::Poll(PollEvent::OfferAlertPicker)).unwrap();
-    f.steps(3);
     f.click("Don't alert me — just show the counts");
     let saved = config::load(&f.dir.path().join(config::FILE_NAME)).unwrap();
     assert_eq!(saved["alertQueuesAsked"], true);
     assert!(!saved.contains_key("alertQueues"));
+}
+
+#[test]
+fn the_alert_picker_offered_before_any_snapshot_lists_the_queues() {
+    let mut f = fixture(json!({"domain": "e.atlassian.net"}));
+    f.steps(2);
+    offer_picker(&mut f, &["Open", "Closed"]);
+    f.steps(3);
+    assert_eq!(f.app().alert_picker.as_ref().unwrap().names, ["Open", "Closed"], "never an empty list");
+    let boxes: Vec<String> = f.labels(Role::CheckBox);
+    assert_eq!(boxes, ["Open", "Closed"]);
+    f.click("Don't alert me — just show the counts");
+    assert!(f.app().alert_picker.is_none());
+    // An offer the poller sent before the answer was saved is ignored.
+    offer_picker(&mut f, &["Open", "Closed"]);
+    f.steps(3);
+    assert!(f.app().alert_picker.is_none(), "already asked and answered");
+}
+
+#[test]
+fn hiding_with_settings_open_closes_them_and_the_overlay_comes_back() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 3)], &[]));
+    f.steps(2);
+    let compact = f.app().rect;
+    f.click("Settings");
+    std::thread::sleep(Duration::from_millis(300));
+    f.steps(2);
+    assert!(f.app().st.in_settings && f.app().rect != compact);
+    let tx = f.app().tx.clone();
+    tx.send(UiEvent::Hotkey).unwrap(); // tray Show/Hide does the same
+    f.steps(2);
+    assert!(!f.app().st.visible, "hidden");
+    assert!(!f.app().st.in_settings && f.app().settings.is_none(), "Settings closed at once");
+    assert_eq!(f.app().rect, compact, "back to the compact size");
+    tx.send(UiEvent::Hotkey).unwrap();
+    f.steps(2);
+    assert!(f.app().st.visible && f.app().st.mapped, "showing it again works");
+    assert!(f.has_text("Open 3"), "with its rows");
+}
+
+#[test]
+fn settings_are_opaque_and_a_saved_transparency_applies_at_once() {
+    let mut config = wiring_config();
+    config["alpha"] = json!(0.8);
+    let mut f = fixture(config);
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 3)], &[]));
+    std::thread::sleep(crate::state::FADE);
+    f.steps(2);
+    assert_eq!(f.app().st.alpha, 0.8);
+    f.click("Settings");
+    std::thread::sleep(crate::state::FADE);
+    f.steps(2);
+    assert_eq!(f.app().st.alpha, 1.0, "Settings never show the desktop through their text");
+    f.app().settings.as_mut().unwrap().form.alpha = 0.6;
+    f.click("✓  Save");
+    std::thread::sleep(crate::state::FADE.max(crate::app::SETTINGS_MS));
+    f.steps(3);
+    assert!(!f.app().st.in_settings);
+    assert!((f.app().st.alpha - 0.6).abs() < 1e-6, "the new transparency, without a hide/show: {}", f.app().st.alpha);
+}
+
+#[test]
+fn an_error_closes_an_open_queue_preview() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 0), ("In Progress", 10)], &[]));
+    f.app().preview_queue = Some(("2".into(), "In Progress".into()));
+    f.app().preview_inside = Some(Instant::now() + Duration::from_secs(60));
+    f.steps(2);
+    assert!(f.app().preview_queue.is_some());
+    f.feed(Snapshot { error_msg: Some("HTTP 500 — request failed".into()), ..Default::default() });
+    assert!(f.app().preview_queue.is_none(), "the preview no longer outlives its rows");
+    assert!(!f.has_text("IN PROGRESS — newest"));
+}
+
+#[test]
+fn a_long_status_never_runs_under_the_footer_buttons() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    let mut snap = snapshot(&[("Open", 3)], &[]);
+    snap.alert_queues_missing = vec!["Escalations to the second line".into(), "Night shift overflow".into()];
+    f.feed(snap);
+    let status = f
+        .harness
+        .query_all(By::new().role(Role::Label))
+        .find(|n| text_of(n).is_some_and(|l| l.starts_with("Alert queue not found")))
+        .expect("the full status stays readable");
+    let quit = f.harness.get_by_label("Quit");
+    assert!(status.rect().left() >= quit.rect().right(), "{:?} overlaps {:?}", status.rect(), quit.rect());
+    assert!(status.rect().right() <= f.harness.ctx.content_rect().right(), "and stays inside the window");
+}
+
+#[test]
+fn footer_buttons_have_comfortable_hit_targets() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 3)], &[]));
+    for label in ["Refresh now", "Snooze alerts", "Hide until new tickets arrive", "Quit", "Settings"] {
+        let r = f.harness.get_by_label(label).rect();
+        assert!(r.width() >= 26.0 && r.height() >= 26.0, "{label}: {r:?}");
+    }
+}
+
+#[test]
+fn learner_accuracy_grid_never_wraps_its_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::Local::now().naive_local().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let long = "Product bug — platform services and integrations (PPS)";
+    fs::write(
+        dir.path().join("triage_status.json"),
+        json!({"healthy": true, "updatedAt": now,
+               "recentPerformance": {
+                   "7": {"accuracy": {"predictions": 61, "correct": 54, "pct": 88.5}, "byPredicted": {long: [12, 9]}},
+                   "30": {"accuracy": {"predictions": 254, "correct": 226, "pct": 89.0}, "byPredicted": {long: [44, 37]}}}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut f = fixture_in(dir, cfg(wiring_config()), FakeJira::new(|_| ok_json(json!({}))), None);
+    f.steps(2);
+    f.click("Settings");
+    std::thread::sleep(Duration::from_millis(300));
+    f.steps(2);
+    let cell = |f: &Fixture, text: &str| {
+        f.harness
+            .query_all(By::new().role(Role::Label))
+            .find(|n| text_of(n).as_deref() == Some(text))
+            .unwrap_or_else(|| panic!("{text}"))
+            .rect()
+    };
+    let one_line = cell(&f, "Overall").height();
+    for text in ["89% (254)", "84% (44)", "75% (12)", long] {
+        assert!(cell(&f, text).height() <= one_line + 0.5, "{text} is on one line");
+    }
+    let (route, week, month) = (cell(&f, long), cell(&f, "75% (12)"), cell(&f, "84% (44)"));
+    assert!(route.right() <= week.left() && week.right() <= month.left(), "columns never overlap");
+    assert!((cell(&f, "89% (254)").right() - month.right()).abs() < 0.5, "numbers are right-aligned");
 }
 
 #[test]

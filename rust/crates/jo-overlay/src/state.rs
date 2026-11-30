@@ -24,8 +24,12 @@ use crate::util;
 /// toast lands first.
 pub const NEW_ALERT_SHOW_DELAY: Duration = Duration::from_millis(2500);
 pub const FADE: Duration = Duration::from_millis(190);
-/// The row-change highlight: 14 steps of 28 ms.
+/// The row-change highlight: an accent tint easing back to the row.
 pub const FLASH: Duration = Duration::from_millis(14 * 28);
+/// An alert row's accent bar pulses this long after new tickets arrive.
+pub const ALERT_PULSE: Duration = Duration::from_millis(2400);
+/// The "at risk" label's attention pulse when it first appears.
+pub const RISK_PULSE: Duration = Duration::from_millis(1800);
 pub const RELATIVE_TIME_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +108,15 @@ pub struct OverlayState {
     /// Fit the window to its content and re-place it (Python `_resize`).
     pub resize_requested: bool,
     pub tooltip_open: bool,
+    /// Animate fades, flashes and pulses (false when Windows' animation
+    /// effects are off: changes then apply at once).
+    pub motion: bool,
+    /// Alert rows whose count just went up, and since when (accent pulse).
+    pub pulses: HashMap<String, Instant>,
+    /// When the at-risk label appeared (its one-off attention pulse).
+    pub at_risk_since: Option<Instant>,
+    /// Local time of the last good poll (the "Live" stamp).
+    live_at: Option<DateTime<Local>>,
 }
 
 impl OverlayState {
@@ -143,6 +156,10 @@ impl OverlayState {
             geom_animating: false,
             resize_requested: false,
             tooltip_open: false,
+            motion: true,
+            pulses: HashMap::new(),
+            at_risk_since: None,
+            live_at: None,
         }
     }
 
@@ -160,12 +177,14 @@ impl OverlayState {
         }
     }
 
-    /// Repaint from the latest poll (Python `_update_ui`).
+    /// A poll landed: rows, alerts, stats and tray, then the status line and
+    /// visibility (Python `_update_ui`). Only polls feed the seen-set and
+    /// alert state; snoozing re-presents without touching them.
     pub fn update_ui(&mut self, now: Instant, platform: &dyn Platform) {
         let cfg = self.config();
         if self.snap.conn_error {
             // Transient network loss: keep the rows, say so quietly.
-            self.status = ("Reconnecting…".into(), Tone::Warn);
+            self.present(now, false);
             return;
         }
         self.suggestions = self.suggestions_file.load(&self.shared.root, &cfg);
@@ -173,16 +192,18 @@ impl OverlayState {
         if let Some(err) = self.snap.error_msg.clone() {
             self.rows.clear();
             self.flashes.clear();
+            self.pulses.clear();
             self.empty_note = None;
             self.body_error = Some(err);
-            self.status = ("Tap ↻ to retry".into(), Tone::Alert);
             self.resize_requested = true;
+            self.present(now, false);
             return;
         }
         self.body_error = None;
 
         let current: HashSet<String> = self.snap.queues.iter().map(|q| q.name.clone()).collect();
         self.flashes.retain(|name, _| current.contains(name));
+        self.pulses.retain(|name, _| current.contains(name));
         // An empty box is ambiguous: say whether the desk has no queues or
         // the user's filters hid them all.
         self.empty_note = self.snap.queues.is_empty().then_some(if self.snap.all_queue_names.is_empty() {
@@ -202,8 +223,14 @@ impl OverlayState {
             } else {
                 q.issue_count
             };
-            if self.prev_counts.get(&q.name).is_some_and(|prev| *prev != count) {
+            if let Some(prev) = self.prev_counts.get(&q.name).copied()
+                && prev != count
+                && self.motion
+            {
                 self.flashes.insert(q.name.clone(), now);
+                if is_alert && count > prev {
+                    self.pulses.insert(q.name.clone(), now);
+                }
             }
             self.prev_counts.insert(q.name.clone(), count);
             rows.push(RowView { name: q.name.clone(), id: q.id.clone(), count, is_alert });
@@ -246,6 +273,7 @@ impl OverlayState {
         }
         self.prev_newly = Some(newly_count);
         self.last_refresh = Some(now);
+        self.live_at = Some(Local::now());
 
         let day = stats::working_day_window(stats::today(), stats::weekends_off(&cfg)).1;
         self.done_text = format!("✓  Completed {day} — {}", self.snap.completed_today);
@@ -262,7 +290,7 @@ impl OverlayState {
             (format!("SLA {pct}%"), tone)
         });
         self.sla_trend = self.sla.as_ref().and(self.snap.sla_trend.as_ref()).map(stats::trend_text);
-        self.at_risk_update(&cfg, notify && !snoozed, platform);
+        self.at_risk_update(&cfg, notify && !snoozed, now, platform);
 
         let tray_queue = tray_queue(&cfg);
         let wanted = tray_queue.to_lowercase();
@@ -274,29 +302,56 @@ impl OverlayState {
             .map_or(newly_count, |q| self.snap.reconciled.get(&q.name).copied().unwrap_or(q.issue_count));
         self.set_tray((tray_count, newly_count > 0, tray_queue));
 
-        self.status = if snoozed {
+        self.present(now, has_new_alert);
+    }
+
+    /// The status line and visibility from what is already known (a poll,
+    /// or a snooze change). Before the first good poll and during errors
+    /// only a snooze acts on visibility: it still hides the overlay.
+    fn present(&mut self, now: Instant, has_new_alert: bool) {
+        let cfg = self.config();
+        let snoozed = self.is_snoozed();
+        self.status = if self.snap.conn_error {
+            ("Reconnecting…".into(), Tone::Warn)
+        } else if self.body_error.is_some() {
+            ("Tap ↻ to retry".into(), Tone::Alert)
+        } else if snoozed {
             let until = self.snooze_until.map(|u| u.format("%H:%M").to_string()).unwrap_or_default();
             (format!("Snoozed until {until}"), Tone::Warn)
         } else if !self.snap.alert_queues_missing.is_empty() {
             (format!("Alert queue not found: {}", self.snap.alert_queues_missing.join(", ")), Tone::Warn)
+        } else if let Some(at) = self.live_at {
+            (format!("● Live · {}", at.format("%H:%M:%S")), Tone::Ok)
         } else {
-            (format!("● Live · {}", Local::now().format("%H:%M:%S")), Tone::Ok)
+            self.status.clone()
         };
 
         // Settings and transitions manage the window themselves.
-        if !self.in_settings && !self.geom_animating {
-            let show = self.manual_show
-                || (((newly_count > 0 && !self.dismissed) || config::truthy(&cfg, "alwaysVisible", false)) && !snoozed);
-            if show {
-                self.resize_requested = true;
-                if !self.visible && self.show_at.is_none() {
-                    self.show_at = Some(now + if has_new_alert { NEW_ALERT_SHOW_DELAY } else { Duration::ZERO });
-                }
-            } else {
+        if self.in_settings || self.geom_animating {
+            return;
+        }
+        let settled = !self.snap.conn_error && self.body_error.is_none() && self.last_refresh.is_some();
+        if !settled {
+            if snoozed {
                 self.show_at = None;
                 if self.visible {
                     self.do_hide(now);
                 }
+            }
+            return;
+        }
+        let newly_count = self.snap.alert_count;
+        let show = self.manual_show
+            || (((newly_count > 0 && !self.dismissed) || config::truthy(&cfg, "alwaysVisible", false)) && !snoozed);
+        if show {
+            self.resize_requested = true;
+            if !self.visible && self.show_at.is_none() {
+                self.show_at = Some(now + if has_new_alert { NEW_ALERT_SHOW_DELAY } else { Duration::ZERO });
+            }
+        } else {
+            self.show_at = None;
+            if self.visible {
+                self.do_hide(now);
             }
         }
     }
@@ -328,13 +383,20 @@ impl OverlayState {
     }
 
     /// The "⚠ n at risk" label, and a toast for tickets newly at risk.
-    fn at_risk_update(&mut self, cfg: &Config, may_toast: bool, platform: &dyn Platform) {
+    fn at_risk_update(&mut self, cfg: &Config, may_toast: bool, now: Instant, platform: &dyn Platform) {
         let Some(risk) = &self.snap.at_risk else {
             self.at_risk = None;
             self.at_risk_seen = None;
+            self.at_risk_since = None;
             return;
         };
-        self.at_risk = (risk.count > 0).then(|| format!("⚠ {} at risk", risk.count));
+        let label = (risk.count > 0).then(|| format!("⚠ {} at risk", risk.count));
+        if label.is_none() {
+            self.at_risk_since = None;
+        } else if self.at_risk.is_none() && self.motion {
+            self.at_risk_since = Some(now); // first appearance: one gentle pulse
+        }
+        self.at_risk = label;
         let keys: HashSet<String> = risk.tickets.iter().map(|(k, _)| k.clone()).collect();
         if let Some(previous) = &self.at_risk_seen {
             let newly: Vec<(String, Option<String>)> =
@@ -373,18 +435,34 @@ impl OverlayState {
             }
         }
         self.flashes.retain(|_, began| now.saturating_duration_since(*began) < FLASH);
-        self.fade.is_some() || !self.flashes.is_empty()
+        self.pulses.retain(|_, began| now.saturating_duration_since(*began) < ALERT_PULSE);
+        if self.at_risk_since.is_some_and(|t| now.saturating_duration_since(t) >= RISK_PULSE) {
+            self.at_risk_since = None;
+        }
+        self.fade.is_some() || !self.flashes.is_empty() || !self.pulses.is_empty() || self.at_risk_since.is_some()
     }
 
-    /// Row background during its flash: highlight easing back to the base.
+    /// A row's flash progress (0 = just changed, 1 = settled back).
     pub fn flash_t(&self, name: &str, now: Instant) -> Option<f32> {
         let began = self.flashes.get(name)?;
-        let steps = (now.saturating_duration_since(*began).as_millis() / 28).min(14) as f32;
-        Some(steps / 14.0)
+        Some((now.saturating_duration_since(*began).as_secs_f32() / FLASH.as_secs_f32()).min(1.0))
     }
 
-    fn target_alpha(&self) -> f32 {
-        util::cfg_float(&self.config(), "alpha", 0.93) as f32
+    /// An alert row's pulse progress (0..1) while new tickets are fresh.
+    pub fn pulse_t(&self, name: &str, now: Instant) -> Option<f32> {
+        let began = self.pulses.get(name)?;
+        Some((now.saturating_duration_since(*began).as_secs_f32() / ALERT_PULSE.as_secs_f32()).min(1.0))
+    }
+
+    /// The at-risk label's pulse progress (0..1) just after it appeared.
+    pub fn risk_pulse_t(&self, now: Instant) -> Option<f32> {
+        let began = self.at_risk_since?;
+        Some((now.saturating_duration_since(began).as_secs_f32() / RISK_PULSE.as_secs_f32()).min(1.0))
+    }
+
+    /// The configured alpha (clamped: never an invisible window).
+    pub fn target_alpha(&self) -> f32 {
+        util::overlay_alpha(&self.config())
     }
 
     /// Python `_do_show`.
@@ -416,7 +494,7 @@ impl OverlayState {
 
     pub fn animate_alpha(&mut self, target: f32, unmap_when_done: bool, now: Instant) {
         self.fade = None;
-        if (target - self.alpha).abs() < 0.001 {
+        if (target - self.alpha).abs() < 0.001 || !self.motion {
             self.alpha = target;
             if unmap_when_done {
                 self.mapped = false;
@@ -447,15 +525,23 @@ impl OverlayState {
         self.user_hide(now);
     }
 
-    pub fn snooze(&mut self, minutes: i64, now: Instant, platform: &dyn Platform) {
+    /// Snooze: status and visibility only (polls own the alert state).
+    pub fn snooze(&mut self, minutes: i64, now: Instant) {
         self.snooze_until = Some(Local::now() + chrono::Duration::minutes(minutes));
         self.manual_show = false; // snoozing means "get out of my way"
-        self.update_ui(now, platform);
+        self.present(now, false);
     }
 
+    /// End a snooze early: the catch-up summary for tickets that arrived
+    /// meanwhile, then status and visibility.
     pub fn cancel_snooze(&mut self, now: Instant, platform: &dyn Platform) {
         self.snooze_until = None;
-        self.update_ui(now, platform);
+        if !self.snoozed_arrivals.is_empty() {
+            let cfg = self.config();
+            let notify = config::truthy(&cfg, "notificationsEnabled", true);
+            self.snooze_catch_up(&cfg, notify, platform);
+        }
+        self.present(now, false);
     }
 
     /// Flag stale data when polls have stopped landing (every 30 s).
@@ -603,7 +689,7 @@ mod tests {
         s.update_ui(now, &p);
         s.tick(now);
         assert!(s.visible);
-        s.snooze(15, now, &p);
+        s.snooze(15, now);
         assert!(!s.visible, "snooze hides even dashboard mode");
         assert!(s.status.0.starts_with("Snoozed until ") && s.status.1 == Tone::Warn);
         s.snap = snap(&[("Open", 2)], &["SD-1", "SD-2"], 2);
@@ -631,7 +717,7 @@ mod tests {
         s.snap = snap(&[("Open", 0)], &[], 0);
         s.snap.alert_queue_ids.insert("Open".into(), "7".into());
         s.update_ui(now, &p);
-        s.snooze(15, now, &p);
+        s.snooze(15, now);
         let ids = s.snap.alert_queue_ids.clone();
         for keys in [&["SD-1"][..], &["SD-1", "SD-2"], &["SD-2", "SD-3", "SD-4", "SD-5"]] {
             s.snap = snap(&[("Open", keys.len() as u64)], keys, keys.len() as u64);
@@ -654,7 +740,7 @@ mod tests {
 
         // Nothing still waiting: no catch-up at all.
         let p = FakePlatform::default();
-        s.snooze(15, now, &p);
+        s.snooze(15, now);
         s.snap = snap(&[("Open", 5)], &["SD-2", "SD-3", "SD-4", "SD-5", "SD-9"], 5);
         s.update_ui(now, &p);
         s.snap = snap(&[("Open", 0)], &[], 0);
@@ -735,7 +821,7 @@ mod tests {
         let p = FakePlatform::default();
         s.snap.at_risk = Some(risk(&[]));
         s.update_ui(now, &p);
-        s.snooze(15, now, &p);
+        s.snooze(15, now);
         s.snap.at_risk = Some(risk(&["SD-5"]));
         s.update_ui(now, &p);
         s.cancel_snooze(now, &p);
@@ -859,6 +945,88 @@ mod tests {
         assert!(s.show_at.is_none());
         s.do_show(Instant::now());
         assert!(!s.visible);
+    }
+
+    #[test]
+    fn snoozing_never_advances_the_alert_state() {
+        let (mut s, _d) = state(json!({"alertQueues": ["Open"], "alwaysVisible": true}));
+        let p = FakePlatform::default();
+        let now = Instant::now();
+        // Before the first poll: snoozing must not count as a poll.
+        s.snooze(15, now);
+        s.cancel_snooze(now, &p);
+        assert_eq!(s.prev_newly, None, "no poll has happened yet");
+        assert!(s.show_at.is_none() && !s.visible, "nothing is shown before the first poll");
+        s.snap = snap(&[("Open", 2)], &["SD-1", "SD-2"], 2);
+        s.update_ui(now, &p);
+        assert!(p.with(|r| r.toasts.is_empty()), "the first poll still alerts nothing");
+
+        // SD-1 is missing from one poll (its grace), then the user snoozes
+        // and un-snoozes: that must not use up the grace.
+        s.snap = snap(&[("Open", 1)], &["SD-2"], 1);
+        s.update_ui(now, &p);
+        s.snooze(15, now);
+        s.cancel_snooze(now, &p);
+        s.snooze(15, now);
+        s.cancel_snooze(now, &p);
+        s.snap = snap(&[("Open", 2)], &["SD-1", "SD-2"], 2);
+        s.update_ui(now, &p);
+        assert!(p.with(|r| r.toasts.is_empty()), "SD-1 came back within its grace: not new");
+    }
+
+    #[test]
+    fn snooze_hides_the_overlay_even_during_errors() {
+        let (mut s, _d) = state(json!({"alertQueues": ["Open"]}));
+        let p = FakePlatform::default();
+        let now = Instant::now();
+        s.snap = snap(&[("Open", 1)], &["SD-1"], 1);
+        s.update_ui(now, &p);
+        s.tick(now);
+        assert!(s.visible);
+        s.snap.error_msg = Some("HTTP 500 — request failed".into());
+        s.update_ui(now, &p);
+        assert!(s.visible && s.body_error.is_some(), "an error alone changes nothing about visibility");
+        s.snooze(30, now);
+        assert!(!s.visible, "snoozing during an error still gets the overlay out of the way");
+        assert_eq!(s.status, ("Tap ↻ to retry".into(), Tone::Alert), "the error stays the status");
+        s.snap.error_msg = None;
+        s.snap.conn_error = true;
+        s.update_ui(now, &p);
+        assert!(!s.visible && s.show_at.is_none(), "and stays hidden while reconnecting");
+        assert_eq!(s.status.0, "Reconnecting…");
+    }
+
+    #[test]
+    fn new_alert_tickets_pulse_their_row_and_the_at_risk_label_pulses_once() {
+        use crate::model::AtRisk;
+        let (mut s, _d) = state(json!({"alertQueues": ["Open"]}));
+        let p = FakePlatform::default();
+        let now = Instant::now();
+        s.snap = snap(&[("Open", 1), ("Other", 3)], &["SD-1"], 1);
+        s.update_ui(now, &p);
+        assert!(s.pulses.is_empty(), "nothing pulses on the first poll");
+        s.snap = snap(&[("Open", 2), ("Other", 4)], &["SD-1", "SD-2"], 2);
+        s.snap.at_risk = Some(AtRisk { count: 1, tickets: vec![("SD-9".into(), None)] });
+        s.update_ui(now, &p);
+        assert!(s.pulse_t("Open", now).is_some(), "the alert row pulses");
+        assert!(s.pulse_t("Other", now).is_none(), "ordinary rows only flash");
+        assert_eq!(s.risk_pulse_t(now), Some(0.0), "the at-risk label pulses when it appears");
+        s.update_ui(now, &p);
+        assert_eq!(s.risk_pulse_t(now), Some(0.0), "not restarted while it stays");
+        assert!(s.tick(now + Duration::from_millis(100)), "animating");
+        assert!(!s.tick(now + ALERT_PULSE + FLASH), "and every animation stops by itself");
+        assert!(s.pulses.is_empty() && s.at_risk_since.is_none());
+
+        // Windows' animation effects off: nothing pulses or fades.
+        let (mut s, _d) = state(json!({"alertQueues": ["Open"], "alpha": 0.8}));
+        s.motion = false;
+        s.snap = snap(&[("Open", 1)], &["SD-1"], 1);
+        s.update_ui(now, &p);
+        s.snap = snap(&[("Open", 2)], &["SD-1", "SD-2"], 2);
+        s.update_ui(now, &p);
+        assert!(s.pulses.is_empty() && s.flashes.is_empty());
+        s.user_show(now);
+        assert_eq!((s.alpha, s.fade), (0.8, None), "shown at once");
     }
 
     #[test]

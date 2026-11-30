@@ -87,6 +87,42 @@ pub fn cfg_float(cfg: &Config, key: &str, default: f64) -> f64 {
     }
 }
 
+/// The overlay's transparency range: below 0.3 the window is all but
+/// invisible while still swallowing clicks.
+pub const ALPHA_RANGE: std::ops::RangeInclusive<f64> = 0.3..=1.0;
+/// The Width slider's range, and the widths the overlay will ever use.
+pub const WIDTH_SLIDER: std::ops::RangeInclusive<i64> = 200..=420;
+pub const WIDTH_LIMITS: std::ops::RangeInclusive<i64> = 120..=4000;
+
+/// The configured window alpha, clamped to [`ALPHA_RANGE`] (a hand-edited
+/// or typed 0 must never make an invisible, click-swallowing window).
+pub fn overlay_alpha(cfg: &Config) -> f32 {
+    let a = cfg_float(cfg, "alpha", 0.93);
+    let a = if a.is_finite() { a } else { 0.93 };
+    a.clamp(*ALPHA_RANGE.start(), *ALPHA_RANGE.end()) as f32
+}
+
+/// The configured overlay width in points, clamped to [`WIDTH_LIMITS`].
+pub fn overlay_width(cfg: &Config) -> i64 {
+    cfg_int(cfg, "overlayWidth", 260).clamp(*WIDTH_LIMITS.start(), *WIDTH_LIMITS.end())
+}
+
+/// `text` cut with an ellipsis so `measure` of it fits in `avail`.
+pub fn elide(text: &str, avail: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(text) <= avail {
+        return text.to_owned();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let cut: String = chars.iter().collect::<String>().trim_end().to_owned() + "…";
+        if measure(&cut) <= avail {
+            return cut;
+        }
+    }
+    String::new()
+}
+
 /// The strings in a list-valued setting (non-strings are ignored).
 pub fn cfg_strings(cfg: &Config, key: &str) -> Vec<String> {
     match cfg.get(key) {
@@ -179,6 +215,26 @@ mod tests {
         assert_eq!(basename(r"..\..\x.json"), "x.json");
         assert_eq!(basename("a/b.json"), "b.json");
         assert_eq!(basename("plain.json"), "plain.json");
+    }
+
+    #[test]
+    fn alpha_and_width_are_clamped_at_use() {
+        let cfg = |v: Value| v.as_object().unwrap().clone();
+        assert_eq!(overlay_alpha(&cfg(json!({"alpha": 0}))), 0.3, "never invisible");
+        assert_eq!(overlay_alpha(&cfg(json!({"alpha": 7.5}))), 1.0);
+        assert_eq!(overlay_alpha(&cfg(json!({}))), 0.93);
+        assert_eq!(overlay_width(&cfg(json!({"overlayWidth": 5}))), 120);
+        assert_eq!(overlay_width(&cfg(json!({"overlayWidth": 99999}))), 4000);
+        assert_eq!(overlay_width(&cfg(json!({"overlayWidth": 255}))), 255);
+    }
+
+    #[test]
+    fn elide_fits_the_space() {
+        let measure = |s: &str| s.chars().count() as f32 * 6.0;
+        assert_eq!(elide("Live", 60.0, measure), "Live");
+        let cut = elide("Alert queue not found: Escalations, Night shift", 90.0, measure);
+        assert!(cut.ends_with('…') && measure(&cut) <= 90.0, "{cut}");
+        assert_eq!(elide("abc", 1.0, measure), "");
     }
 
     #[test]

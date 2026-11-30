@@ -39,6 +39,7 @@ pub struct SettingsForm {
     pub at_risk_toast: bool,
     pub hotkey: String,
     pub theme: String,
+    was_width: i64,
     was_at_risk_minutes: i64,
     was_at_risk_toast: bool,
     was_hotkey: String,
@@ -85,6 +86,7 @@ impl SettingsForm {
             at_risk_toast: config::truthy(cfg, "slaAtRiskToast", true),
             hotkey: hotkey::configured(cfg),
             theme: theme::theme_choice(cfg).to_owned(),
+            was_width: util::cfg_int(cfg, "overlayWidth", 260),
             was_at_risk_minutes: stats::at_risk_minutes(cfg),
             was_at_risk_toast: config::truthy(cfg, "slaAtRiskToast", true),
             was_hotkey: hotkey::configured(cfg),
@@ -107,6 +109,20 @@ impl SettingsForm {
         let n = self.max_queue_value();
         let next = if up { (n + 1000).min(999_999) } else { (n - 1000).max(0) };
         self.max_queue = next.to_string();
+    }
+
+    /// Transparency as saved: the slider's value box accepts anything, but
+    /// below 0.3 the overlay would be an invisible click trap.
+    pub fn alpha_value(&self) -> f64 {
+        let a = if self.alpha.is_finite() { self.alpha } else { 0.93 };
+        a.clamp(*util::ALPHA_RANGE.start(), *util::ALPHA_RANGE.end())
+    }
+
+    /// Width as saved: a value typed into the slider box is held to the
+    /// slider's range; an untouched hand-edited width only to the core's.
+    pub fn width_value(&self) -> i64 {
+        let range = if self.width == self.was_width { util::WIDTH_LIMITS } else { util::WIDTH_SLIDER };
+        self.width.clamp(*range.start(), *range.end())
     }
 
     /// Ticked names, keeping configured names this panel doesn't list
@@ -143,8 +159,8 @@ impl SettingsForm {
             ("soundEnabled", json!(self.sound)),
             ("hiddenQueues", json!(self.hidden_queues())),
             ("trayBadgeQueue", json!(self.tray_badge)),
-            ("alpha", json!((self.alpha * 100.0).round() / 100.0)),
-            ("overlayWidth", json!(self.width)),
+            ("alpha", json!((self.alpha_value() * 100.0).round() / 100.0)),
+            ("overlayWidth", json!(self.width_value())),
             ("alwaysVisible", json!(self.always_visible)),
             ("alertQueue", json!(alert_list.first().cloned().unwrap_or_default())),
             ("alertQueues", json!(alert_list)),
@@ -347,5 +363,25 @@ mod tests {
         form.max_queue = "500".into();
         form.step_max_queue(false);
         assert_eq!(form.max_queue, "0");
+    }
+
+    #[test]
+    fn typed_transparency_and_width_are_clamped_on_save() {
+        let mut c = cfg(json!({"alpha": 0.9, "overlayWidth": 260}));
+        let mut form = SettingsForm::from_config(&c, vec![], false);
+        form.alpha = 0.0;
+        form.width = 5000;
+        form.apply(&mut c);
+        assert_eq!(c["alpha"], 0.3, "an alpha of 0 would be an invisible window that swallows clicks");
+        assert_eq!(c["overlayWidth"], 420, "a typed width is held to the slider's range");
+        let mut form = SettingsForm::from_config(&c, vec![], false);
+        form.alpha = f64::NAN;
+        form.width = -40;
+        form.apply(&mut c);
+        assert_eq!((c["alpha"].clone(), c["overlayWidth"].clone()), (json!(0.93), json!(200)));
+        // An untouched hand-edited width outside the slider stays (core limits apply).
+        let mut wide = cfg(json!({"overlayWidth": 600}));
+        SettingsForm::from_config(&wide, vec![], false).apply(&mut wide);
+        assert_eq!(wide["overlayWidth"], 600);
     }
 }
