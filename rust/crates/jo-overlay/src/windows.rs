@@ -28,32 +28,35 @@ use crate::widgets::{self, Check, Clickable};
 pub const POPUP_TITLE: &str = "Jira Overlay — Alerts";
 pub const PREVIEW_TITLE: &str = "Jira Overlay — Preview";
 const ALERT_HEADER: &str = "  ALERT QUEUE — click to open  ";
-/// Popups fade, slide and grow in over this long (spring-eased).
-pub const POPUP_IN: Duration = Duration::from_millis(240);
+/// Popups fade in over this long (nothing moves or scales).
+pub const POPUP_IN: Duration = Duration::from_millis(120);
 /// Popups are this wide (points), or as wide as a wider overlay up to
 /// [`POPUP_MAX_W`]; long text is cut to fit. Fixed before a popup is
 /// shown, so it never changes width (or moves sideways) while it loads.
 pub const POPUP_W: f32 = 420.0;
 pub const POPUP_MAX_W: f32 = 460.0;
-const KEY_W: f32 = 78.0;
+/// The popups' side padding and the ticket-key column (points): keys,
+/// summaries and their detail lines each keep one left edge.
+const POP_PAD: f32 = 12.0;
+const KEY_W: f32 = 62.0;
 
 /// The fixed row heights (points) popups are laid out with, so a popup's
 /// size is known from its data before anything is drawn.
 pub mod metrics {
     /// The title strip and its rule.
-    pub const HEAD: f32 = 34.0;
+    pub const HEAD: f32 = 28.0;
     /// One ticket (two lines), skeleton rows included.
-    pub const TICKET: f32 = 42.0;
+    pub const TICKET: f32 = 36.0;
     /// A queue heading in the alert popup.
-    pub const GROUP: f32 = 24.0;
+    pub const GROUP: f32 = 22.0;
     /// "…and n more".
-    pub const MORE: f32 = 24.0;
+    pub const MORE: f32 = 20.0;
     /// "Could not load this queue" and the like.
-    pub const NOTE: f32 = 44.0;
+    pub const NOTE: f32 = 36.0;
     /// The alert popup's Dismiss strip.
-    pub const DISMISS: f32 = 46.0;
+    pub const DISMISS: f32 = 38.0;
     /// Space under the last row.
-    pub const PAD: f32 = 6.0;
+    pub const PAD: f32 = 4.0;
 }
 
 /// What a popup lists: lines, or skeleton rows while they load.
@@ -104,43 +107,22 @@ pub fn popup_rect(anchor: placement::Rect, size: Vec2, ppp: f32, area: platform:
     (placement::Rect { x: spot.x, y: spot.y, w: px.0, h: px.1 }, spot.above)
 }
 
-/// Move and resize a popup window to `target` (physical pixels) while it
-/// fades, slides and grows in (spring-eased over [`POPUP_IN`]); returns
-/// the alpha applied and whether it is still animating. Called before the
-/// popup's frame is drawn, so a new size never shows at an old position.
-fn drive_popup(
-    hwnd: isize,
-    since: Instant,
-    applied: f32,
-    target: placement::Rect,
-    above: bool,
-    ppp: f32,
-) -> (f32, bool) {
+/// Keep a popup window at `target` (physical pixels) while it fades in
+/// over [`POPUP_IN`]; returns the alpha applied and whether it is still
+/// fading. Called before the popup's frame is drawn, so a new size never
+/// shows at an old position.
+fn drive_popup(hwnd: isize, since: Instant, applied: f32, target: placement::Rect) -> (f32, bool) {
     let t = if theme::c::motion() { since.elapsed().as_secs_f32() / POPUP_IN.as_secs_f32() } else { 1.0 };
-    let eased = theme::spring(t.min(1.0));
-    let slide = ((1.0 - eased) * 8.0 * ppp).round() as i32;
-    let y = if above { target.y + slide } else { target.y - slide };
-    if platform::window_rect(hwnd) != Some((target.x, y, target.w, target.h)) {
-        platform::set_window_rect(hwnd, target.x, y, target.w, target.h);
+    if platform::window_rect(hwnd) != Some((target.x, target.y, target.w, target.h)) {
+        platform::set_window_rect(hwnd, target.x, target.y, target.w, target.h);
     }
-    let alpha = theme::ease_out(t.min(1.0) * 1.4);
+    let alpha = theme::ease_out(t.min(1.0));
     let mut applied_alpha = applied;
     if (applied - alpha).abs() > 0.001 {
         platform::set_alpha(hwnd, alpha);
         applied_alpha = alpha;
     }
     (applied_alpha, t < 1.0)
-}
-
-/// The popup content's entrance scale (0.97 growing to 1), spring-eased.
-fn entrance(since: Option<Instant>) -> f32 {
-    match since {
-        Some(at) if theme::c::motion() => {
-            let t = at.elapsed().as_secs_f32() / POPUP_IN.as_secs_f32();
-            0.97 + 0.03 * theme::spring(t)
-        }
-        _ => 1.0,
-    }
 }
 
 /// First-run "Which queues should trigger alerts?".
@@ -326,51 +308,40 @@ impl OverlayApp<'_> {
             ctx.animate_bool_with_time(fade_id, false, 0.0); // the next open fades in again
             return;
         }
-        let t = theme::spring(ctx.animate_bool_with_time(fade_id, true, theme::secs(0.22)));
+        let t = ctx.animate_bool_with_time_and_easing(fade_id, true, theme::secs(0.12), theme::ease_out);
         let anchor = self.snooze_anchor;
         let mut picked = None;
         let now = chrono::Local::now();
         let area = egui::Area::new(Id::unique("snooze-popup"))
             .order(egui::Order::Foreground)
             .pivot(Align2::LEFT_BOTTOM)
-            .fixed_pos(pos2(anchor.left(), anchor.top() - 4.0 + 8.0 * (1.0 - t)))
+            .fixed_pos(pos2(anchor.left(), anchor.top() - 4.0))
             .constrain(true)
             .show(ctx, |ui| {
-                ui.multiply_opacity(t.min(1.0) * 0.9 + 0.1 * t);
-                let origin = pos2(anchor.left(), anchor.top() - 4.0);
-                widgets::scaled(ui, origin, 0.96 + 0.04 * t, |ui| {
-                    egui::Frame::new()
-                        .fill(c::surface())
-                        .stroke(Stroke::new(1.0, c::border_hi()))
-                        .corner_radius(theme::R_POPUP)
-                        .shadow(egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: c::shadow() })
-                        .inner_margin(egui::Margin::same(4))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
-                            let head = theme::display_cond(7.0);
-                            let (rect, _) = ui.allocate_exact_size(vec2(190.0, 22.0), Sense::hover());
-                            widgets::tracked(
-                                ui.painter(),
-                                pos2(rect.left() + 10.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                "SNOOZE ALERTS",
-                                &head,
-                                c::fg_dim(),
-                                widgets::TRACKING,
-                            );
-                            for (label, text, minutes) in [
-                                ("Snooze 15 min", "15 minutes", 15),
-                                ("Snooze 30 min", "30 minutes", 30),
-                                ("Snooze 1 hour", "1 hour", 60),
-                            ] {
-                                let until =
-                                    (now + chrono::Duration::minutes(minutes)).format("until %H:%M").to_string();
-                                if menu_row(ui, label, text, &until).clicked() {
-                                    picked = Some(minutes);
-                                }
+                ui.multiply_opacity(t);
+                egui::Frame::new()
+                    .fill(c::surface())
+                    .stroke(Stroke::new(1.0, c::border()))
+                    .corner_radius(theme::R_POPUP)
+                    .shadow(egui::Shadow { offset: [0, 4], blur: 12, spread: 0, color: c::shadow() })
+                    .inner_margin(egui::Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W, 22.0), Sense::hover());
+                        let text = Rect::from_min_max(pos2(rect.left() + 8.0, rect.top()), rect.max);
+                        widgets::caps(ui.painter(), text, "Snooze alerts", &theme::heading(), c::fg_dim(), MENU_W);
+                        widgets::describe(&resp, Role::Label, "SNOOZE ALERTS");
+                        for (label, text, minutes) in [
+                            ("Snooze 15 min", "15 minutes", 15),
+                            ("Snooze 30 min", "30 minutes", 30),
+                            ("Snooze 1 hour", "1 hour", 60),
+                        ] {
+                            let until = (now + chrono::Duration::minutes(minutes)).format("until %H:%M").to_string();
+                            if menu_row(ui, label, text, &until).clicked() {
+                                picked = Some(minutes);
                             }
-                        });
-                });
+                        }
+                    });
             });
         if let Some(minutes) = picked {
             self.snooze(minutes);
@@ -397,9 +368,9 @@ impl OverlayApp<'_> {
         let body = Body::Lines(alerts::popup_lines(&self.st.snap.new_issues, &self.st.suggestions));
         let size = popup_size(self.rect.w as f32 / self.ppp, &body, true);
         self.popup_size = Some(size);
-        let (target, above) = self.popup_target(size);
+        let (target, _) = self.popup_target(size);
         if let (Some(h), Some(since)) = (self.popup_hwnd, self.popup_since) {
-            let (alpha, animating) = drive_popup(h, since, self.popup_alpha, target, above, self.ppp);
+            let (alpha, animating) = drive_popup(h, since, self.popup_alpha, target);
             self.popup_alpha = alpha;
             if animating {
                 ctx.request_repaint();
@@ -408,11 +379,8 @@ impl OverlayApp<'_> {
         let builder = self.popup_builder(POPUP_TITLE, size, target, self.popup_hwnd.is_some());
         let mut open = None;
         let mut dismiss = false;
-        let enter = entrance(self.popup_since);
         ctx.show_viewport_immediate(ViewportId::from_hash_of("alert-popup"), builder, |ui, _| {
-            popup_frame(ui, enter, above, |ui| {
-                popup_contents(ui, size.x, ALERT_HEADER, &body, 1.0, &mut open, Some(&mut dismiss))
-            })
+            popup_frame(ui, |ui| popup_contents(ui, size.x, ALERT_HEADER, &body, 1.0, &mut open, Some(&mut dismiss)))
         });
         if self.popup_hwnd.is_none() {
             self.popup_hwnd = platform::find_own_window(POPUP_TITLE);
@@ -421,7 +389,7 @@ impl OverlayApp<'_> {
                 let since = Instant::now();
                 self.popup_since = Some(since);
                 platform::set_alpha(h, 0.0);
-                self.popup_alpha = drive_popup(h, since, 0.0, target, above, self.ppp).0;
+                self.popup_alpha = drive_popup(h, since, 0.0, target).0;
                 platform::set_mapped(h, true);
                 ctx.request_repaint();
             }
@@ -497,14 +465,14 @@ impl OverlayApp<'_> {
         // Skeleton to rows: a short cross-fade (only after a real wait).
         let loaded = !matches!(body, Body::Loading(_));
         let (from, t) =
-            theme::transition(ctx, Id::unique("preview-body"), (queue_id.clone(), loaded), None, 0.22, theme::ease_out);
+            theme::transition(ctx, Id::unique("preview-body"), (queue_id.clone(), loaded), None, 0.15, theme::ease_out);
         let reveal = if loaded && from == (queue_id.clone(), false) { t } else { 1.0 };
         let header = format!("  {} — newest  ", queue_name.to_uppercase());
         let size = popup_size(self.rect.w as f32 / self.ppp, &body, false);
         self.preview_size = Some(size);
-        let (target, above) = self.popup_target(size);
+        let (target, _) = self.popup_target(size);
         if let (Some(h), Some(since)) = (self.preview_hwnd, self.preview_since) {
-            let (alpha, animating) = drive_popup(h, since, self.preview_alpha, target, above, self.ppp);
+            let (alpha, animating) = drive_popup(h, since, self.preview_alpha, target);
             self.preview_alpha = alpha;
             if animating {
                 ctx.request_repaint();
@@ -512,9 +480,8 @@ impl OverlayApp<'_> {
         }
         let builder = self.popup_builder(PREVIEW_TITLE, size, target, self.preview_hwnd.is_some());
         let mut open = None;
-        let enter = entrance(self.preview_since);
         let inside = ctx.show_viewport_immediate(ViewportId::from_hash_of("queue-preview"), builder, |ui, _class| {
-            popup_frame(ui, enter, above, |ui| popup_contents(ui, size.x, &header, &body, reveal, &mut open, None))
+            popup_frame(ui, |ui| popup_contents(ui, size.x, &header, &body, reveal, &mut open, None))
         });
         if inside {
             self.preview_inside = Some(Instant::now());
@@ -526,7 +493,7 @@ impl OverlayApp<'_> {
                 let since = Instant::now();
                 self.preview_since = Some(since);
                 platform::set_alpha(h, 0.0);
-                self.preview_alpha = drive_popup(h, since, 0.0, target, above, self.ppp).0;
+                self.preview_alpha = drive_popup(h, since, 0.0, target).0;
                 platform::set_mapped(h, true);
                 ctx.request_repaint();
             }
@@ -775,46 +742,37 @@ impl OverlayApp<'_> {
     }
 }
 
-/// A popup window's glass background, border and contents, grown in from
-/// its anchored corner by `enter` (0.97..1); returns whether the pointer is
-/// over it.
-fn popup_frame(ui: &mut Ui, enter: f32, above: bool, contents: impl FnOnce(&mut Ui)) -> bool {
+/// A popup window's flat surface, 1 px border and contents; returns
+/// whether the pointer is over it.
+fn popup_frame(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) -> bool {
     let full = ui.max_rect();
-    // The settled surface stays put underneath the growing content.
     ui.painter().rect_filled(full, CornerRadius::ZERO, c::surface());
-    let origin = if above { full.right_bottom() } else { full.right_top() };
-    widgets::scaled(ui, origin, enter, |ui| {
-        widgets::glass(ui.painter(), full, theme::lerp(c::surface(), c::bg_top(), 0.5), c::surface());
-        let mut child =
-            ui.new_child(egui::UiBuilder::new().max_rect(full).layout(egui::Layout::top_down(egui::Align::Min)));
-        child.spacing_mut().item_spacing = Vec2::ZERO;
-        contents(&mut child);
-    });
+    ui.painter().rect_stroke(full, CornerRadius::ZERO, Stroke::new(1.0, c::border()), egui::StrokeKind::Inside);
+    let mut child =
+        ui.new_child(egui::UiBuilder::new().max_rect(full).layout(egui::Layout::top_down(egui::Align::Min)));
+    child.spacing_mut().item_spacing = Vec2::ZERO;
+    contents(&mut child);
     ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| full.contains(p))
 }
 
-/// One snooze-menu choice: a full-width row that highlights on hover.
+/// The snooze menu's width (points).
+const MENU_W: f32 = 176.0;
+
+/// One snooze-menu choice: a full-width row that tints on hover.
 fn menu_row(ui: &mut Ui, label: &str, text: &str, until: &str) -> egui::Response {
     let font = theme::regular(9.0);
-    let h = widgets::text_size(ui, text, &font).y + 12.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(190.0, h), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W, 24.0), Sense::click());
     let t = widgets::hover_t(ui, &resp);
     let p = ui.painter();
     if t > 0.0 {
-        p.rect_filled(rect, CornerRadius::same(theme::R_BUTTON), theme::alpha(c::accent_soft(), t));
-        let bar = Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + 6.0), vec2(2.5, rect.height() - 12.0));
-        p.rect_filled(bar, CornerRadius::same(2), theme::alpha(c::accent(), t));
+        p.rect_filled(rect, CornerRadius::same(theme::R_BUTTON), theme::alpha(c::hover(), t));
     }
     let colour = theme::lerp(c::fg(), c::fg_bright(), t);
-    p.text(pos2(rect.left() + 10.0 + 2.0 * t, rect.center().y), Align2::LEFT_CENTER, text, font, colour);
-    widgets::figures(
-        p,
-        pos2(rect.right() - 8.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        until,
-        &theme::display(7.5),
-        c::fg_dim(),
-    );
+    let y = crate::view::optical_left(rect, &font).y;
+    p.text(pos2(rect.left() + 8.0, y), Align2::LEFT_CENTER, text, font, colour);
+    let small = theme::regular(8.0);
+    let y = crate::view::optical_left(rect, &small).y;
+    widgets::figures(p, pos2(rect.right() - 8.0, y), Align2::RIGHT_CENTER, until, &small, c::fg_dim());
     widgets::describe(&resp, Role::Button, label);
     resp
 }
@@ -831,17 +789,12 @@ fn popup_contents(
     open: &mut Option<String>,
     dismiss: Option<&mut bool>,
 ) {
-    let head_font = theme::display_cond(7.5);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, metrics::HEAD), Sense::hover());
     let title = header.trim();
     let p = ui.painter();
-    let shown = widgets::tracked_elided(p, &title.to_uppercase(), &head_font, widgets::TRACKING, width - 40.0);
-    let dot = pos2(rect.left() + 16.0, rect.center().y - 0.5);
-    widgets::glow(p, Rect::from_center_size(dot, vec2(4.0, 4.0)), 4, c::glow(), 10);
-    p.circle_filled(dot, 3.0, c::accent());
-    let at = pos2(rect.left() + 26.0, rect.center().y);
-    widgets::tracked(p, at, Align2::LEFT_CENTER, &shown, &head_font, c::fg_dim(), widgets::TRACKING);
-    widgets::hfade(p, rect.left() + 12.0, rect.right() - 12.0, rect.bottom() - 0.5, c::divider());
+    let text = Rect::from_min_max(pos2(rect.left() + POP_PAD, rect.top()), pos2(rect.right(), rect.bottom() - 1.0));
+    widgets::caps(p, text, title, &theme::heading(), c::accent(), width - 2.0 * POP_PAD);
+    widgets::hairline(p, rect.left() + POP_PAD, rect.right() - POP_PAD, rect.bottom() - 1.0);
     widgets::describe(&resp, Role::Label, title);
 
     let phase = if reveal < 1.0 || matches!(body, Body::Loading(_)) { widgets::shimmer_phase(ui.ctx()) } else { 0.0 };
@@ -858,12 +811,8 @@ fn popup_contents(
                 match line {
                     PopupLine::Header(name) => {
                         let (rect, resp) = ui.allocate_exact_size(vec2(width, metrics::GROUP), Sense::hover());
-                        let font = theme::display_cond(7.0);
-                        let p = ui.painter();
-                        let shown =
-                            widgets::tracked_elided(p, &name.to_uppercase(), &font, widgets::TRACKING, width - 32.0);
-                        let at = pos2(rect.left() + 16.0, rect.center().y + 2.0);
-                        widgets::tracked(p, at, Align2::LEFT_CENTER, &shown, &font, c::info(), widgets::TRACKING);
+                        let text = Rect::from_min_max(pos2(rect.left() + POP_PAD, rect.top() + 4.0), rect.max);
+                        widgets::caps(ui.painter(), text, name, &theme::heading(), c::info(), width - 2.0 * POP_PAD);
                         widgets::describe(&resp, Role::Label, &format!("  {name}  "));
                     }
                     PopupLine::Ticket { key, summary, detail, suggestion } => {
@@ -881,13 +830,13 @@ fn popup_contents(
                     PopupLine::More(n) => {
                         let (rect, resp) = ui.allocate_exact_size(vec2(width, metrics::MORE), Sense::hover());
                         let text = format!("…and {n} more");
-                        let at = pos2(rect.left() + 16.0, rect.center().y);
+                        let at = pos2(rect.left() + POP_PAD + KEY_W, rect.center().y);
                         ui.painter().text(at, Align2::LEFT_CENTER, &text, theme::regular(7.5), c::fg_dim());
                         widgets::describe(&resp, Role::Label, &format!("  {text}  "));
                     }
                     PopupLine::Note(text) => {
                         let (rect, resp) = ui.allocate_exact_size(vec2(width, metrics::NOTE), Sense::hover());
-                        let at = pos2(rect.left() + 16.0, rect.center().y);
+                        let at = pos2(rect.left() + POP_PAD, rect.center().y);
                         let colour = theme::alpha(c::fg_dim(), reveal);
                         ui.painter().text(at, Align2::LEFT_CENTER, text, theme::regular(8.5), colour);
                         widgets::describe(&resp, Role::Label, text);
@@ -901,10 +850,10 @@ fn popup_contents(
         return;
     };
     let (strip, _) = ui.allocate_exact_size(vec2(width, metrics::DISMISS), Sense::hover());
-    widgets::hfade(ui.painter(), strip.left() + 12.0, strip.right() - 12.0, strip.top() + 4.5, c::divider());
+    widgets::hairline(ui.painter(), strip.left() + POP_PAD, strip.right() - POP_PAD, strip.top() + 4.0);
     let button = Rect::from_min_max(
-        pos2(strip.left() + 8.0, strip.top() + 10.0),
-        pos2(strip.right() - 8.0, strip.bottom() - 6.0),
+        pos2(strip.left() + POP_PAD - 6.0, strip.top() + 9.0),
+        pos2(strip.right() - POP_PAD + 6.0, strip.bottom() - 5.0),
     );
     let resp = Clickable {
         text: "✓  Dismiss — hide until new tickets",
@@ -912,18 +861,19 @@ fn popup_contents(
         color: c::ok(),
         hover_color: c::ok(),
         bg: None,
-        hover_bg: Some(c::chip()),
-        pad: vec2(8.0, 5.0),
+        hover_bg: Some(c::hover()),
+        pad: vec2(8.0, 4.0),
         label: None,
-        min_size: vec2(0.0, 26.0),
+        min_size: vec2(0.0, 24.0),
     };
     if resp.show_at(ui, button, Id::unique("dismiss")).clicked() {
         *dismiss = true;
     }
 }
 
-/// One ticket: key, summary, then age · assignee and the learner's hint;
-/// on hover a tint, an accent bar and a slight indent ease in.
+/// One ticket in two lines: the key, then the summary; under the summary
+/// the age · assignee and the learner's hint. Columns keep one left edge;
+/// hover is a quiet tint.
 fn ticket_row(
     ui: &Ui,
     rect: Rect,
@@ -933,63 +883,66 @@ fn ticket_row(
 ) {
     let t = widgets::hover_t(ui, resp);
     let p = ui.painter();
-    let row = rect.shrink2(vec2(6.0, 2.0));
+    let tint = rect.shrink2(vec2(POP_PAD - 6.0, 1.0));
     if t > 0.0 {
-        p.rect_filled(row, CornerRadius::same(theme::R_BUTTON), theme::alpha(c::chip(), t * alpha));
-        let bar = Rect::from_min_size(pos2(row.left() + 1.0, row.top() + 7.0), vec2(2.5, row.height() - 14.0));
-        p.rect_filled(bar, CornerRadius::same(2), theme::alpha(c::accent(), t * alpha));
+        p.rect_filled(tint, CornerRadius::same(theme::R_BUTTON), theme::alpha(c::hover(), t * alpha));
     }
     let a = |c: Color32| theme::alpha(c, alpha);
-    let text = row.shrink2(vec2(8.0 + 2.0 * t, 4.0));
-    let (top, bottom) = (text.top() + text.height() * 0.28, text.top() + text.height() * 0.78);
-    let key_font = theme::display(8.5);
+    let (left, right) = (rect.left() + POP_PAD, rect.right() - POP_PAD);
+    let (top, bottom) = ticket_lines(rect);
+    let key_font = theme::bold(8.0);
     let text_font = theme::regular(8.5);
     let small = theme::regular(7.5);
-    let text_x = text.left() + KEY_W;
-    let avail = (text.right() - text_x).max(0.0);
-    p.text(pos2(text.left(), top), Align2::LEFT_CENTER, key, key_font, a(theme::lerp(c::accent(), c::accent_hi(), t)));
+    let text_x = left + KEY_W;
+    let avail = (right - text_x).max(0.0);
+    let y = |line: f32, font: &egui::FontId| line - (font.size * 0.06 * 2.0).round() / 2.0;
+    let key_colour = a(theme::lerp(c::accent(), c::accent_hi(), t));
+    p.text(pos2(left, y(top, &key_font)), Align2::LEFT_CENTER, key, key_font.clone(), key_colour);
     let summary_shown = widgets::elided(ui, summary, &text_font, avail);
-    p.text(
-        pos2(text_x, top),
-        Align2::LEFT_CENTER,
-        &summary_shown,
-        text_font,
-        a(theme::lerp(c::fg(), c::fg_bright(), t)),
-    );
+    let summary_colour = a(theme::lerp(c::fg(), c::fg_bright(), t));
+    p.text(pos2(text_x, y(top, &text_font)), Align2::LEFT_CENTER, &summary_shown, text_font.clone(), summary_colour);
     let mut x = text_x;
     if let Some(detail) = detail {
         let shown = widgets::elided(ui, detail, &small, avail);
-        let drawn = p.text(pos2(x, bottom), Align2::LEFT_CENTER, &shown, small.clone(), a(c::fg_dim()));
-        x = drawn.right() + 12.0;
+        let drawn = p.text(pos2(x, y(bottom, &small)), Align2::LEFT_CENTER, &shown, small.clone(), a(c::fg_dim()));
+        x = drawn.right() + 10.0;
     }
     if let Some((hint, review)) = suggestion {
         // The hint carries its own "→" or (text-style) "⚠"; cut to the
         // popup's width rather than clipped at its edge.
         let colour = if *review { c::warn() } else { c::ok() };
-        let shown = widgets::elided(ui, hint, &small, (text.right() - x).max(0.0));
-        let drawn = p.text(pos2(x, bottom), Align2::LEFT_CENTER, &shown, small, a(colour));
+        let shown = widgets::elided(ui, hint, &small, (right - x).max(0.0));
+        let drawn = p.text(pos2(x, y(bottom, &small)), Align2::LEFT_CENTER, &shown, small, a(colour));
         // Readable by screen readers (hover-only: the row keeps the click).
         let note = ui.interact(drawn, ui.scope_id().with(("hint", key)), Sense::hover());
         widgets::describe(&note, Role::Label, hint);
     }
 }
 
-/// A placeholder ticket: key, summary and detail bars of varied lengths.
+/// The centre lines (y) of a ticket's two lines of text.
+fn ticket_lines(rect: Rect) -> (f32, f32) {
+    (rect.top() + 12.5, rect.top() + 26.5)
+}
+
+/// A placeholder ticket: key, summary and detail bars of varied lengths, in
+/// the ticket's own columns.
 fn skeleton_row(p: &egui::Painter, rect: Rect, i: usize, phase: f32, alpha: f32) {
-    let text = rect.shrink2(vec2(14.0, 6.0));
-    let (top, bottom) = (text.top() + text.height() * 0.28, text.top() + text.height() * 0.78);
-    let x = text.left() + KEY_W;
+    let (left, right) = (rect.left() + POP_PAD, rect.right() - POP_PAD);
+    let (top, bottom) = ticket_lines(rect);
+    let x = left + KEY_W;
     let lengths = [0.86, 0.64, 0.75, 0.58, 0.8, 0.69, 0.9, 0.62];
     let len = lengths[i % lengths.len()];
     let bar = |x0: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(x0, y - h / 2.0), vec2(w.max(0.0), h));
-    widgets::skeleton_bar(p, bar(text.left(), top, 48.0, 9.0), phase, alpha);
-    widgets::skeleton_bar(p, bar(x, top, (text.right() - x) * len, 9.0), phase, alpha);
-    widgets::skeleton_bar(p, bar(x, bottom, (text.right() - x) * (len * 0.45), 7.0), phase, alpha * 0.8);
+    widgets::skeleton_bar(p, bar(left, top, 44.0, 8.0), phase, alpha);
+    widgets::skeleton_bar(p, bar(x, top, (right - x) * len, 8.0), phase, alpha);
+    widgets::skeleton_bar(p, bar(x, bottom, (right - x) * (len * 0.45), 6.0), phase, alpha * 0.8);
 }
 
 fn report_contents(ui: &mut Ui, r: &mut ReportWindow, act: &mut ReportActions) {
     ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-    widgets::label(ui, &theme::track("TEAM REPORT"), theme::bold(9.0), c::accent());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    widgets::caps(ui.painter(), rect, "Team report", &theme::title(), c::accent(), rect.width());
+    widgets::describe(&resp, Role::Label, "TEAM REPORT");
     widgets::label(ui, &r.subtitle, theme::regular(9.0), c::fg_dim());
     ui.add_space(6.0);
     ui.horizontal(|ui| {

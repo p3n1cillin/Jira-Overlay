@@ -1,13 +1,14 @@
 //! Small hand-drawn widgets: flat labels that act as buttons, vector icon
-//! buttons, section headers, the "glass" surfaces, gauges and skeletons,
-//! plus the outlined checkbox and radio button the Settings panel and
-//! pickers use.
+//! buttons, section headers, letter-spaced caps, fixed-cell figures and
+//! skeletons, plus the outlined checkbox and radio button the Settings
+//! panel and pickers use.
 
 use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Response, Role, Sense, Shape, Stroke,
-    StrokeKind, Ui, Vec2, Widget, WidgetInfo, emath::TSTransform, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Galley, Mesh, Painter, Pos2, Rect, Response, Role, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, pos2, text::LayoutJob, vec2,
 };
 
 use crate::theme::{self, Icon, c};
@@ -105,85 +106,72 @@ impl<'a> Clickable<'a> {
     }
 }
 
-/// A full-width hairline with space above and below, fading out at both
-/// ends.
+/// A full-width 1 px hairline with space above and below.
 pub fn divider(ui: &mut Ui, above: f32, below: f32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, above + 1.0 + below), Sense::hover());
-    let y = rect.top() + above;
-    let line = Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), y + 1.0));
-    let (clear, solid) = (theme::alpha(c::divider(), 0.0), c::divider());
-    let edge = (width * 0.18).min(40.0);
-    let p = ui.painter();
-    hgradient(p, Rect::from_min_max(line.min, pos2(line.left() + edge, line.bottom())), clear, solid);
-    p.rect_filled(
-        Rect::from_min_max(pos2(line.left() + edge, line.top()), pos2(line.right() - edge, line.bottom())),
-        CornerRadius::ZERO,
-        solid,
+    hairline(ui.painter(), rect.left(), rect.right(), rect.top() + above);
+}
+
+/// A 1 px divider-coloured line from `x0` to `x1` whose top is at `y`,
+/// snapped to the pixel grid so it stays one crisp pixel at any scale.
+pub fn hairline(p: &Painter, x0: f32, x1: f32, y: f32) {
+    let ppp = p.pixels_per_point();
+    let top = (y * ppp).round() / ppp;
+    // A whole number of physical pixels (1 at 100 %, 2 at 200 %).
+    let thick = ppp.round().max(1.0) / ppp;
+    let line = Rect::from_min_max(pos2(x0, top), pos2(x1, top + thick));
+    p.rect_filled(line, CornerRadius::ZERO, c::divider());
+}
+
+/// `text` laid out on one line with `spacing` extra points between
+/// letters (kerning kept), for the letter-spaced caps.
+pub fn spaced_galley(p: &Painter, text: &str, font: &FontId, color: Color32, spacing: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat { font_id: font.clone(), color, extra_letter_spacing: spacing, ..Default::default() },
     );
-    hgradient(p, Rect::from_min_max(pos2(line.right() - edge, line.top()), line.max), solid, clear);
+    job.wrap.max_width = f32::INFINITY;
+    p.layout_job(job)
 }
 
-/// Letter spacing for display caps (points between letters).
-pub const TRACKING: f32 = 1.4;
-
-/// The width of `text` drawn with `spacing` points between letters.
-pub fn tracked_width(p: &Painter, text: &str, font: &FontId, spacing: f32) -> f32 {
-    let n = text.chars().count();
-    let glyphs: f32 =
-        text.chars().map(|ch| p.layout_no_wrap(ch.to_string(), font.clone(), Color32::WHITE).size().x).sum();
-    glyphs + spacing * n.saturating_sub(1) as f32
+/// The width of `text` letter-spaced by `spacing`.
+pub fn spaced_width(p: &Painter, text: &str, font: &FontId, spacing: f32) -> f32 {
+    spaced_galley(p, text, font, Color32::WHITE, spacing).size().x
 }
 
-/// Letter-spaced text (caps headings), anchored by `align` at `pos`.
-pub fn tracked(p: &Painter, pos: Pos2, align: Align2, text: &str, font: &FontId, color: Color32, spacing: f32) -> Rect {
-    let height = p.layout_no_wrap("A".to_owned(), font.clone(), color).size().y;
-    let rect = align.anchor_size(pos, vec2(tracked_width(p, text, font, spacing), height));
-    let mut x = rect.left();
-    for ch in text.chars() {
-        let galley = p.layout_no_wrap(ch.to_string(), font.clone(), color);
-        let w = galley.size().x;
-        p.galley(pos2(x, rect.top()), galley, color);
-        x += w + spacing;
-    }
+/// Letter-spaced text anchored by `align` at `pos`; returns its rect.
+pub fn spaced(p: &Painter, pos: Pos2, align: Align2, text: &str, font: &FontId, color: Color32, spacing: f32) -> Rect {
+    let galley = spaced_galley(p, text, font, color, spacing);
+    let rect = align.anchor_size(pos, galley.size());
+    p.galley(rect.min, galley, color);
     rect
 }
 
 /// `text` letter-spaced and cut with an ellipsis to fit `max_width`.
-pub fn tracked_elided(p: &Painter, text: &str, font: &FontId, spacing: f32, max_width: f32) -> String {
-    crate::util::elide(text, max_width, |t| tracked_width(p, t, font, spacing))
+pub fn spaced_elided(p: &Painter, text: &str, font: &FontId, spacing: f32, max_width: f32) -> String {
+    crate::util::elide(text, max_width, |t| spaced_width(p, t, font, spacing))
 }
 
-/// Settings section title: letter-spaced display caps with a short accent
-/// tick, over a hairline that fades out to the right.
+/// A caps heading in the title style (semibold, letter-spaced) at the left
+/// edge of `rect`, vertically centred, cut to `max_width`; returns its rect.
+pub fn caps(p: &Painter, rect: Rect, text: &str, font: &FontId, color: Color32, max_width: f32) -> Rect {
+    let upper = text.to_uppercase();
+    let shown = spaced_elided(p, &upper, font, theme::TITLE_TRACKING, max_width);
+    spaced(p, rect.left_center(), Align2::LEFT_CENTER, &shown, font, color, theme::TITLE_TRACKING)
+}
+
+/// Settings section title: the title style a size smaller, in the accent,
+/// over a full-width hairline.
 pub fn section(ui: &mut Ui, title: &str) {
-    ui.add_space(theme::pt(9.0));
-    let font = theme::display_cond(7.5);
+    ui.add_space(10.0);
+    let font = theme::heading();
     let text = title.to_uppercase();
     let size = text_size(ui, &text, &font);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), size.y), Sense::hover());
-    let tick = Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, size.y * 0.72));
-    ui.painter().rect_filled(tick, CornerRadius::same(2), c::accent());
-    let shown = tracked_elided(ui.painter(), &text, &font, TRACKING, rect.width() - 10.0);
-    tracked(
-        ui.painter(),
-        pos2(rect.left() + 9.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        &shown,
-        &font,
-        c::accent(),
-        TRACKING,
-    );
+    caps(ui.painter(), rect, &text, &font, c::accent(), rect.width());
     describe(&resp, Role::Label, &text);
-    let width = ui.available_width();
-    let (line, _) = ui.allocate_exact_size(vec2(width, 7.0), Sense::hover());
-    hfade(ui.painter(), line.left(), line.right(), line.top() + 3.5, c::divider());
-}
-
-/// A 1 px hairline from `x0` to `x1` at `y` that fades out to the right.
-pub fn hfade(p: &Painter, x0: f32, x1: f32, y: f32, color: Color32) {
-    let r = Rect::from_min_max(pos2(x0, y - 0.5), pos2(x1, y + 0.5));
-    hgradient(p, r, color, theme::alpha(color, 0.0));
+    divider(ui, 2.0, 4.0);
 }
 
 /// A flat filled button (Save, Cancel, Check for updates…): the hover fill
@@ -380,46 +368,6 @@ pub fn hgradient(p: &Painter, rect: Rect, left: Color32, right: Color32) {
     p.add(Shape::mesh(mesh));
 }
 
-/// The layered "glass" surface of a whole window (whose corners Windows
-/// rounds): a vertical gradient from `top` to `bottom`, a hairline border
-/// lit at the top and fading down the sides, and a soft inner highlight
-/// along the top edge.
-pub fn glass(p: &Painter, rect: Rect, top: Color32, bottom: Color32) {
-    vgradient(p, rect, top, bottom);
-    let (hi, lo) = (c::border_hi(), c::border());
-    // Border: a lit top edge, sides shading from it into the base border.
-    p.rect_filled(Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + 1.0)), CornerRadius::ZERO, hi);
-    for x in [rect.left(), rect.right() - 1.0] {
-        let side = Rect::from_min_max(pos2(x, rect.top() + 1.0), pos2(x + 1.0, rect.bottom()));
-        vgradient(p, side, hi, lo);
-    }
-    p.rect_filled(
-        Rect::from_min_max(pos2(rect.left(), rect.bottom() - 1.0), rect.right_bottom()),
-        CornerRadius::ZERO,
-        lo,
-    );
-    // Inner highlight: a 1 px sheen just inside the top, fading at the ends.
-    let sheen =
-        Rect::from_min_max(pos2(rect.left() + 1.0, rect.top() + 1.0), pos2(rect.right() - 1.0, rect.top() + 2.0));
-    let mid = sheen.center().x;
-    let clear = theme::alpha(c::sheen(), 0.0);
-    hgradient(p, Rect::from_min_max(sheen.min, pos2(mid, sheen.max.y)), clear, c::sheen());
-    hgradient(p, Rect::from_min_max(pos2(mid, sheen.min.y), sheen.max), c::sheen(), clear);
-    // A faint wash below it, so the top reads as lit rather than flat.
-    let wash =
-        Rect::from_min_max(pos2(rect.left() + 1.0, rect.top() + 2.0), pos2(rect.right() - 1.0, rect.top() + 26.0));
-    vgradient(p, wash, theme::alpha(c::sheen(), 0.35), clear);
-}
-
-/// A soft coloured glow (a blurred shadow with no offset) around `rect`.
-pub fn glow(p: &Painter, rect: Rect, radius: u8, color: Color32, blur: u8) {
-    if color.a() == 0 {
-        return;
-    }
-    let shadow = egui::Shadow { offset: [0, 0], blur, spread: 0, color };
-    p.add(shadow.as_shape(rect, CornerRadius::same(radius)));
-}
-
 // ── Figures ──────────────────────────────────────────────────────────────
 
 /// Draw `text` with every digit in a cell as wide as the widest digit
@@ -427,9 +375,7 @@ pub fn glow(p: &Painter, rect: Rect, radius: u8, color: Color32, blur: u8) {
 /// Returns the drawn rectangle.
 pub fn figures(p: &Painter, pos: Pos2, align: Align2, text: &str, font: &FontId, color: Color32) -> Rect {
     let measure = |t: &str| p.layout_no_wrap(t.to_owned(), font.clone(), color).size();
-    let digit = "0123456789".chars().map(|d| measure(&d.to_string()).x).fold(0.0, f32::max);
-    let widths: Vec<f32> =
-        text.chars().map(|ch| if ch.is_ascii_digit() { digit } else { measure(&ch.to_string()).x }).collect();
+    let widths = figure_cells(p, text, font);
     let size = vec2(widths.iter().sum(), measure("0").y);
     let rect = align.anchor_size(pos, size);
     let mut x = rect.left();
@@ -440,73 +386,36 @@ pub fn figures(p: &Painter, pos: Pos2, align: Align2, text: &str, font: &FontId,
     rect
 }
 
-/// A count that rolls when it changes: the old figure slides out
-/// (upwards when the count rises) as the new one slides in, clipped to
-/// `clip`. `t` is the eased progress of the change.
-#[allow(clippy::too_many_arguments)]
-pub fn rolling_figures(
-    p: &Painter,
-    clip: Rect,
-    centre: Pos2,
-    old: &str,
-    new: &str,
-    rising: bool,
-    t: f32,
-    font: &FontId,
-    color: Color32,
-) {
-    if t >= 1.0 || old == new {
-        figures(p, centre, Align2::CENTER_CENTER, new, font, color);
-        return;
-    }
-    let p = p.with_clip_rect(clip.intersect(p.clip_rect()));
-    let travel = clip.height() * 0.9;
-    let dir = if rising { -1.0 } else { 1.0 };
-    let out_at = centre + vec2(0.0, dir * travel * t);
-    let in_at = centre + vec2(0.0, -dir * travel * (1.0 - t));
-    figures(&p, out_at, Align2::CENTER_CENTER, old, font, theme::alpha(color, 1.0 - t));
-    figures(&p, in_at, Align2::CENTER_CENTER, new, font, theme::alpha(color, t.max(0.15)));
+/// The cell widths [`figures`] lays `text` out in: every digit as wide as
+/// the widest digit, anything else its own width.
+fn figure_cells(p: &Painter, text: &str, font: &FontId) -> Vec<f32> {
+    let measure = |t: &str| p.layout_no_wrap(t.to_owned(), font.clone(), Color32::WHITE).size().x;
+    let digit = "0123456789".chars().map(|d| measure(&d.to_string())).fold(0.0, f32::max);
+    text.chars().map(|ch| if ch.is_ascii_digit() { digit } else { measure(&ch.to_string()) }).collect()
 }
 
-/// A small ring gauge: a faint full track and an arc for `frac` (0..1)
-/// starting at twelve o'clock, with rounded ends.
-pub fn ring(p: &Painter, centre: Pos2, radius: f32, width: f32, frac: f32, color: Color32, track: Color32) {
-    p.circle_stroke(centre, radius, Stroke::new(width, track));
-    let frac = frac.clamp(0.0, 1.0);
-    if frac <= 0.001 {
-        return;
-    }
-    let steps = ((48.0 * frac).ceil() as usize).max(2);
-    let points: Vec<Pos2> = (0..=steps)
-        .map(|i| {
-            let a = -PI / 2.0 + TAU * frac * i as f32 / steps as f32;
-            centre + vec2(a.cos(), a.sin()) * radius
-        })
-        .collect();
-    let (first, last) = (points[0], points[points.len() - 1]);
-    p.add(Shape::line(points, Stroke::new(width, color)));
-    for end in [first, last] {
-        p.circle_filled(end, width / 2.0, color);
-    }
+/// The width [`figures`] draws `text` at.
+pub fn figures_width(p: &Painter, text: &str, font: &FontId) -> f32 {
+    figure_cells(p, text, font).iter().sum()
 }
 
 /// Mini horizontal bars (label, percentage) for the SLA trend tooltip.
 pub fn trend_bars(ui: &mut Ui, bars: &[(&str, Option<u8>)], colour: impl Fn(u8) -> Color32) {
     let font = theme::regular(8.0);
-    let figure = theme::display(8.5);
+    let figure = theme::bold(8.0);
     let label_w = bars.iter().map(|(l, _)| text_size(ui, l, &font).x).fold(0.0, f32::max) + 8.0;
     for (label, pct) in bars {
-        let (rect, _) = ui.allocate_exact_size(vec2(220.0, 18.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(200.0, 16.0), Sense::hover());
         let p = ui.painter();
         p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, *label, font.clone(), c::fg_dim());
         let track = Rect::from_min_max(
-            pos2(rect.left() + label_w, rect.center().y - 3.0),
-            pos2(rect.right() - 40.0, rect.center().y + 3.0),
+            pos2(rect.left() + label_w, rect.center().y - 2.0),
+            pos2(rect.right() - 38.0, rect.center().y + 2.0),
         );
-        p.rect_filled(track, CornerRadius::same(3), c::input());
+        p.rect_filled(track, CornerRadius::same(2), c::input());
         if let Some(pct) = pct {
             let fill = Rect::from_min_size(track.min, vec2(track.width() * f32::from(*pct) / 100.0, track.height()));
-            p.rect_filled(fill, CornerRadius::same(3), colour(*pct));
+            p.rect_filled(fill, CornerRadius::same(2), colour(*pct));
             figures(
                 p,
                 pos2(rect.right(), rect.center().y),
@@ -531,8 +440,8 @@ pub fn skeleton_bar(p: &Painter, rect: Rect, phase: f32, alpha: f32) {
     if !theme::c::motion() {
         return;
     }
-    // A soft band, about a third of the popup wide, crossing left to right.
-    let band = 140.0;
+    // A soft, faint band crossing left to right.
+    let band = 120.0;
     let x = rect.left() - band + (rect.width() + band * 2.0) * phase;
     let clip = p.with_clip_rect(rect.intersect(p.clip_rect()));
     let shine = theme::alpha(c::shimmer(), alpha);
@@ -554,35 +463,35 @@ pub fn shimmer_phase(ctx: &egui::Context) -> f32 {
 
 // ── Vector icons ─────────────────────────────────────────────────────────
 
+/// The stroke of the vector icons, tick and warning sign: about a text
+/// stem's weight (Segoe UI's at 9-10 pt).
+pub const ICON_STROKE: f32 = 1.25;
+
 /// Paint `icon` as crisp vector strokes in a `size`-point square at `centre`.
 pub fn paint_icon(p: &Painter, icon: Icon, centre: Pos2, size: f32, color: Color32) {
     let s = size;
-    let w = (s * 0.095).clamp(1.3, 2.2);
+    let w = ICON_STROKE;
     let stroke = Stroke::new(w, color);
     let at = |x: f32, y: f32| centre + vec2(x * s, y * s);
     match icon {
         Icon::Refresh => {
-            // A 300° arc with an arrowhead at its leading end.
-            let r = 0.34 * s;
-            let (start, sweep) = (-PI / 2.0 + 0.55, TAU - 1.1);
-            let arc: Vec<Pos2> = (0..=36)
+            // An open circle with its gap at the upper right, travelling
+            // clockwise into a chevron arrowhead just right of the top.
+            let r = 0.36 * s;
+            let (start, end) = (-PI / 12.0, TAU - 5.0 * PI / 12.0);
+            let arc: Vec<Pos2> = (0..=40)
                 .map(|i| {
-                    let a = start + sweep * i as f32 / 36.0;
+                    let a = start + (end - start) * i as f32 / 40.0;
                     centre + vec2(a.cos(), a.sin()) * r
                 })
                 .collect();
             p.add(Shape::line(arc, stroke));
-            let a = start;
-            let tip = centre + vec2(a.cos(), a.sin()) * r;
-            let tangent = vec2(a.sin(), -a.cos()); // direction of travel at the start (backwards)
-            let normal = vec2(a.cos(), a.sin());
-            let head = 0.17 * s;
-            let back = tip - tangent * head;
-            p.add(Shape::convex_polygon(
-                vec![tip + tangent * head * 0.55, back + normal * head * 0.75, back - normal * head * 0.75],
-                color,
-                Stroke::NONE,
-            ));
+            let tip = centre + vec2(end.cos(), end.sin()) * r;
+            let along = vec2(-end.sin(), end.cos());
+            let out = vec2(end.cos(), end.sin());
+            let head = 0.22 * s;
+            let back = tip - along * head;
+            p.add(Shape::line(vec![back + out * head * 0.9, tip, back - out * head * 0.9], stroke));
         }
         Icon::Snooze => {
             // A crescent moon: the outer circle less an offset inner one.
@@ -644,19 +553,19 @@ pub fn paint_icon(p: &Painter, icon: Icon, centre: Pos2, size: f32, color: Color
             p.line_segment([at(0.26, -0.26), at(-0.26, 0.26)], stroke);
         }
         Icon::Settings => {
-            // Eight trapezoid teeth round a ring, and the hub.
-            let (outer, inner, teeth) = (0.40 * s, 0.30 * s, 8);
+            // Six broad teeth round a ring, and an open hub.
+            let (outer, inner, teeth) = (0.47 * s, 0.35 * s, 6);
+            let step = TAU / teeth as f32;
             let mut points = Vec::with_capacity(teeth * 4);
             for i in 0..teeth {
-                let a = TAU * i as f32 / teeth as f32;
-                let step = TAU / teeth as f32;
-                for (da, r) in [(-0.30, inner), (-0.17, outer), (0.17, outer), (0.30, inner)] {
-                    let t = a + da * step * 1.0;
+                let a = step * i as f32 - PI / 2.0;
+                for (da, r) in [(-0.30, inner), (-0.16, outer), (0.16, outer), (0.30, inner)] {
+                    let t = a + da * step;
                     points.push(centre + vec2(t.cos(), t.sin()) * r);
                 }
             }
-            p.add(Shape::closed_line(points, Stroke::new(w * 0.9, color)));
-            p.circle_stroke(centre, 0.13 * s, Stroke::new(w * 0.9, color));
+            p.add(Shape::closed_line(points, stroke));
+            p.circle_stroke(centre, 0.15 * s, stroke);
         }
     }
 }
@@ -664,27 +573,32 @@ pub fn paint_icon(p: &Painter, icon: Icon, centre: Pos2, size: f32, color: Color
 /// A tick in a `size` square at `centre`.
 pub fn paint_check(p: &Painter, centre: Pos2, size: f32, color: Color32) {
     let at = |x: f32, y: f32| centre + vec2(x * size, y * size);
-    let w = (size * 0.13).clamp(1.4, 2.4);
+    let w = ICON_STROKE + 0.15;
     p.add(Shape::line(vec![at(-0.32, 0.02), at(-0.09, 0.26), at(0.34, -0.24)], Stroke::new(w, color)));
 }
 
 /// A rounded warning triangle with an exclamation mark.
 pub fn paint_warning(p: &Painter, centre: Pos2, size: f32, color: Color32) {
     let at = |x: f32, y: f32| centre + vec2(x * size, y * size);
-    let w = (size * 0.11).clamp(1.2, 2.0);
+    let w = ICON_STROKE;
     p.add(Shape::closed_line(vec![at(0.0, -0.42), at(0.46, 0.36), at(-0.46, 0.36)], Stroke::new(w, color)));
     p.line_segment([at(0.0, -0.13), at(0.0, 0.1)], Stroke::new(w, color));
     p.circle_filled(at(0.0, 0.23), w * 0.65, color);
 }
 
-/// A square icon button: the hover chip and colour fade in, a press
-/// shrinks it slightly (eased), and focus draws an accent ring.
+/// A square icon button: a quiet chip and the brighter colour fade in on
+/// hover, a press tints it, and focus draws an accent ring. `rect` is the
+/// hit area (generous); the chip and icon are drawn at their own sizes,
+/// centred in it.
 pub struct IconButton<'a> {
     pub icon: Icon,
     pub label: &'a str,
     pub color: Color32,
     pub hover_color: Color32,
-    pub size: Vec2,
+    /// The visible chip (hover/active fill).
+    pub chip: Vec2,
+    /// The icon's square (points).
+    pub glyph: f32,
     /// A tinted chip behind the icon (e.g. snooze active).
     pub active: Option<Color32>,
 }
@@ -693,43 +607,24 @@ impl IconButton<'_> {
     pub fn show_at(self, ui: &mut Ui, rect: Rect, id: egui::Id) -> Response {
         let resp = ui.interact(rect, id, Sense::click());
         let t = hover_t(ui, &resp);
-        let pressed = resp.is_pointer_button_down_on();
-        let press =
-            ui.ctx().animate_bool_with_time_and_easing(id.with("press"), pressed, theme::secs(0.09), theme::ease_out);
         let p = ui.painter();
         let radius = CornerRadius::same(theme::R_BUTTON);
-        let chip = rect.shrink(1.0);
+        let chip = Rect::from_center_size(rect.center(), self.chip);
         if let Some(active) = self.active {
             p.rect_filled(chip, radius, active);
         }
         if t > 0.0 {
             p.rect_filled(chip, radius, theme::alpha(c::chip(), t));
-            let edge = theme::alpha(c::border_hi(), t * 0.8);
-            p.rect_stroke(chip, radius, Stroke::new(1.0, edge), StrokeKind::Inside);
         }
-        if press > 0.0 {
-            p.rect_filled(chip, radius, theme::alpha(c::accent_soft(), 0.8 * press));
+        if resp.is_pointer_button_down_on() {
+            p.rect_filled(chip, radius, theme::alpha(c::accent_soft(), 0.8));
         }
         if resp.has_focus() {
-            p.rect_stroke(chip, radius, Stroke::new(1.5, c::accent()), StrokeKind::Inside);
+            p.rect_stroke(chip, radius, Stroke::new(1.0, c::accent()), StrokeKind::Inside);
         }
         let color = theme::lerp(self.color, self.hover_color, t);
-        let scale = 1.0 - 0.1 * press;
-        let size = rect.height().min(rect.width()) * 0.62 * scale;
-        paint_icon(p, self.icon, rect.center(), size, color);
+        paint_icon(p, self.icon, rect.center(), self.glyph, color);
         describe(&resp, Role::Button, self.label);
         resp
     }
-}
-
-/// Run `contents` scaled by `scale` about `origin` (visual only: input is
-/// not transformed), e.g. a popup growing in from its anchored corner.
-pub fn scaled<R>(ui: &mut Ui, origin: Pos2, scale: f32, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    if (scale - 1.0).abs() < 0.0005 {
-        return contents(ui);
-    }
-    let t = TSTransform::from_translation(origin.to_vec2())
-        * TSTransform::from_scaling(scale)
-        * TSTransform::from_translation(-origin.to_vec2());
-    ui.with_visual_transform(t, contents).inner
 }
