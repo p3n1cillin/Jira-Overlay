@@ -33,6 +33,7 @@ RestartApplications=no
 UninstallDisplayName=Jira Overlay
 #ifdef Native
 UninstallDisplayIcon={app}\JiraOverlay.exe
+SetupIconFile={#SourcePath}..\rust\crates\jira-overlay\assets\app.ico
 #else
 UninstallDisplayIcon={app}\runtime\pythonw.exe
 #endif
@@ -147,10 +148,26 @@ begin
     Result := (Copy(Value, 2, 2) = ':\') and (Pos(Uppercase(Copy(Value, 1, 1)), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') > 0);
 end;
 
+// Setup run from a published update folder (latest.json and its signature
+// sit next to this installer) presets that folder, so a desk that installs
+// from its own share gets updates from there without any flag. Never the
+// app's own staging folder, and never over an existing preset.
+function PublishedFolder: String;
+var Src: String;
+begin
+  Result := '';
+  Src := RemoveBackslashUnlessRoot(ExpandConstant('{src}'));
+  if FileExists(ExpandConstant('{app}\update_source.txt')) then exit;
+  if Pos(Lowercase(AddBackslash(ExpandConstant('{app}'))), Lowercase(AddBackslash(Src))) = 1 then exit;
+  if not FileExists(Src + '\latest.json') or not FileExists(Src + '\latest.json.sig') then exit;
+  if UpdateSourceValid(Src) then Result := Src;
+end;
+
 procedure WriteUpdateSource;
 var Value: String;
 begin
   Value := ExpandConstant('{param:UPDATESOURCE|}');
+  if Value = '' then Value := PublishedFolder;
   if Value = '' then exit; // keep any earlier preset (silent updates pass none)
   if not SaveStringToFile(ExpandConstant('{app}\update_source.txt'), UTF8Encode(Value) + #13#10, False) then
     RaiseException('[JIRA-I140] Cannot write update_source.txt. Program files are installed. Run setup again.');

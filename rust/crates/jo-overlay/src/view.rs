@@ -98,6 +98,7 @@ pub struct Actions {
     pub snap_nearest: bool,
     pub check_updates: bool,
     pub open_download: bool,
+    pub install_now: bool,
     pub diagnostics: bool,
     pub reconfigure: bool,
     pub save: bool,
@@ -227,6 +228,9 @@ impl OverlayApp<'_> {
         if a.open_download {
             self.open_update_download();
         }
+        if a.install_now {
+            self.install_share_update();
+        }
         if a.diagnostics {
             self.open_diagnostics();
         }
@@ -258,7 +262,7 @@ impl OverlayApp<'_> {
         let gear_glyph = grid::ICON;
         let gear_centre = pos2(row.right() - gear_glyph / 2.0, row.center().y);
         let gear_rect = Rect::from_center_size(gear_centre, Vec2::splat(grid::ICON_HIT));
-        let update = self.updates.can_open();
+        let update = if self.share.active() { self.share.staged().is_some() } else { self.updates.can_open() };
         let tip = if update { "Settings — an update is available" } else { "Settings" };
         let gear = IconButton {
             icon: if self.showing_settings() { Icon::Close } else { Icon::Settings },
@@ -853,6 +857,10 @@ impl OverlayApp<'_> {
         let avail = ui.available_height();
         let can_open = self.updates.can_open();
         let update_status = self.updates.status.clone();
+        let share = self.share.active().then(|| {
+            let source = self.share.source.as_ref().map(|p| p.display().to_string());
+            (source, self.share.status.clone(), self.share.problem.is_none() && !self.share.busy)
+        });
         let hotkey_problem = self.hotkey.as_ref().and_then(|h| h.status().problem());
         let search_problem = self.search_hotkey.as_ref().and_then(|h| h.status().problem());
         let sla_on = crate::stats::sla_wanted(&self.config());
@@ -1008,14 +1016,41 @@ impl OverlayApp<'_> {
                 });
 
                 widgets::section(ui, "System");
-                ui.add(Check::new(&mut f.check_updates, "Check for application updates"));
-                dim8(ui, "Updates notify only. Installation requires user/IT approval.");
-                dim8(ui, &update_status);
-                if ui.button("Check for updates").clicked() {
-                    a.check_updates = true;
-                }
-                if ui.add_enabled(can_open, egui::Button::new("Open update download")).clicked() {
-                    a.open_download = true;
+                if let Some((source, status, can_install)) = &share {
+                    match source {
+                        Some(source) => {
+                            dim8(
+                            ui,
+                            &format!(
+                                "Signed updates from {source} install automatically when you're away, or at the next start-up."
+                            ),
+                        );
+                        }
+                        None => {
+                            widgets::label(ui, status, theme::regular(8.0), c::warn());
+                        }
+                    }
+                    if source.is_some() {
+                        dim8(ui, status);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(*can_install, egui::Button::new("Check for updates")).clicked() {
+                            a.check_updates = true;
+                        }
+                        if ui.add_enabled(*can_install, egui::Button::new("Install now")).clicked() {
+                            a.install_now = true;
+                        }
+                    });
+                } else {
+                    ui.add(Check::new(&mut f.check_updates, "Check for application updates"));
+                    dim8(ui, "Updates notify only. Installation requires user/IT approval.");
+                    dim8(ui, &update_status);
+                    if ui.button("Check for updates").clicked() {
+                        a.check_updates = true;
+                    }
+                    if ui.add_enabled(can_open, egui::Button::new("Open update download")).clicked() {
+                        a.open_download = true;
+                    }
                 }
                 ui.add(Check::new(&mut f.startup, "Run on Windows startup"));
                 dim8(ui, &format!("Jira Overlay {}", jo_core::VERSION));

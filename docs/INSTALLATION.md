@@ -154,6 +154,11 @@ The threat model and key-custody rules are in [SECURITY.md](../SECURITY.md).
    `updateSource` in `jira_config.json` overrides it; an empty `"updateSource": ""`
    turns automatic installation off for that user.
 
+   Without `/UPDATESOURCE`, a setup started from the published folder itself
+   (one holding `latest.json` and `latest.json.sig`, for example a user
+   double-clicking the installer on the share) presets that folder, unless a
+   preset already exists. Nothing about the share is built into the app.
+
 ### Publishing a release
 
 Build the installer with `--update-key` as above, then:
@@ -181,6 +186,9 @@ installed a withdrawn release yet discard it once the share no longer offers it.
   is showing, or at the next start of Jira Overlay before the apps open. Setup
   asks the apps to save and close, installs, and starts them again. Personal
   data, credentials, the startup preference and the preset are kept.
+- Settings shows the folder in use and the last outcome, with *Check for
+  updates* and *Install now*. While a folder is configured, GitHub release
+  notices are not shown, so users are only offered what IT has published.
 - `JiraOverlay.exe --update-now` checks and installs immediately, ignoring the
   idle rule and the failure back-off; exit code 0 means setup started or the
   PC is already up to date.
@@ -190,7 +198,9 @@ installed a withdrawn release yet discard it once the share no longer offers it.
 `app_update_status.json` records the phase (`staged`, `applying`, `installed`,
 `failed`), version, time and code. Setup's log is
 `<install>\.app-updates\install-<version>.log`. After a failure the PC waits
-six hours before trying again automatically.
+six hours before trying that version again automatically; a newer release
+published meanwhile installs straight away. If a silent update fails after the
+apps were closed, setup starts the version that is still installed.
 
 | Code | Meaning |
 | --- | --- |

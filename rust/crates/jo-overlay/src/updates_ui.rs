@@ -1,11 +1,14 @@
-//! Notify-only update checks: 15 s after start, then every 6 hours, plus
-//! "Check for updates" on demand. Nothing is ever downloaded or run; a
-//! confirmed update opens only the version-bound release page.
+//! Update checks. Without an IT update folder: notify-only GitHub checks
+//! 15 s after start, then every 6 hours, plus "Check for updates" on demand;
+//! nothing is ever downloaded or run, and a confirmed update opens only the
+//! version-bound release page. With one ([`ShareUi`]): signed releases from
+//! that folder install automatically.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use jo_core::autoupdate::{self, Schedule, Staged, Step};
 use jo_core::config::{self, Config};
 use jo_core::updates;
 use serde_json::Value;
@@ -165,6 +168,161 @@ impl UpdateUi {
     }
 }
 
+/// How often the overlay asks the share schedule what to do.
+pub const SHARE_POLL: Duration = Duration::from_secs(30);
+
+/// Outcome of a share check run on a worker.
+#[derive(Debug)]
+pub struct ShareChecked {
+    /// The source in use; `Ok(None)`: none configured.
+    pub source: Result<Option<PathBuf>, String>,
+    pub staged: Result<Option<Staged>, String>,
+}
+
+/// Run one share check (blocking: call off the UI thread).
+pub fn share_check(root: &Path, cfg: &Config) -> ShareChecked {
+    let source = autoupdate::settings(root, cfg).map(|s| s.map(|s| s.source)).map_err(|e| e.to_string());
+    let staged = match &source {
+        Ok(Some(_)) => autoupdate::run_cycle(root, cfg).map_err(|e| e.to_string()),
+        _ => Ok(None),
+    };
+    ShareChecked { source, staged }
+}
+
+/// Signed automatic updates from the IT share (`jo_core::autoupdate`):
+/// checked on the configured interval, installed once the user has been
+/// away for 10 minutes (or at the next start-up), or straight away with
+/// "Install now". While a share is configured, GitHub notices are
+/// suppressed: only releases IT published to the share are offered.
+pub struct ShareUi {
+    schedule: Schedule,
+    next_poll: Instant,
+    /// The source in use, once known.
+    pub source: Option<PathBuf>,
+    /// A configured source or key file that cannot be used.
+    pub problem: Option<String>,
+    pub status: String,
+    /// Checking, applying or installing on a worker.
+    pub busy: bool,
+    /// The running check was asked for by the user.
+    manual: bool,
+}
+
+impl ShareUi {
+    pub fn new(root: &Path, cfg: &Config, now: Instant) -> Self {
+        let (source, problem) = match autoupdate::settings(root, cfg) {
+            Ok(s) => (s.map(|s| s.source), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let status = match &problem {
+            Some(p) => format!("Automatic updates unavailable: {}", util::take_chars(p, 180)),
+            None => "Not checked yet".into(),
+        };
+        Self {
+            schedule: Schedule::new(now, autoupdate::check_interval(cfg)),
+            next_poll: now + autoupdate::STARTUP_CHECK_DELAY,
+            source,
+            problem,
+            status,
+            busy: false,
+            manual: false,
+        }
+    }
+
+    /// A share is configured: it, not GitHub, decides what is offered.
+    pub fn active(&self) -> bool {
+        self.source.is_some() || self.problem.is_some()
+    }
+
+    /// An update is staged and will install when the user is away.
+    pub fn staged(&self) -> Option<&str> {
+        self.schedule.staged().map(|s| s.version.as_str())
+    }
+
+    pub fn next_due(&self) -> Instant {
+        self.next_poll
+    }
+
+    /// "Check for updates" with a share configured.
+    pub fn check_now(&mut self, now: Instant) {
+        if !self.busy {
+            self.manual = true;
+            self.schedule.check_now(now);
+            self.next_poll = now;
+        }
+    }
+
+    /// Ask the schedule what to do (at most every [`SHARE_POLL`]).
+    pub fn poll(&mut self, now: Instant, cfg: &Config, idle: impl FnOnce() -> Duration, busy_ui: bool) -> Option<Step> {
+        if self.busy || now < self.next_poll {
+            return None;
+        }
+        self.next_poll = now + SHARE_POLL;
+        self.schedule.set_interval(autoupdate::check_interval(cfg));
+        let step = self.schedule.poll(now, idle(), busy_ui);
+        match &step {
+            Some(Step::Check) => {
+                self.busy = true;
+                self.status = "Checking the update folder…".into();
+            }
+            Some(Step::Apply(staged)) => {
+                self.busy = true;
+                self.status = format!("Installing {}…", staged.version);
+            }
+            None => {}
+        }
+        step
+    }
+
+    /// A check finished. A manual check reports its outcome.
+    pub fn checked(&mut self, now: Instant, outcome: ShareChecked, platform: &dyn Platform) {
+        self.busy = false;
+        let manual = std::mem::take(&mut self.manual);
+        (self.source, self.problem) = match outcome.source {
+            Ok(source) => (source, None),
+            Err(e) => (None, Some(e)),
+        };
+        let staged = outcome.staged.as_ref().ok().cloned().flatten();
+        self.status = match (&self.problem, &outcome.staged, &staged) {
+            (Some(p), _, _) => format!("Automatic updates unavailable: {}", util::take_chars(p, 180)),
+            (None, Err(e), _) => format!("Update failed: {}", util::take_chars(e, 180)),
+            (None, Ok(_), Some(s)) => format!("Version {} is ready; it installs when you're away", s.version),
+            (None, Ok(_), None) => format!("Up to date (installed {})", jo_core::VERSION),
+        };
+        self.schedule.checked(now, staged);
+        if manual && self.active() {
+            platform.info("Application updates", &self.status);
+        }
+    }
+
+    /// Applying or "Install now" finished. `Ok(Some(v))`: setup is running
+    /// and will close and relaunch the apps.
+    pub fn installed(&mut self, outcome: Result<Option<String>, String>, platform: &dyn Platform) {
+        self.busy = false;
+        match outcome {
+            Ok(Some(v)) => self.status = format!("Installing {v}; Jira Overlay restarts in a moment"),
+            Ok(None) => {
+                self.status = format!("Up to date (installed {})", jo_core::VERSION);
+                platform.info("Application updates", &self.status);
+            }
+            Err(e) => {
+                self.status = format!("Update failed: {}", util::take_chars(&e, 180));
+                platform.error("Application update", &e);
+            }
+        }
+    }
+
+    /// "Install now": the caller runs [`autoupdate::install_now`] on a worker.
+    pub fn begin_install(&mut self) -> bool {
+        if self.busy || self.source.is_none() {
+            return false;
+        }
+        self.busy = true;
+        self.status = "Checking and installing…".into();
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +429,54 @@ Open Settings to update"
         u.report_previous(dir.path(), &p);
         assert_eq!(p.with(|r| r.messages.len()), 1, "reported once");
         assert_eq!(updates::update_state(dir.path())["notified"], true);
+    }
+    #[test]
+    fn share_updates_check_then_install_only_when_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, share) = (dir.path().join("app"), dir.path().join("share"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&share).unwrap();
+        // Placeholders that make the folder look installed; never executed.
+        std::fs::write(root.join("unins000.exe"), b"placeholder").unwrap();
+        std::fs::write(root.join("JiraOverlay.exe"), b"placeholder").unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        std::fs::write(root.join("update-signing.pub"), jo_release::public_line(&key)).unwrap();
+        let installer = dir.path().join("JiraOverlay-2099.01.01-Setup.exe");
+        std::fs::write(&installer, b"installer").unwrap();
+        jo_release::publish(&installer, &key, &share, "2099-01-01T00:00:00Z").unwrap();
+
+        let off = cfg(json!({"updateSource": ""}));
+        assert!(!ShareUi::new(&root, &off, Instant::now()).active(), "an empty updateSource opts out");
+        let bad = cfg(json!({"updateSource": "relative-folder"}));
+        let broken = ShareUi::new(&root, &bad, Instant::now());
+        assert!(broken.active() && broken.problem.is_some(), "a bad source is shown, and GitHub stays quiet");
+
+        let c = cfg(json!({"updateSource": share.to_string_lossy()}));
+        let p = FakePlatform::default();
+        let start = Instant::now();
+        let mut ui = ShareUi::new(&root, &c, start);
+        assert!(ui.active());
+        let away = || autoupdate::IDLE_BEFORE_APPLY;
+        assert_eq!(ui.poll(start, &c, away, false), None, "the first check waits a moment after start");
+        let t = start + autoupdate::STARTUP_CHECK_DELAY;
+        assert_eq!(ui.poll(t, &c, away, false), Some(Step::Check));
+        assert!(ui.busy);
+        assert_eq!(ui.poll(t + SHARE_POLL, &c, away, false), None, "one thing at a time");
+        ui.checked(t, share_check(&root, &c), &p);
+        assert_eq!(ui.staged(), Some("2099.01.01"), "{}", ui.status);
+        assert!(p.log.lock().unwrap().messages.is_empty(), "background checks are quiet");
+        assert_eq!(ui.poll(t + SHARE_POLL, &c, || Duration::ZERO, false), None, "not while the user is working");
+        assert_eq!(ui.poll(t + SHARE_POLL * 2, &c, away, true), None, "not while a card is showing");
+        match ui.poll(t + SHARE_POLL * 3, &c, away, false) {
+            Some(Step::Apply(staged)) => assert_eq!(staged.version, "2099.01.01"),
+            other => panic!("expected the staged update to install, got {other:?}"),
+        }
+        ui.installed(Err("[JIRA-U321] test".into()), &p);
+        assert!(!ui.busy && ui.status.contains("JIRA-U321"));
+
+        ui.check_now(t + SHARE_POLL * 4);
+        assert_eq!(ui.poll(t + SHARE_POLL * 4, &c, || Duration::ZERO, false), Some(Step::Check));
+        ui.checked(t + SHARE_POLL * 4, share_check(&root, &c), &p);
+        assert_eq!(p.log.lock().unwrap().messages.len(), 2, "a manual check reports its outcome");
     }
 }

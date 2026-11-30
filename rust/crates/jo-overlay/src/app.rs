@@ -24,7 +24,7 @@ use crate::report::{Outcome, Person};
 use crate::settings::SettingsForm;
 use crate::state::{self, OverlayState};
 use crate::tray::Tray;
-use crate::updates_ui::{self, LatestRelease, UpdateUi};
+use crate::updates_ui::{self, LatestRelease, ShareUi, UpdateUi};
 use crate::util;
 use crate::windows::{AlertPicker, DeskPicker, ReportWindow};
 
@@ -50,6 +50,10 @@ pub enum UiEvent {
         error: Option<String>,
         manual: bool,
     },
+    /// A share update check finished.
+    ShareChecked(Box<updates_ui::ShareChecked>),
+    /// Applying a staged update or "Install now" finished.
+    ShareInstalled(Result<Option<String>, String>),
     ReportDone(Outcome),
     PeopleFound(Vec<Person>),
     Menu(tray_icon::menu::MenuId),
@@ -271,6 +275,8 @@ pub struct OverlayApp<'a> {
     pub exit: Exit,
     pub closing: bool,
     pub updates: UpdateUi,
+    /// Signed automatic updates from the IT update folder.
+    pub share: ShareUi,
     report_previous_at: Option<Instant>,
     /// When the next stats (slow-path) refresh is due (`None`: unknown,
     /// or one was just asked for).
@@ -385,6 +391,7 @@ impl<'a> OverlayApp<'a> {
         let (tx, rx) = mpsc::channel();
         let repaint = ctx.clone();
         let waker: Waker = Arc::new(move || repaint.request_repaint());
+        let share = ShareUi::new(root, &cfg, Instant::now());
         let shared = Arc::new(Shared::new(root, cfg));
         let now = Instant::now();
         let mut app = Self {
@@ -399,6 +406,7 @@ impl<'a> OverlayApp<'a> {
             exit: Exit::Quit,
             closing: false,
             updates: UpdateUi::new(now),
+            share,
             report_previous_at: Some(now + updates_ui::REPORT_PREVIOUS_AFTER),
             stats_due: None,
             hwnd: options.hwnd,
@@ -574,6 +582,7 @@ impl<'a> OverlayApp<'a> {
         if self.updates.next_check.is_some_and(|at| now >= at) {
             self.check_updates(false);
         }
+        self.share_logic(now);
         if self.report_previous_at.is_some_and(|at| now >= at) {
             self.report_previous_at = None;
             let platform = self.svc.platform.clone();
@@ -600,6 +609,7 @@ impl<'a> OverlayApp<'a> {
             let deadlines = [
                 self.st.show_at,
                 self.updates.next_check,
+                Some(self.share.next_due()),
                 self.report_previous_at,
                 self.next_tick(now, chrono::Local::now()),
                 Some(self.next_theme_check),
@@ -638,6 +648,14 @@ impl<'a> OverlayApp<'a> {
                 if let Some(card) = self.updates.finished(release, error, manual, &cfg, now, platform.as_ref()) {
                     self.raise(card);
                 }
+            }
+            UiEvent::ShareChecked(outcome) => {
+                let platform = self.svc.platform.clone();
+                self.share.checked(now, *outcome, platform.as_ref());
+            }
+            UiEvent::ShareInstalled(outcome) => {
+                let platform = self.svc.platform.clone();
+                self.share.installed(outcome, platform.as_ref());
             }
             UiEvent::ReportDone(outcome) => {
                 if let Some(report) = &mut self.report {
@@ -1042,6 +1060,15 @@ impl<'a> OverlayApp<'a> {
 
     pub fn check_updates(&mut self, manual: bool) {
         let cfg = self.config();
+        if self.share.active() {
+            // IT's update folder decides what is offered; GitHub stays quiet.
+            let now = Instant::now();
+            self.updates.next_check = Some(now + updates_ui::RECHECK);
+            if manual {
+                self.share.check_now(now);
+            }
+            return;
+        }
         if !self.updates.begin(manual, &cfg, Instant::now()) {
             return;
         }
@@ -1052,6 +1079,42 @@ impl<'a> OverlayApp<'a> {
                 Err(e) => (None, Some(e)),
             };
             let _ = tx.send(UiEvent::UpdateChecked { release, error, manual });
+            waker();
+        });
+    }
+
+    /// The IT update folder's schedule: check, or install a staged update
+    /// once the user is away and no card is showing.
+    fn share_logic(&mut self, now: Instant) {
+        let cfg = self.config();
+        let cards = !self.cards.stack.is_empty();
+        let Some(step) = self.share.poll(now, &cfg, jo_core::autoupdate::idle_time, cards) else { return };
+        let (root, tx, waker) = (self.root.clone(), self.tx.clone(), self.waker.clone());
+        let _ = std::thread::Builder::new().name("share-update".into()).spawn(move || {
+            let event = match step {
+                jo_core::autoupdate::Step::Check => {
+                    UiEvent::ShareChecked(Box::new(updates_ui::share_check(&root, &cfg)))
+                }
+                jo_core::autoupdate::Step::Apply(staged) => UiEvent::ShareInstalled(
+                    jo_core::autoupdate::apply(&staged, &root)
+                        .map(|()| Some(staged.version))
+                        .map_err(|e| e.to_string()),
+                ),
+            };
+            let _ = tx.send(event);
+            waker();
+        });
+    }
+
+    /// "Install now" (Settings): check the update folder and install at once.
+    pub fn install_share_update(&mut self) {
+        if !self.share.begin_install() {
+            return;
+        }
+        let (root, cfg, tx, waker) = (self.root.clone(), self.config(), self.tx.clone(), self.waker.clone());
+        let _ = std::thread::Builder::new().name("share-install".into()).spawn(move || {
+            let outcome = jo_core::autoupdate::install_now(&root, &cfg).map_err(|e| e.to_string());
+            let _ = tx.send(UiEvent::ShareInstalled(outcome));
             waker();
         });
     }

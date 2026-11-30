@@ -13,7 +13,16 @@ Settings, for what a running install is actually on.
 - Setup gains `/RELAUNCH` (start the apps as the same user after a successful install; never under the security hold or with `/NOLAUNCH`) and `/UPDATESOURCE` (`JIRA-I140` when invalid). Each install replaces `update-signing.pub` with the build's own key file.
 - New non-shipped `jo-release` tool: `keygen` (private key DACL restricted to the current user, never overwritten), `publish` (atomic, signature before manifest, read back with the public key) and `verify`.
 - The native smoke test covers relaunch, the source preset, rejection of a tampered installer and of unsigned or wrongly signed manifests, and a silent update of a running older build to a newer one that keeps personal data.
-- The overlay's scheduling and Settings controls are provided as UI-free functions and are not wired into the overlay yet.
+- Settings shows the update folder, its status, *Check for updates* and *Install now*. While a folder is configured, GitHub notices are not shown: only releases published to that folder are offered.
+- A release that fails holds back only that version for 6 hours; a newer fixed release installs at once. A silent update that fails after closing the apps starts the installed version again.
+- Setup run from a published update folder (one holding `latest.json` and its signature) presets that folder when no preset exists, so any desk can install from its own share without flags.
+
+### Native build: notifications, quick view, search and Mine
+- Jira Overlay's own notification cards replace Windows toasts entirely (no PowerShell). Up to three stack beside the overlay, pause while hovered, honour snooze and Windows' busy/presentation/quiet-time states, and use the Windows notification sound when *Sound alert* is on.
+- Read-only ticket quick view: status, SLA countdowns, description, the last 10 comments (public/internal), links and attachments, with *Open in Jira*, *Copy key* and *Copy link*.
+- Quick search (Ctrl+Alt+K, configurable): a key or number opens the ticket, `jql:` runs JQL as typed, anything else searches the desk's text.
+- *Mine* view (your open tickets, nearest SLA breach first) and smart alerts: newly assigned, customer replies, mentions, and your tickets nearing breach. Each can be switched off.
+- The executable, installer and cards carry the new app icon; `JiraOverlay.exe` has version information.
 
 ## [2026.11.24]
 
