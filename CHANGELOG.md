@@ -6,12 +6,12 @@ Settings, for what a running install is actually on.
 
 ## [2026.11.30.1]
 
-- The tray icon is just the count (no badge), in the taskbar's colours, centred exactly.
-- The SLA trend tooltip fits inside the overlay ("152 tickets" was cut off).
+First native release. Jira Overlay is now a single native Windows program (`JiraOverlay.exe`, written in Rust) instead of Python scripts with a private Python runtime. The installer is about a third of the size (6.8 MB instead of 20.6 MB). Upgrading keeps everything: credentials, settings, queues, the learner's models, history and reports. The learner makes exactly the same predictions from the same data (checked decision-for-decision against the Python build).
 
-## [2026.11.30]
-
-First native (Rust) build released to an IT update share; the GitHub release stays on the Python 2026.11.24 build until IT decides otherwise.
+### Look and feel
+- The tray icon is just the count (no badge), in the taskbar's colours, centred exactly; red while alerting.
+- A tidier, compact overlay with a live clock and SLA countdowns, smoother Settings opening, and a cleaner refresh icon.
+- The SLA trend tooltip fits inside the overlay.
 
 ### Signed automatic updates from an IT share (native build, opt-in)
 - The native build can install updates from a folder or file share the organisation controls. It is off unless the installed build carries a trusted Ed25519 public key (`update-signing.pub`, staged by `build_installer_rust.py --update-key` or `JIRA_UPDATE_PUBKEY`) and an update source is set (`updateSource` in `jira_config.json`, or setup's new `/UPDATESOURCE="..."` preset). Without both, behaviour is unchanged: GitHub checks stay notify-only.
