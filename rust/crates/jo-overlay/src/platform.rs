@@ -1,5 +1,5 @@
 //! Everything the overlay asks of Windows, behind a trait so the UI can be
-//! exercised without opening browsers, dialogs or toasts.
+//! exercised without opening browsers or dialogs or playing sounds.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,14 +15,12 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, M
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IDYES, LWA_ALPHA, MB_ICONERROR,
-    MB_ICONEXCLAMATION, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
-    MESSAGEBOX_STYLE, MessageBoxW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED,
+    GWL_EXSTYLE, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IDYES, LWA_ALPHA, MB_ICONASTERISK,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MESSAGEBOX_STYLE,
+    MessageBoxW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED,
 };
 use windows::core::{HSTRING, PCWSTR, w};
-
-use crate::toast;
 
 /// A monitor's work area (excludes the taskbar), in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,10 +38,13 @@ pub trait Platform: Send + Sync {
     fn open_folder(&self, path: &Path) -> io::Result<()>;
     /// Open a file with its associated app, falling back to Notepad.
     fn open_document(&self, path: &Path);
-    /// A toast; clicking it opens `open` (a URL built by `links`).
-    fn toast(&self, title: &str, body: &str, open: Option<&str>);
-    /// `MessageBeep(MB_ICONEXCLAMATION)`.
+    /// The soft notification sound ("Sound alert").
     fn beep(&self);
+    /// Windows asks apps to hold notifications (do not disturb / Focus
+    /// assist, presentation mode or a full-screen app): no cards then.
+    fn do_not_disturb(&self) -> bool {
+        false
+    }
     fn info(&self, title: &str, text: &str);
     fn error(&self, title: &str, text: &str);
     fn ask_yes_no(&self, title: &str, text: &str) -> bool;
@@ -61,17 +62,11 @@ pub struct Windows {
     root: PathBuf,
     /// Owner window for message boxes (0 until the overlay exists).
     owner: AtomicIsize,
-    toaster: toast::Toaster,
 }
 
 impl Windows {
     pub fn new(root: &Path) -> Self {
-        Self { root: root.to_path_buf(), owner: AtomicIsize::new(0), toaster: toast::Toaster::detect(root) }
-    }
-
-    /// Clicked toasts hand their URL to `sink`.
-    pub fn set_toast_activation(&self, sink: toast::ActivationSink) {
-        self.toaster.set_activation_sink(sink);
+        Self { root: root.to_path_buf(), owner: AtomicIsize::new(0) }
     }
 
     pub fn set_owner(&self, hwnd: isize) {
@@ -115,13 +110,29 @@ impl Platform for Windows {
         let _ = Command::new(system_binary("notepad.exe")).arg(path).spawn();
     }
 
-    fn toast(&self, title: &str, body: &str, open: Option<&str>) {
-        self.toaster.show(title, body, open);
+    fn beep(&self) {
+        use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT, SND_SYSTEM};
+        // Windows' own notification sound, quietly in the background; the
+        // gentler "asterisk" beep if that sound is missing or switched off.
+        // SAFETY: plain Win32 calls with a static wide string.
+        unsafe {
+            let flags = SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM;
+            if !PlaySoundW(w!("Notification.Default"), None, flags).as_bool() {
+                let _ = MessageBeep(MB_ICONASTERISK);
+            }
+        }
     }
 
-    fn beep(&self) {
-        // SAFETY: plain Win32 call.
-        let _ = unsafe { MessageBeep(MB_ICONEXCLAMATION) };
+    fn do_not_disturb(&self) -> bool {
+        use windows::Win32::UI::Shell::{
+            QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
+            SHQueryUserNotificationState,
+        };
+        // SAFETY: plain Win32 query.
+        let state = unsafe { SHQueryUserNotificationState() };
+        state.is_ok_and(|s| {
+            [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME].contains(&s)
+        })
     }
 
     fn info(&self, title: &str, text: &str) {
@@ -229,6 +240,32 @@ pub fn set_alpha(raw: isize, alpha: f32) {
     }
 }
 
+/// Never activate the window, even when clicked (notification cards: a
+/// click acts on the card but leaves the keyboard focus where it was), and
+/// keep it off Alt+Tab.
+pub fn set_no_activate(raw: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW};
+    // SAFETY: valid HWND owned by this process.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd(raw), GWL_EXSTYLE);
+        let wanted = style | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize;
+        if wanted != style {
+            SetWindowLongPtrW(hwnd(raw), GWL_EXSTYLE, wanted);
+        }
+    }
+}
+
+/// Bring the window to the front with the keyboard focus (quick view and
+/// search, opened by the user).
+pub fn focus(raw: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, SetForegroundWindow};
+    // SAFETY: valid HWND owned by this process.
+    unsafe {
+        let _ = ShowWindow(hwnd(raw), SW_SHOW);
+        let _ = SetForegroundWindow(hwnd(raw));
+    }
+}
+
 /// Map or unmap the window without activating it (an alert must never steal
 /// keyboard focus).
 pub fn set_mapped(raw: isize, mapped: bool) {
@@ -249,6 +286,13 @@ pub fn reset_event(name: &str) {
             let _ = CloseHandle(h);
         }
     }
+}
+
+/// Whether the window is showing (mapped), whatever its opacity.
+pub fn is_window_visible(raw: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    // SAFETY: plain Win32 query on a window handle.
+    unsafe { IsWindowVisible(hwnd(raw)).as_bool() }
 }
 
 /// `(x, y, w, h)` in physical pixels.
@@ -361,9 +405,10 @@ mod tests {
     }
 
     #[test]
-    fn animation_setting_reads() {
-        // Whatever the machine says, reading it never fails or panics.
+    fn animation_and_notification_state_read() {
+        // Whatever the machine says, reading these never fails or panics.
         let _ = animations_enabled();
+        let _ = Windows::new(Path::new(".")).do_not_disturb();
     }
 
     #[test]

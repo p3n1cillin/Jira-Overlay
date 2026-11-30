@@ -10,6 +10,7 @@ use jo_core::config::{self, Config};
 use jo_core::updates;
 use serde_json::Value;
 
+use crate::notify::{Kind, Line, Notice, Target, Tone};
 use crate::platform::Platform;
 use crate::util;
 
@@ -69,6 +70,8 @@ impl UpdateUi {
         true
     }
 
+    /// A check finished. A background check that found a version not
+    /// announced yet returns its notification card.
     pub fn finished(
         &mut self,
         release: Option<String>,
@@ -77,7 +80,7 @@ impl UpdateUi {
         cfg: &Config,
         now: Instant,
         platform: &dyn Platform,
-    ) {
+    ) -> Option<Notice> {
         self.busy = false;
         self.release = release.clone();
         let text = match (&error, &release) {
@@ -92,11 +95,19 @@ impl UpdateUi {
         } else if let Some(v) = release
             && self.notice.as_ref() != Some(&v)
         {
-            self.notice = Some(v);
+            self.notice = Some(v.clone());
             if config::truthy(cfg, "notificationsEnabled", true) {
-                platform.toast("Jira Overlay update", &format!("{text}. Open Settings to update."), None);
+                let lines = vec![Line::text(text, Tone::Plain), Line::text("Open Settings to update", Tone::Dim)];
+                return Some(Notice::new(
+                    Kind::Update,
+                    "Update available",
+                    lines,
+                    Target::Settings,
+                    format!("update:{v}"),
+                ));
             }
         }
+        None
     }
 
     /// "Open update download". `automatic` never acts: background checks
@@ -197,17 +208,21 @@ mod tests {
         let now = Instant::now();
         let p = FakePlatform::default();
         let mut u = UpdateUi::new(now);
-        for _ in 0..2 {
-            u.finished(Some("2099.01.01".into()), None, false, &cfg(json!({})), now, &p);
-        }
+        let cards: Vec<Notice> = (0..2)
+            .filter_map(|_| u.finished(Some("2099.01.01".into()), None, false, &cfg(json!({})), now, &p))
+            .collect();
+        assert_eq!(cards.len(), 1, "announced once");
         assert_eq!(
-            p.with(|r| r.toasts.clone()),
-            [("Jira Overlay update".into(), "Version 2099.01.01 is available. Open Settings to update.".into())]
+            cards[0].text(),
+            "Update available
+Version 2099.01.01 is available
+Open Settings to update"
         );
-        let quiet = FakePlatform::default();
+        assert_eq!(cards[0].target, Target::Settings);
         let mut u = UpdateUi::new(now);
-        u.finished(Some("2099.01.02".into()), None, false, &cfg(json!({"notificationsEnabled": false})), now, &quiet);
-        assert!(quiet.with(|r| r.toasts.is_empty()));
+        let off = cfg(json!({"notificationsEnabled": false}));
+        assert!(u.finished(Some("2099.01.02".into()), None, false, &off, now, &p).is_none());
+        assert!(p.with(|r| r.messages.is_empty()), "never a dialog for a background check");
     }
 
     #[test]

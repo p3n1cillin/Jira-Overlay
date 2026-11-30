@@ -5,6 +5,8 @@
 //! * `--overlay`   the desktop overlay
 //! * `--learner`   the triage learner
 //! * `--triage-eval ...` / `--triage-review ...` offline tools (console)
+//! * `--update-now`  check the configured update source and install a signed
+//!   newer release now (console; exit 0 = started or up to date)
 //!
 //! `--root <dir>` runs against another installation/data folder (testing);
 //! `--resume` launches without resetting deliberate Quit choices.
@@ -27,6 +29,7 @@ enum Role {
     Guardian,
     Overlay,
     Learner,
+    UpdateNow,
     Eval(Vec<String>),
     Review(Vec<String>),
 }
@@ -54,6 +57,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--guardian" => role = Some(Role::Guardian),
             "--overlay" => role = Some(Role::Overlay),
             "--learner" => role = Some(Role::Learner),
+            "--update-now" => role = Some(Role::UpdateNow),
             flag @ ("--triage-eval" | "--triage-review") => {
                 let rest = args[i + 1..].to_vec();
                 role = Some(if flag == "--triage-eval" { Role::Eval(rest) } else { Role::Review(rest) });
@@ -161,7 +165,7 @@ fn main() -> ExitCode {
     match args.role {
         Role::Launcher { resume } => match guardian::launch(&root, &exe, resume, root_override) {
             Ok(Launch::Held) => ExitCode::from(1),
-            Ok(Launch::Supervised) => ExitCode::SUCCESS,
+            Ok(Launch::Supervised | Launch::Updating(_)) => ExitCode::SUCCESS,
             Ok(Launch::RunOverlay) => code(run_overlay(&root, &exe, root_override)),
             Err(e) => {
                 message("Jira Overlay", &format!("Could not start Jira Overlay: {e}"));
@@ -177,6 +181,10 @@ fn main() -> ExitCode {
         }
         Role::Overlay => code(run_overlay(&root, &exe, root_override)),
         Role::Learner => code(run_learner(&root)),
+        Role::UpdateNow => {
+            attach_console();
+            update_now(&root)
+        }
         Role::Eval(rest) => {
             attach_console();
             ExitCode::from(u8::try_from(triage_learner::cli::eval(&root, &rest)).unwrap_or(1))
@@ -184,6 +192,25 @@ fn main() -> ExitCode {
         Role::Review(rest) => {
             attach_console();
             ExitCode::from(u8::try_from(triage_learner::cli::review(&root, &rest)).unwrap_or(1))
+        }
+    }
+}
+
+/// `--update-now`: the Settings "Install now" path without the UI.
+fn update_now(root: &Path) -> ExitCode {
+    let cfg = jo_core::atomic::read_object(&root.join(jo_core::config::FILE_NAME));
+    match jo_core::autoupdate::install_now(root, &cfg) {
+        Ok(Some(version)) => {
+            println!("Setup is installing {version}; the apps will close and restart.");
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            println!("Jira Overlay {} is up to date.", jo_core::VERSION);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
         }
     }
 }
@@ -210,6 +237,7 @@ mod tests {
         assert_eq!(args(&["--resume"]).unwrap().role, Role::Launcher { resume: true });
         assert_eq!(args(&["--startup"]).unwrap().role, Role::Launcher { resume: false });
         assert_eq!(args(&["--guardian"]).unwrap().role, Role::Guardian);
+        assert_eq!(args(&["--update-now"]).unwrap().role, Role::UpdateNow);
         let a = args(&["--learner", "--root", r"C:\copy"]).unwrap();
         assert_eq!((a.role, a.root), (Role::Learner, Some(PathBuf::from(r"C:\copy"))));
         assert_eq!(

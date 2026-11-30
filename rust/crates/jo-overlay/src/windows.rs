@@ -27,7 +27,7 @@ use crate::widgets::{self, Check, Clickable};
 
 pub const POPUP_TITLE: &str = "Jira Overlay — Alerts";
 pub const PREVIEW_TITLE: &str = "Jira Overlay — Preview";
-const ALERT_HEADER: &str = "  ALERT QUEUE — click to open  ";
+const ALERT_HEADER: &str = "  ALERT QUEUE — click a ticket for details  ";
 /// Popups fade in over this long (nothing moves or scales).
 pub const POPUP_IN: Duration = Duration::from_millis(120);
 /// Popups are this wide (points), or as wide as a wider overlay up to
@@ -296,6 +296,9 @@ impl OverlayApp<'_> {
         self.snooze_menu(ctx);
         self.alert_popup(ctx);
         self.preview_popup(ctx);
+        self.card_windows(ctx);
+        self.quick_view_window(ctx);
+        self.search_window(ctx);
         self.desk_picker_window(ctx);
         self.alert_picker_window(ctx);
         self.report_window(ctx);
@@ -396,8 +399,7 @@ impl OverlayApp<'_> {
             }
         }
         if let Some(key) = open {
-            let url = self.ticket_url(&key);
-            self.svc.platform.open_url(&url);
+            self.open_ticket(&key);
         }
         if dismiss {
             self.st.mark_all_seen(Instant::now());
@@ -500,8 +502,7 @@ impl OverlayApp<'_> {
             }
         }
         if let Some(key) = open {
-            let url = self.ticket_url(&key);
-            self.svc.platform.open_url(&url);
+            self.open_ticket(&key);
         }
     }
 

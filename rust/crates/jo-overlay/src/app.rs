@@ -11,12 +11,15 @@ use jo_core::config::{self, Config};
 use serde_json::json;
 
 use crate::Exit;
+use crate::cards::CardsUi;
+use crate::finder::{MineUi, SearchUi};
 use crate::hotkey::{self, Hotkey};
 use crate::learner::{self, AccuracyView, LearnerLines};
 use crate::model::{Desk, Issue};
 use crate::placement::{self, Rect};
 use crate::platform::{self, Platform};
 use crate::poll::{self, MakeTransport, PollCmd, PollEvent, Poller, Shared};
+use crate::quickview::QuickView;
 use crate::report::{Outcome, Person};
 use crate::settings::SettingsForm;
 use crate::state::{self, OverlayState};
@@ -56,8 +59,20 @@ pub enum UiEvent {
     Show,
     /// The global show/hide hotkey was pressed.
     Hotkey,
-    /// A toast was clicked: open its URL (checked against the domain).
-    OpenUrl(String),
+    /// The global quick-search hotkey was pressed.
+    SearchHotkey,
+    /// A quick-view fetch finished.
+    Ticket {
+        key: String,
+        result: Box<Result<crate::ticket::Detail, crate::ticket::Problem>>,
+    },
+    /// A quick search finished (only the latest `seq` is shown).
+    Searched {
+        seq: u64,
+        result: Result<Vec<crate::search::Hit>, crate::search::Failure>,
+    },
+    /// The Mine thread reported.
+    Mine(Box<crate::mine::MineUpdate>),
     /// A hover-preview fetch finished (`None`: it failed).
     Preview {
         queue_id: String,
@@ -323,7 +338,23 @@ pub struct OverlayApp<'a> {
     /// When to lay the Settings view out once, unseen (real window only).
     pub prewarm_at: Option<Instant>,
     /// The fitted header title for `(desk name, width, scale)`.
-    title_cache: Option<((String, i64, u32), String)>,
+    pub(crate) title_cache: Option<((String, i64, u32), String)>,
+    /// Notification cards.
+    pub cards: CardsUi,
+    /// The ticket quick view, its cache and client.
+    pub quick: Option<QuickView>,
+    pub tickets: crate::ticket::Cache,
+    pub(crate) ticket_client: Option<Arc<jo_jira::Jira>>,
+    /// Quick search and its client.
+    pub search: Option<SearchUi>,
+    pub(crate) search_client: Option<Arc<jo_jira::Jira>>,
+    /// The global quick-search hotkey thread (real app only).
+    pub search_hotkey: Option<Hotkey>,
+    /// "Mine": the user's tickets and smart alerts.
+    pub mine: MineUi,
+    /// New windows (cards, quick view, search) may be created this frame:
+    /// the overlay's own window was showing as it began (see `wake_hidden`).
+    pub(crate) can_create: bool,
 }
 
 /// Construction options (tests skip the tray and the poller thread).
@@ -414,6 +445,15 @@ impl<'a> OverlayApp<'a> {
             facts_pending: false,
             prewarm_at: options.hwnd.map(|_| now + PREWARM_AFTER),
             title_cache: None,
+            cards: CardsUi::default(),
+            quick: None,
+            tickets: crate::ticket::Cache::default(),
+            ticket_client: None,
+            search: None,
+            search_client: None,
+            search_hotkey: None,
+            mine: MineUi::new(shared.read(|c| config::get_str(c, "overlayView", "All") == "Mine")),
+            can_create: true,
         };
         app.refresh_settings_facts();
         if let Some(h) = app.hwnd {
@@ -435,8 +475,24 @@ impl<'a> OverlayApp<'a> {
                 },
                 move |message| util::log_error(&root, message),
             );
+            let (tx, waker, root) = (app.tx.clone(), app.waker.clone(), app.root.clone());
+            app.search_hotkey = Hotkey::start_named(
+                "quick-search",
+                &hotkey::configured_search(&app.config()),
+                move || {
+                    let _ = tx.send(UiEvent::SearchHotkey);
+                    waker();
+                },
+                move |message| util::log_error(&root, message),
+            );
         }
         if options.poller {
+            let (tx, waker) = (app.tx.clone(), app.waker.clone());
+            let mine = crate::mine::MinePoller::new(shared.clone(), &app.svc.make_transport, app.mine.view.clone());
+            app.mine.tx = Some(crate::mine::spawn(mine, move |update| {
+                let _ = tx.send(UiEvent::Mine(Box::new(update)));
+                waker();
+            }));
             let (tx, waker) = (app.tx.clone(), app.waker.clone());
             let poller = Poller::new(
                 shared,
@@ -510,6 +566,7 @@ impl<'a> OverlayApp<'a> {
 
     pub fn logic(&mut self, ctx: &egui::Context) {
         self.ppp = ctx.pixels_per_point();
+        self.can_create = self.hwnd.is_none_or(platform::is_window_visible);
         let now = Instant::now();
         while let Ok(event) = self.rx.try_recv() {
             self.handle(ctx, event, now);
@@ -527,8 +584,11 @@ impl<'a> OverlayApp<'a> {
         self.follow_scale(ctx);
         let fading = self.st.tick(now);
         self.tick_opening(ctx, now);
+        let cards_due = self.cards_logic(now);
+        let search_due = self.search_logic(now);
         let animating = fading || self.opening.is_some() || self.geom.is_some() || self.drag.is_some();
         self.apply_window();
+        self.wake_hidden(ctx);
         if let Some(pending) = self.st.tray_pending.take()
             && let Some(tray) = &mut self.tray
         {
@@ -545,6 +605,10 @@ impl<'a> OverlayApp<'a> {
                 Some(self.next_theme_check),
                 // Only a shown overlay paints, so only then is it due.
                 self.prewarm_at.filter(|_| self.st.visible && self.st.mapped),
+                cards_due,
+                search_due,
+                // A quick view with a running SLA counts down every second.
+                self.quick_view_ticks().then(|| crate::clock::next_second(now, chrono::Local::now())),
             ];
             if let Some(next) = deadlines.into_iter().flatten().min() {
                 ctx.request_repaint_after(next.saturating_duration_since(now));
@@ -571,7 +635,9 @@ impl<'a> OverlayApp<'a> {
             }
             UiEvent::UpdateChecked { release, error, manual } => {
                 let (cfg, platform) = (self.config(), self.svc.platform.clone());
-                self.updates.finished(release, error, manual, &cfg, now, platform.as_ref());
+                if let Some(card) = self.updates.finished(release, error, manual, &cfg, now, platform.as_ref()) {
+                    self.raise(card);
+                }
             }
             UiEvent::ReportDone(outcome) => {
                 if let Some(report) = &mut self.report {
@@ -593,12 +659,18 @@ impl<'a> OverlayApp<'a> {
             UiEvent::TrayClick => self.tray_toggle(now),
             UiEvent::Show => self.st.user_show(now),
             UiEvent::Hotkey => self.tray_toggle(now),
-            UiEvent::OpenUrl(url) => {
-                // Only ever a page on the configured Jira site.
-                let site = format!("https://{}/", config::get_str(&self.config(), "domain", ""));
-                if site.len() > "https:///".len() && url.starts_with(&site) {
-                    self.svc.platform.open_url(&url);
-                }
+            UiEvent::SearchHotkey => self.open_search(),
+            UiEvent::Ticket { key, result } => {
+                self.tickets.finish(&key, *result, now);
+                ctx.request_repaint();
+            }
+            UiEvent::Searched { seq, result } => {
+                self.search_finished(seq, result);
+                ctx.request_repaint();
+            }
+            UiEvent::Mine(update) => {
+                self.mine_update(*update);
+                ctx.request_repaint();
             }
             UiEvent::Preview { queue_id, issues } => {
                 self.preview.finish(&queue_id, issues, now);
@@ -622,6 +694,37 @@ impl<'a> OverlayApp<'a> {
                 }
                 self.settings_facts = Some(*facts);
             }
+        }
+    }
+
+    /// Open a page, but only ever one on the configured Jira site.
+    pub fn open_site_url(&self, url: &str) {
+        let site = format!("https://{}/", config::get_str(&self.config(), "domain", ""));
+        if site.len() > "https:///".len() && url.starts_with(&site) {
+            self.svc.platform.open_url(url);
+        }
+    }
+
+    /// A card, the quick view or the search box needs its window while the
+    /// overlay is hidden. eframe can create a window only in a frame of a
+    /// window that is showing (a hidden one is drawn from a timer that has
+    /// no event loop to create windows with), so the overlay's window is
+    /// shown at zero opacity (invisible, letting clicks through) for the one
+    /// frame that creates them; the next frame hides it again.
+    fn wake_hidden(&mut self, ctx: &egui::Context) {
+        let Some(h) = self.hwnd else { return };
+        if self.st.mapped || self.can_create {
+            return;
+        }
+        let waiting = !self.cards.all_created()
+            || self.quick.as_ref().is_some_and(|q| q.hwnd.is_none())
+            || self.search.as_ref().is_some_and(|s| s.hwnd.is_none());
+        if waiting {
+            platform::set_alpha(h, 0.0);
+            self.applied_alpha = 0.0;
+            platform::set_mapped(h, true);
+            self.applied_mapped = true;
+            ctx.request_repaint();
         }
     }
 
@@ -900,7 +1003,7 @@ impl<'a> OverlayApp<'a> {
         let at_risk_countdown =
             self.st.at_risk.is_some() && self.st.snap.at_risk.as_ref().is_some_and(|r| r.breach_at_ms.is_some());
         let second = crate::clock::next_second(now, wall);
-        if self.st.status_ticks || at_risk_countdown || self.settings.is_some() {
+        if self.st.status_ticks || at_risk_countdown || self.settings.is_some() || self.mine_ticks() {
             return Some(second);
         }
         if self.st.tooltip_open || self.preview_queue.is_some() {
@@ -911,8 +1014,7 @@ impl<'a> OverlayApp<'a> {
 
     pub fn snooze_cycle(&mut self) {
         if self.st.is_snoozed() {
-            let platform = self.svc.platform.clone();
-            self.st.cancel_snooze(Instant::now(), platform.as_ref());
+            self.st.cancel_snooze(Instant::now());
         } else {
             self.snooze_popup = true;
         }
@@ -926,6 +1028,9 @@ impl<'a> OverlayApp<'a> {
     pub fn close(&mut self, ctx: &egui::Context) {
         self.closing = true;
         self.send_poll(PollCmd::Quit);
+        if let Some(tx) = &self.mine.tx {
+            let _ = tx.send(crate::mine::MineCmd::Quit);
+        }
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
     }
 
@@ -1183,6 +1288,12 @@ impl<'a> OverlayApp<'a> {
         if let Some(hk) = &self.hotkey {
             hk.set(&hotkey::configured(&self.config()));
         }
+        if let Some(hk) = &self.search_hotkey {
+            hk.set(&hotkey::configured_search(&self.config()));
+        }
+        if let Some(tx) = &self.mine.tx {
+            let _ = tx.send(crate::mine::MineCmd::Settings);
+        }
         self.theme_dirty = true;
         self.st.rows.clear();
         self.st.flashes.clear();
@@ -1235,21 +1346,24 @@ impl<'a> OverlayApp<'a> {
         let (desk, width) = self
             .shared()
             .read(|cfg| (config::get_str(cfg, "serviceDeskName", "JIRA").to_owned(), util::overlay_width(cfg)));
-        let key = (desk, width, self.ppp.to_bits());
+        // The "All | Mine" switch takes room from the title when it shows.
+        let switch = if self.showing_settings() { 0.0 } else { self.view_switch_width(ui) };
+        let key = (desk, width * 1000 + switch.round() as i64, self.ppp.to_bits());
         if let Some((cached, title)) = &self.title_cache
             && *cached == key
         {
             return title.clone();
         }
-        let title = self.fit_title(ui, &key.0, key.1);
+        let title = self.fit_title(ui, &key.0, width, switch);
         self.title_cache = Some((key, title.clone()));
         title
     }
 
-    fn fit_title(&self, ui: &egui::Ui, desk: &str, width: i64) -> String {
-        // Overlay width less the padding, the gear's glyph and a gap.
+    fn fit_title(&self, ui: &egui::Ui, desk: &str, width: i64, switch: f32) -> String {
+        // Overlay width less the padding, the gear's glyph, a gap and the
+        // view switch.
         let grid = |v: f32| v as i64;
-        let avail = (width - 2 * grid(crate::view::grid::PAD_X) - grid(crate::view::grid::ICON) - 10) as f32;
+        let avail = (width - 2 * grid(crate::view::grid::PAD_X) - grid(crate::view::grid::ICON) - 10) as f32 - switch;
         let font = crate::theme::title();
         // Measured as the header draws them: the dot's lead, then the name,
         // letter-spaced when the candidate carries (thin-space) tracking.

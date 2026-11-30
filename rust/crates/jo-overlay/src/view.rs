@@ -82,6 +82,11 @@ pub fn tone_color(tone: Tone) -> Color32 {
 #[derive(Default)]
 pub struct Actions {
     pub open_url: Option<String>,
+    /// A ticket to show in quick view.
+    pub open_ticket: Option<String>,
+    pub search: bool,
+    /// "All | Mine" was switched.
+    pub view: Option<bool>,
     pub open_desk: bool,
     pub open_completed: bool,
     pub open_at_risk: bool,
@@ -183,6 +188,15 @@ impl OverlayApp<'_> {
         if let Some(url) = a.open_url.filter(|_| click_ok) {
             self.svc.platform.open_url(&url);
         }
+        if let Some(key) = a.open_ticket.filter(|_| click_ok) {
+            self.open_ticket(&key);
+        }
+        if a.search {
+            self.open_search();
+        }
+        if let Some(mine) = a.view {
+            self.set_mine_view(mine);
+        }
         if a.open_desk && click_ok {
             self.open_service_desk();
         }
@@ -264,6 +278,12 @@ impl OverlayApp<'_> {
         if gear_resp.clicked() {
             a.settings = true;
         }
+        if !self.showing_settings() {
+            let switch_right = gear_rect.left() + (grid::ICON_HIT - grid::ICON_CHIP) / 2.0 - 4.0;
+            if let Some(mine) = self.view_switch(ui, switch_right, row.center().y) {
+                a.view = Some(mine);
+            }
+        }
         // The title: a small dot, then the name in letter-spaced semibold
         // caps (unspaced, then cut, when it would not fit; see `title_text`).
         let title = self.title_text(ui);
@@ -305,6 +325,12 @@ impl OverlayApp<'_> {
             if resp.is_pointer_button_down_on() {
                 a.drag_press = true;
             }
+        } else if self.mine.showing() {
+            self.close_preview();
+            self.st.tooltip_open = false;
+            let rows_top = ui.cursor().top();
+            self.mine_list(ui, a);
+            self.rows_h = ui.cursor().top() - rows_top;
         } else {
             if let Some(note) = self.st.empty_note {
                 let rect = centered_text(ui, note, theme::regular(8.5), c::fg_dim(), 6.0);
@@ -473,6 +499,37 @@ impl OverlayApp<'_> {
                     hovered.1 = Some((row.id.clone(), row.name.clone()));
                 }
             }
+        }
+    }
+
+    /// The Mine list where the queue rows go: capped like them, scrolling
+    /// when long.
+    fn mine_list(&mut self, ui: &mut Ui, a: &mut Actions) {
+        let compact = self.shared().read(|c| jo_core::config::is_true(c, "compactRows"));
+        let row_h = if compact { grid::ROW_H_COMPACT } else { grid::ROW_H };
+        let n = self.mine.list.as_ref().map_or(0, |l| l.tickets.len());
+        let r = self.rect;
+        let area = self.work_area_at(r.x + r.w / 2, r.y + r.h / 2);
+        let cap = rows_cap((area.bottom - area.top) as f32 / self.ppp, self.chrome_h);
+        let mut drag = false;
+        let width = ui.available_width();
+        let clicked = if n as f32 * row_h <= cap + 0.5 {
+            self.mine_rows(ui, row_h, &mut drag)
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("mine-rows")
+                .max_height(cap)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    ui.set_width(width - 8.0);
+                    self.mine_rows(ui, row_h, &mut drag)
+                })
+                .inner
+        };
+        a.drag_press |= drag;
+        if let Some(key) = clicked {
+            a.open_ticket = Some(key);
         }
     }
 
@@ -683,6 +740,7 @@ impl OverlayApp<'_> {
         let snoozed = snooze_tip.is_some();
         let buttons = [
             (Icon::Refresh, "Refresh now", c::fg_bright()),
+            (Icon::Search, "Search tickets", c::fg_bright()),
             (Icon::Snooze, "Snooze alerts", c::fg_bright()),
             (Icon::Hide, "Hide until new tickets arrive", c::fg_bright()),
             (Icon::Close, "Quit", c::alert()),
@@ -721,6 +779,7 @@ impl OverlayApp<'_> {
                     Icon::Snooze => a.snooze = true,
                     Icon::Hide => a.hide = true,
                     Icon::Close => a.quit = true,
+                    Icon::Search => a.search = true,
                     Icon::Settings => {}
                 }
             }
@@ -795,6 +854,8 @@ impl OverlayApp<'_> {
         let can_open = self.updates.can_open();
         let update_status = self.updates.status.clone();
         let hotkey_problem = self.hotkey.as_ref().and_then(|h| h.status().problem());
+        let search_problem = self.search_hotkey.as_ref().and_then(|h| h.status().problem());
+        let sla_on = crate::stats::sla_wanted(&self.config());
         let stats_left = self.stats_due.map(|due| due.saturating_duration_since(Instant::now()));
         let Some(panel) = self.settings.as_mut() else { return };
         egui::ScrollArea::vertical()
@@ -819,7 +880,7 @@ impl OverlayApp<'_> {
                 dim8(ui, &next_stats_text(stats_left));
 
                 widgets::section(ui, "Alerts");
-                ui.add(Check::new(&mut f.notifications, "Desktop notification"));
+                ui.add(Check::new(&mut f.notifications, "Show notification cards"));
                 ui.add(Check::new(&mut f.sound, "Sound alert"));
                 fg8(ui, "Show / hide hotkey:");
                 ui.horizontal(|ui| {
@@ -836,6 +897,32 @@ impl OverlayApp<'_> {
                 if let Some(problem) = &hotkey_problem {
                     widgets::label(ui, problem, theme::regular(8.0), c::warn());
                 }
+                fg8(ui, "Quick search hotkey:");
+                ui.horizontal(|ui| {
+                    let mut choices: Vec<String> = hotkey::SEARCH_CHOICES.iter().map(|c| (*c).to_owned()).collect();
+                    if !choices.contains(&f.search_hotkey) {
+                        choices.insert(0, f.search_hotkey.clone());
+                    }
+                    egui::ComboBox::from_id_salt("search-hotkey-choice").selected_text(f.search_hotkey.clone()).show_ui(
+                        ui,
+                        |ui| {
+                            for choice in choices {
+                                ui.selectable_value(&mut f.search_hotkey, choice.clone(), choice);
+                            }
+                        },
+                    );
+                });
+                if let Some(problem) = &search_problem {
+                    widgets::label(ui, problem, theme::regular(8.0), c::warn());
+                }
+                ui.add_space(4.0);
+                fg8(ui, "Cards about my tickets:");
+                ui.add_enabled_ui(f.notifications, |ui| {
+                    for (i, (key, label)) in crate::settings::SMART_ALERTS.iter().enumerate() {
+                        let enabled = *key != "alertMineAtRisk" || (sla_on && f.at_risk_minutes > 0);
+                        ui.push_id(("smart", i), |ui| ui.add_enabled(enabled, Check::new(&mut f.smart[i], *label)));
+                    }
+                });
 
                 widgets::section(ui, "Appearance");
                 egui::Grid::new("appearance").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
@@ -1136,6 +1223,7 @@ fn icon_key(icon: Icon) -> &'static str {
         Icon::Hide => "hide",
         Icon::Close => "quit",
         Icon::Settings => "settings",
+        Icon::Search => "search",
     }
 }
 

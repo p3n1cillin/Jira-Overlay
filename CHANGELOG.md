@@ -4,6 +4,17 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
+## [Unreleased]
+
+### Signed automatic updates from an IT share (native build, opt-in)
+- The native build can install updates from a folder or file share the organisation controls. It is off unless the installed build carries a trusted Ed25519 public key (`update-signing.pub`, staged by `build_installer_rust.py --update-key` or `JIRA_UPDATE_PUBKEY`) and an update source is set (`updateSource` in `jira_config.json`, or setup's new `/UPDATESOURCE="..."` preset). Without both, behaviour is unchanged: GitHub checks stay notify-only.
+- An update is accepted only when `latest.json` carries a valid signature from a trusted key over its exact bytes, names a strictly newer version and a bare `JiraOverlay-<version>-Setup.exe`, and the installer's size (at most 150 MB) and SHA-256 match. Tampered, unsigned, wrongly signed, older or malformed releases are rejected with `JIRA-U3xx` codes and a 6-hour back-off.
+- The installer is staged in the app-owned `.app-updates\staged` folder (never `%TEMP%`), re-verified under a write-denying handle and started directly; no PowerShell, script host, scheduled task, service or policy change is involved. It installs when the user has been idle for 10 minutes with no alert showing, or at the next start before the apps open, or on `JiraOverlay.exe --update-now`.
+- Setup gains `/RELAUNCH` (start the apps as the same user after a successful install; never under the security hold or with `/NOLAUNCH`) and `/UPDATESOURCE` (`JIRA-I140` when invalid). Each install replaces `update-signing.pub` with the build's own key file.
+- New non-shipped `jo-release` tool: `keygen` (private key DACL restricted to the current user, never overwritten), `publish` (atomic, signature before manifest, read back with the public key) and `verify`.
+- The native smoke test covers relaunch, the source preset, rejection of a tampered installer and of unsigned or wrongly signed manifests, and a silent update of a running older build to a newer one that keeps personal data.
+- The overlay's scheduling and Settings controls are provided as UI-free functions and are not wired into the overlay yet.
+
 ## [2026.11.24]
 
 First stable release of the security-hardened build reviewed as 2026.10.22.1, plus the tray, SLA and installer fixes below.

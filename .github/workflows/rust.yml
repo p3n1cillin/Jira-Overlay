@@ -40,6 +40,22 @@ jobs:
           "JIRA_ISCC=$folder\ISCC.exe" >> $env:GITHUB_ENV
       - name: Build native installer
         run: python installer/build_installer_rust.py --compiler "$env:JIRA_ISCC"
+      # The smoke test uses its own builds that trust a throwaway key; the
+      # uploaded artifact above carries no update key (notify-only).
+      - name: Build smoke-test installers with a throwaway update key
+        shell: pwsh
+        run: |
+          Push-Location rust
+          cargo build --release --locked -p jo-release
+          if ($LASTEXITCODE -ne 0) { throw 'jo-release build failed' }
+          Pop-Location
+          $keys = Join-Path $env:RUNNER_TEMP 'update-test-key'
+          rust/target/release/jo-release.exe keygen --out $keys
+          if ($LASTEXITCODE -ne 0) { throw 'keygen failed' }
+          python installer/build_installer_rust.py --compiler "$env:JIRA_ISCC" --output dist/smoke-old --update-key "$keys/update-signing.pub"
+          if ($LASTEXITCODE -ne 0) { throw 'older smoke build failed' }
+          python installer/build_installer_rust.py --compiler "$env:JIRA_ISCC" --output dist/smoke-new --update-key "$keys/update-signing.pub" --build-version next
+          if ($LASTEXITCODE -ne 0) { throw 'newer smoke build failed' }
       - name: Download the published Python installer to upgrade from
         shell: pwsh
         env:
@@ -48,11 +64,14 @@ jobs:
           gh release download v2026.11.24 --repo $env:GITHUB_REPOSITORY --pattern 'JiraOverlay-2026.11.24-Setup.exe*' --dir python-release
           $expected = (Get-Content python-release/JiraOverlay-2026.11.24-Setup.exe.sha256).Split(' ')[0]
           if ((Get-FileHash python-release/JiraOverlay-2026.11.24-Setup.exe -Algorithm SHA256).Hash -ne $expected) { throw 'Python installer SHA-256 mismatch' }
-      - name: Smoke test (Python upgrade, launch, stop, uninstall, fresh install)
+      - name: Smoke test (Python upgrade, launch, stop, relaunch, signed auto-update, uninstall, fresh install)
         shell: pwsh
         run: |
-          $native = Get-ChildItem dist/native/JiraOverlay-*-Setup.exe
-          python installer/smoke_test_native.py $native.FullName python-release/JiraOverlay-2026.11.24-Setup.exe
+          $native = Get-ChildItem dist/smoke-old/JiraOverlay-*-Setup.exe
+          $newer = Get-ChildItem dist/smoke-new/JiraOverlay-*-Setup.exe
+          $key = Join-Path $env:RUNNER_TEMP 'update-test-key/update-signing.key'
+          python installer/smoke_test_native.py $native.FullName python-release/JiraOverlay-2026.11.24-Setup.exe --update-to $newer.FullName --release-tool rust/target/release/jo-release.exe --signing-key $key
+          if ($LASTEXITCODE -ne 0) { throw 'smoke test failed' }
       - uses: actions/upload-artifact@v6
         if: always()
         with:

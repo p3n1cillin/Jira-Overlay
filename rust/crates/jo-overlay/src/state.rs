@@ -1,5 +1,5 @@
 //! The overlay's UI-free state machine: what each poll result means for the
-//! rows, status line, tray badge, notifications and visibility (Python
+//! rows, status line, tray badge, notification cards and visibility (Python
 //! `_update_ui`, show/hide with fades, snooze and the row flash).
 
 use std::collections::{HashMap, HashSet};
@@ -15,6 +15,7 @@ use crate::clock;
 use crate::learner::Suggestions;
 use crate::links;
 use crate::model::Snapshot;
+use crate::notify::Notice;
 use crate::placement;
 use crate::platform::Platform;
 use crate::poll::Shared;
@@ -22,7 +23,7 @@ use crate::stats;
 use crate::util;
 
 /// Delay before the overlay appears for a genuinely new ticket, so the
-/// toast lands first.
+/// notification card lands first.
 pub const NEW_ALERT_SHOW_DELAY: Duration = Duration::from_millis(2500);
 pub const FADE: Duration = Duration::from_millis(190);
 /// The row-change highlight: an accent tint easing back to the row.
@@ -84,7 +85,7 @@ pub struct OverlayState {
     /// `"⚠ 3 at risk"` while any open ticket's SLA is about to breach.
     pub at_risk: Option<String>,
     /// At-risk keys from the last reading (`None` before the first, which
-    /// never toasts).
+    /// never raises a card).
     at_risk_seen: Option<HashSet<String>>,
     /// Tickets that arrived while snoozed, in arrival order.
     pub snoozed_arrivals: Vec<String>,
@@ -131,6 +132,8 @@ pub struct OverlayState {
     pub live_pulse: Option<Instant>,
     /// Times the overlay has been shown (each show fades the rows in again).
     pub shows: u64,
+    /// Notification cards raised since the UI last collected them.
+    pub notices: Vec<Notice>,
 }
 
 impl OverlayState {
@@ -177,6 +180,7 @@ impl OverlayState {
             status_ticks: false,
             live_pulse: None,
             shows: 0,
+            notices: Vec::new(),
         }
     }
 
@@ -267,14 +271,8 @@ impl OverlayState {
         let has_new_alert = !truly_new.is_empty() && self.prev_newly.is_some();
         let notify = config::truthy(&cfg, "notificationsEnabled", true);
         if has_new_alert && !snoozed {
-            let (summaries, queues) = alerts::lookups(&self.snap.new_issues);
-            let (title, body) = alerts::compose_alert(&truly_new, &summaries, &queues, &self.suggestions);
             if notify {
-                let open = match truly_new.as_slice() {
-                    [key] => links::ticket(&cfg, key),
-                    _ => self.queue_link(&cfg, &truly_new),
-                };
-                platform.toast(&title, &body, Some(&open));
+                self.notices.push(alerts::new_tickets_notice(&truly_new, &self.snap.new_issues, &self.suggestions));
             }
             if config::truthy(&cfg, "soundEnabled", true) {
                 platform.beep();
@@ -288,7 +286,7 @@ impl OverlayState {
             }
         }
         if !snoozed && !self.snoozed_arrivals.is_empty() {
-            self.snooze_catch_up(&cfg, notify, platform);
+            self.snooze_catch_up(notify);
         }
         self.prev_newly = Some(newly_count);
         self.last_refresh = Some(now);
@@ -302,7 +300,7 @@ impl OverlayState {
         }
         self.sla = self.snap.sla_compliance.map(|pct| (format!("SLA {pct}%"), sla_tone(pct)));
         self.sla_trend = self.sla.as_ref().and(self.snap.sla_trend.as_ref()).map(stats::trend_text);
-        self.at_risk_update(&cfg, notify && !snoozed, now, platform);
+        self.at_risk_update(&cfg, notify && !snoozed, now);
 
         let tray_queue = tray_queue(&cfg, &self.snap.queues);
         let wanted = tray_queue.to_lowercase();
@@ -356,7 +354,7 @@ impl OverlayState {
     }
 
     /// The Jira queue holding the first of `keys`, else the desk's queues.
-    fn queue_link(&self, cfg: &Config, keys: &[String]) -> String {
+    pub fn queue_link(&self, cfg: &Config, keys: &[String]) -> String {
         let queue = keys
             .iter()
             .find_map(|k| self.snap.new_issues.iter().find(|i| &i.key == k))
@@ -367,22 +365,20 @@ impl OverlayState {
         }
     }
 
-    /// The snooze ended: one summary toast for the tickets that arrived
+    /// The snooze ended: one summary card for the tickets that arrived
     /// meanwhile and are still waiting (never individual alerts).
-    fn snooze_catch_up(&mut self, cfg: &Config, notify: bool, platform: &dyn Platform) {
+    fn snooze_catch_up(&mut self, notify: bool) {
         let present: HashSet<&str> = self.snap.new_issues.iter().map(|i| i.key.as_str()).collect();
         let arrivals = std::mem::take(&mut self.snoozed_arrivals);
         let waiting: Vec<String> = arrivals.into_iter().filter(|k| present.contains(k.as_str())).collect();
         if waiting.is_empty() || !notify {
             return;
         }
-        let (summaries, _) = alerts::lookups(&self.snap.new_issues);
-        let (title, body) = alerts::compose_catch_up(&waiting, &summaries);
-        platform.toast(&title, &body, Some(&self.queue_link(cfg, &waiting)));
+        self.notices.push(alerts::catch_up_notice(&waiting, &self.snap.new_issues));
     }
 
-    /// The "⚠ n at risk" label, and a toast for tickets newly at risk.
-    fn at_risk_update(&mut self, cfg: &Config, may_toast: bool, now: Instant, platform: &dyn Platform) {
+    /// The "⚠ n at risk" label, and a card for tickets newly at risk.
+    fn at_risk_update(&mut self, cfg: &Config, may_toast: bool, now: Instant) {
         let Some(risk) = &self.snap.at_risk else {
             self.at_risk = None;
             self.at_risk_seen = None;
@@ -401,9 +397,8 @@ impl OverlayState {
             let newly: Vec<(String, Option<String>)> =
                 risk.tickets.iter().filter(|(k, _)| !previous.contains(k)).cloned().collect();
             if !newly.is_empty() && may_toast && config::truthy(cfg, "slaAtRiskToast", true) {
-                let (title, body) = alerts::compose_at_risk(&newly, stats::at_risk_minutes(cfg));
                 let open = stats::sla_at_risk_jql(cfg).map(|jql| links::jql(cfg, &jql));
-                platform.toast(&title, &body, open.as_deref());
+                self.notices.push(alerts::at_risk_notice(&newly, stats::at_risk_minutes(cfg), open));
             }
         }
         self.at_risk_seen = Some(keys);
@@ -550,12 +545,11 @@ impl OverlayState {
 
     /// End a snooze early: the catch-up summary for tickets that arrived
     /// meanwhile, then status and visibility.
-    pub fn cancel_snooze(&mut self, now: Instant, platform: &dyn Platform) {
+    pub fn cancel_snooze(&mut self, now: Instant) {
         self.snooze_until = None;
         if !self.snoozed_arrivals.is_empty() {
-            let cfg = self.config();
-            let notify = config::truthy(&cfg, "notificationsEnabled", true);
-            self.snooze_catch_up(&cfg, notify, platform);
+            let notify = config::truthy(&self.config(), "notificationsEnabled", true);
+            self.snooze_catch_up(notify);
         }
         self.present(now, false);
     }
@@ -691,8 +685,14 @@ pub fn fit_title(desk: &str, avail: f32, measure: impl Fn(&str) -> f32) -> Strin
 mod tests {
     use super::*;
     use crate::model::{Issue, Queue};
+    use crate::notify::Target;
     use crate::testing::FakePlatform;
     use serde_json::json;
+
+    /// The cards raised so far, as text.
+    fn cards(s: &OverlayState) -> Vec<String> {
+        s.notices.iter().map(Notice::text).collect()
+    }
 
     fn state(cfg: Value) -> (OverlayState, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -723,14 +723,14 @@ mod tests {
         let now = Instant::now();
         s.snap = snap(&[("Open", 2)], &["SD-1", "SD-2"], 2);
         s.update_ui(now, &p);
-        assert!(p.with(|r| r.toasts.is_empty() && r.beeps == 0), "first poll never alerts");
+        assert!(s.notices.is_empty() && p.with(|r| r.beeps == 0), "first poll never alerts");
         assert_eq!(s.show_at, Some(now), "shown at once for tickets already waiting");
         s.tick(now);
         assert!(s.visible && s.mapped);
 
         s.snap = snap(&[("Open", 3)], &["SD-1", "SD-2", "SD-3"], 3);
         s.update_ui(now, &p);
-        assert_eq!(p.with(|r| r.toasts.clone()), [("Jira — SD-3".into(), "about SD-3\nIn Open".into())]);
+        assert_eq!(cards(&s), ["New ticket in Open\nSD-3 about SD-3"]);
         assert_eq!(p.with(|r| r.beeps), 1);
         assert!(s.flashes.contains_key("Open"), "a changed count flashes its row");
         assert_eq!(s.status.1, Tone::Ok);
@@ -749,8 +749,8 @@ mod tests {
         assert!(s.show_at.is_none(), "nothing to show");
         s.snap = snap(&[("Open", 1)], &["SD-7"], 1);
         s.update_ui(now, &p);
-        assert_eq!(s.show_at, Some(now + NEW_ALERT_SHOW_DELAY), "2.5 s so the toast lands first");
-        assert!(p.with(|r| r.toasts.is_empty() && r.beeps == 0), "both switched off");
+        assert_eq!(s.show_at, Some(now + NEW_ALERT_SHOW_DELAY), "2.5 s so the card lands first");
+        assert!(s.notices.is_empty() && p.with(|r| r.beeps == 0), "both switched off");
         s.tick(now + NEW_ALERT_SHOW_DELAY);
         assert!(s.visible);
 
@@ -777,18 +777,18 @@ mod tests {
         assert!(s.status.0.starts_with("Snoozed · ") && s.status.1 == Tone::Warn);
         s.snap = snap(&[("Open", 2)], &["SD-1", "SD-2"], 2);
         s.update_ui(now, &p);
-        assert!(p.with(|r| r.toasts.is_empty() && r.beeps == 0), "no toast or sound while snoozed");
+        assert!(s.notices.is_empty() && p.with(|r| r.beeps == 0), "no card or sound while snoozed");
         assert_eq!(s.snoozed_arrivals, ["SD-2"], "but the arrival is remembered");
-        s.cancel_snooze(now, &p);
+        s.cancel_snooze(now);
         assert_eq!(
-            p.with(|r| r.toasts.clone()),
-            [("Jira — 1 ticket arrived while snoozed".into(), "SD-2: about SD-2".into())],
+            cards(&s),
+            ["1 ticket arrived while snoozed\nSD-2 about SD-2"],
             "one catch-up summary, never the individual alert"
         );
         assert_eq!(p.with(|r| r.beeps), 0);
         assert!(s.snoozed_arrivals.is_empty());
         s.update_ui(now, &p);
-        assert_eq!(p.with(|r| r.toasts.len()), 1, "the catch-up fires once");
+        assert_eq!(s.notices.len(), 1, "the catch-up fires once");
         assert!(s.show_at.is_some());
     }
 
@@ -807,32 +807,29 @@ mod tests {
             s.snap.alert_queue_ids = ids.clone();
             s.update_ui(now, &p);
         }
-        assert!(p.with(|r| r.toasts.is_empty()));
+        assert!(s.notices.is_empty());
         // The snooze runs out on its own; SD-1 was handled meanwhile.
         s.snooze_until = Some(Local::now() - chrono::Duration::seconds(1));
         s.update_ui(now, &p);
-        let toasts = p.with(|r| r.toasts.clone());
-        assert_eq!(toasts.len(), 1);
-        assert_eq!(toasts[0].0, "Jira — 4 tickets arrived while snoozed");
-        assert_eq!(toasts[0].1, "SD-2: about SD-2\nSD-3: about SD-3\nSD-4: about SD-4\n…and 1 more");
+        assert_eq!(cards(&s), ["4 tickets arrived while snoozed\nSD-2 about SD-2\nand 3 more"]);
+        assert_eq!(s.notices[0].target, Target::AlertQueue, "clicking it opens the alert queue's list");
         assert_eq!(
-            p.with(|r| r.toast_urls.clone()),
-            [Some("https://e.atlassian.net/jira/servicedesk/projects/SD/queues/custom/7".into())],
-            "clicking it opens the alert queue"
+            s.queue_link(&s.config(), &["SD-2".into()]),
+            "https://e.atlassian.net/jira/servicedesk/projects/SD/queues/custom/7"
         );
 
         // Nothing still waiting: no catch-up at all.
-        let p = FakePlatform::default();
+        s.notices.clear();
         s.snooze(15, now);
         s.snap = snap(&[("Open", 5)], &["SD-2", "SD-3", "SD-4", "SD-5", "SD-9"], 5);
         s.update_ui(now, &p);
         s.snap = snap(&[("Open", 0)], &[], 0);
-        s.cancel_snooze(now, &p);
-        assert!(p.with(|r| r.toasts.is_empty()));
+        s.cancel_snooze(now);
+        assert!(s.notices.is_empty());
     }
 
     #[test]
-    fn toasts_open_the_ticket_or_the_queue() {
+    fn cards_open_the_ticket_or_the_queue() {
         let (mut s, _d) = state(json!({"alertQueues": ["Open"], "domain": "e.atlassian.net", "projectKey": "SD"}));
         let p = FakePlatform::default();
         let now = Instant::now();
@@ -843,17 +840,12 @@ mod tests {
         s.snap = snap(&[("Open", 3)], &["SD-1", "SD-2", "SD-3"], 3);
         s.snap.alert_queue_ids.insert("Open".into(), "12".into());
         s.update_ui(now, &p);
-        assert_eq!(
-            p.with(|r| r.toast_urls.clone()),
-            [
-                Some("https://e.atlassian.net/browse/SD-1".into()),
-                Some("https://e.atlassian.net/jira/servicedesk/projects/SD/queues/custom/12".into())
-            ]
-        );
+        let targets: Vec<Target> = s.notices.iter().map(|n| n.target.clone()).collect();
+        assert_eq!(targets, [Target::Ticket("SD-1".into()), Target::AlertQueue]);
     }
 
     #[test]
-    fn at_risk_label_and_toasts() {
+    fn at_risk_label_and_cards() {
         use crate::model::AtRisk;
         let risk = |keys: &[&str]| AtRisk {
             count: keys.len() as u64,
@@ -866,22 +858,23 @@ mod tests {
         s.snap.at_risk = Some(risk(&["SD-1"]));
         s.update_ui(now, &p);
         assert_eq!(s.at_risk.as_deref(), Some("⚠ 1 at risk"));
-        assert!(p.with(|r| r.toasts.is_empty()), "already at risk at start-up: no toast");
+        assert!(s.notices.is_empty(), "already at risk at start-up: no card");
         s.snap.at_risk = Some(risk(&["SD-1", "SD-2"]));
         s.update_ui(now, &p);
         assert_eq!(s.at_risk.as_deref(), Some("⚠ 2 at risk"));
-        assert_eq!(
-            p.with(|r| r.toasts.clone()),
-            [("SLA at risk — SD-2".into(), "about SD-2\nUnder 30 min of SLA left".into())]
-        );
-        let url = p.with(|r| r.toast_urls[0].clone()).unwrap();
+        assert_eq!(cards(&s), ["SLA at risk\nSD-2 about SD-2\nUnder 30 min of SLA left"]);
+        assert_eq!(s.notices[0].target, Target::Ticket("SD-2".into()));
+        s.update_ui(now, &p);
+        assert_eq!(s.notices.len(), 1, "the same tickets don't raise another card");
+        // Several at once: one card, opening the at-risk list in Jira.
+        s.snap.at_risk = Some(risk(&["SD-1", "SD-2", "SD-3", "SD-4"]));
+        s.update_ui(now, &p);
+        let Target::Url(url) = s.notices[1].target.clone() else { panic!("{:?}", s.notices[1].target) };
         assert!(
             url.starts_with("https://e.atlassian.net/issues/?jql=project%20%3D%20SD%20AND%20statusCategory"),
             "{url}"
         );
         assert!(url.contains("remaining%28%2230m%22%29"), "{url}");
-        s.update_ui(now, &p);
-        assert_eq!(p.with(|r| r.toasts.len()), 1, "the same tickets don't toast again");
         s.snap.at_risk = Some(risk(&[]));
         s.update_ui(now, &p);
         assert_eq!(s.at_risk, None, "nothing at risk, no label");
@@ -889,7 +882,7 @@ mod tests {
         s.update_ui(now, &p);
         assert_eq!(s.at_risk, None);
 
-        // The toast can be switched off on its own, and snoozing silences it.
+        // The card can be switched off on its own, and snoozing silences it.
         for extra in [json!({"slaAtRiskToast": false}), json!({"notificationsEnabled": false})] {
             let mut c = json!({"projectKey": "SD"});
             c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -899,7 +892,7 @@ mod tests {
             s.update_ui(now, &p);
             s.snap.at_risk = Some(risk(&["SD-5"]));
             s.update_ui(now, &p);
-            assert!(p.with(|r| r.toasts.is_empty()) && s.at_risk.is_some());
+            assert!(s.notices.is_empty() && s.at_risk.is_some());
         }
         let (mut s, _d) = state(json!({"projectKey": "SD"}));
         let p = FakePlatform::default();
@@ -908,8 +901,8 @@ mod tests {
         s.snooze(15, now);
         s.snap.at_risk = Some(risk(&["SD-5"]));
         s.update_ui(now, &p);
-        s.cancel_snooze(now, &p);
-        assert!(p.with(|r| r.toasts.is_empty()), "at risk while snoozed: no toast, then or later");
+        s.cancel_snooze(now);
+        assert!(s.notices.is_empty(), "at risk while snoozed: no card, then or later");
     }
 
     #[test]
@@ -1098,24 +1091,24 @@ mod tests {
         let now = Instant::now();
         // Before the first poll: snoozing must not count as a poll.
         s.snooze(15, now);
-        s.cancel_snooze(now, &p);
+        s.cancel_snooze(now);
         assert_eq!(s.prev_newly, None, "no poll has happened yet");
         assert!(s.show_at.is_none() && !s.visible, "nothing is shown before the first poll");
         s.snap = snap(&[("Open", 2)], &["SD-1", "SD-2"], 2);
         s.update_ui(now, &p);
-        assert!(p.with(|r| r.toasts.is_empty()), "the first poll still alerts nothing");
+        assert!(s.notices.is_empty(), "the first poll still alerts nothing");
 
         // SD-1 is missing from one poll (its grace), then the user snoozes
         // and un-snoozes: that must not use up the grace.
         s.snap = snap(&[("Open", 1)], &["SD-2"], 1);
         s.update_ui(now, &p);
         s.snooze(15, now);
-        s.cancel_snooze(now, &p);
+        s.cancel_snooze(now);
         s.snooze(15, now);
-        s.cancel_snooze(now, &p);
+        s.cancel_snooze(now);
         s.snap = snap(&[("Open", 2)], &["SD-1", "SD-2"], 2);
         s.update_ui(now, &p);
-        assert!(p.with(|r| r.toasts.is_empty()), "SD-1 came back within its grace: not new");
+        assert!(s.notices.is_empty(), "SD-1 came back within its grace: not new");
     }
 
     #[test]

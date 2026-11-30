@@ -370,6 +370,7 @@ pub enum Icon {
     Hide,
     Close,
     Settings,
+    Search,
 }
 
 /// The first of `names` found in the Windows font folder, mapped read-only.

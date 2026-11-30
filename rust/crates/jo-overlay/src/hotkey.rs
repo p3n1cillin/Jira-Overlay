@@ -1,4 +1,5 @@
-//! The global show/hide hotkey: `RegisterHotKey` on a dedicated thread
+//! The global hotkeys (show/hide and quick search): `RegisterHotKey`, each
+//! on a dedicated thread
 //! whose message loop forwards `WM_HOTKEY` to the UI channel. A combination
 //! another app already owns is reported (Settings shows it, the error log
 //! gets one line), never fatal.
@@ -19,6 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const DEFAULT: &str = "Ctrl+Alt+J";
 /// What Settings offers: a few combinations no common app claims, and Off.
 pub const CHOICES: [&str; 5] = ["Ctrl+Alt+J", "Ctrl+Alt+Shift+J", "Ctrl+Shift+F12", "Ctrl+Alt+O", "Off"];
+/// The quick-search hotkey's default and choices.
+pub const SEARCH_DEFAULT: &str = "Ctrl+Alt+K";
+pub const SEARCH_CHOICES: [&str; 4] = ["Ctrl+Alt+K", "Ctrl+Alt+Shift+K", "Ctrl+Shift+F11", "Off"];
 
 const HOTKEY_ID: i32 = 0x4A4F; // "JO"
 const WM_REREGISTER: u32 = WM_APP + 1;
@@ -67,8 +71,17 @@ fn key_code(key: &str) -> Option<u32> {
 /// The configured combination text: `hotkey`, absent meaning the default,
 /// anything unparseable or "Off" meaning none.
 pub fn configured(cfg: &Config) -> String {
-    match cfg.get("hotkey") {
-        None => DEFAULT.to_owned(),
+    configured_key(cfg, "hotkey", DEFAULT)
+}
+
+/// The quick-search combination (`searchHotkey`), read the same way.
+pub fn configured_search(cfg: &Config) -> String {
+    configured_key(cfg, "searchHotkey", SEARCH_DEFAULT)
+}
+
+fn configured_key(cfg: &Config, key: &str, default: &str) -> String {
+    match cfg.get(key) {
+        None => default.to_owned(),
         Some(v) => {
             let text = v.as_str().unwrap_or("").trim();
             if parse(text).is_some() { text.to_owned() } else { "Off".to_owned() }
@@ -108,6 +121,16 @@ impl Hotkey {
     /// Start the thread and register `combo`; `fire` runs (on that thread)
     /// for every press; `log` reports a failed registration once per combo.
     pub fn start(combo: &str, fire: impl Fn() + Send + 'static, log: impl Fn(&str) + Send + 'static) -> Option<Self> {
+        Self::start_named("show/hide", combo, fire, log)
+    }
+
+    /// [`Hotkey::start`] for the hotkey called `name` (in the log line).
+    pub fn start_named(
+        name: &'static str,
+        combo: &str,
+        fire: impl Fn() + Send + 'static,
+        log: impl Fn(&str) + Send + 'static,
+    ) -> Option<Self> {
         let wanted = Arc::new(Mutex::new((1, combo.to_owned())));
         let status = Arc::new(Mutex::new((0, Status::Off)));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -140,7 +163,7 @@ impl Hotkey {
                         if let Status::Failed(combo, reason) = &outcome
                             && logged.as_deref() != Some(combo.as_str())
                         {
-                            log(&format!("Could not register the show/hide hotkey {combo}: {reason}"));
+                            log(&format!("Could not register the {name} hotkey {combo}: {reason}"));
                             *logged = Some(combo.clone());
                         }
                         *st.lock().unwrap_or_else(|p| p.into_inner()) = (request, outcome);
@@ -225,6 +248,13 @@ mod tests {
         assert_eq!(configured(&cfg(json!({"hotkey": ""}))), "Off");
         assert_eq!(configured(&cfg(json!({"hotkey": 5}))), "Off");
         assert_eq!(configured(&cfg(json!({"hotkey": "Ctrl+Alt+O"}))), "Ctrl+Alt+O");
+        assert_eq!(configured_search(&cfg(json!({}))), "Ctrl+Alt+K", "quick search is on by default");
+        assert_eq!(configured_search(&cfg(json!({"searchHotkey": "Off"}))), "Off");
+        assert_eq!(configured_search(&cfg(json!({"hotkey": "Off"}))), "Ctrl+Alt+K", "independent of show/hide");
+        for choice in SEARCH_CHOICES {
+            assert_eq!(parse(choice).is_some(), choice != "Off", "{choice}");
+            assert!(!CHOICES.contains(&choice) || choice == "Off", "{choice} never clashes with show/hide");
+        }
     }
 
     #[test]

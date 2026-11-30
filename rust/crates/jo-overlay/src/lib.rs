@@ -2,10 +2,11 @@
 //! alerts, settings, setup and the team report.
 //!
 //! Port of `jira_overlay.pyw`. The UI-free core (`poll`, `state`, `alerts`,
-//! `stats`, `report`, `settings`, `placement`, `learner`, `toast`,
-//! `tray_image`, `updates_ui`, `links`, `preview`, `hotkey`) carries the
-//! behaviour; `app`, `view`, `windows`, `tray` and `setup` are the egui
-//! shell around it.
+//! `stats`, `report`, `settings`, `placement`, `learner`, `notify`,
+//! `tray_image`, `app_icon`, `updates_ui`, `links`, `preview`, `hotkey`,
+//! `ticket`, `adf`, `search`, `mine`) carries the behaviour; `app`, `view`,
+//! `windows`, `cards`, `quickview`, `finder`, `tray` and `setup` are the
+//! egui shell around it.
 
 use std::cell::Cell;
 use std::os::windows::process::CommandExt;
@@ -16,23 +17,31 @@ use std::sync::Arc;
 use eframe::egui::{self, ViewportBuilder};
 use jo_core::lifecycle::{self, Session};
 
+pub mod adf;
 pub mod alerts;
 pub mod app;
+pub mod app_icon;
+pub mod cards;
 pub mod clock;
+pub mod finder;
 pub mod hotkey;
 pub mod learner;
 pub mod links;
+pub mod mine;
 pub mod model;
+pub mod notify;
 pub mod placement;
 pub mod platform;
 pub mod poll;
 pub mod preview;
+pub mod quickview;
 pub mod report;
+pub mod search;
 pub mod settings;
 pub mod setup;
 pub mod state;
 pub mod stats;
-pub mod toast;
+pub mod ticket;
 pub mod tray;
 pub mod tray_image;
 pub mod updates_ui;
@@ -147,12 +156,6 @@ pub fn run(root: &Path, session: &Session) -> Result<Exit, String> {
                 Box::new(move |reason, quit| session.reason(reason, quit)),
                 app::Options { hwnd, tray: true, poller: true, hotkey: true },
             );
-            // Clicked toasts open on the UI thread (domain-checked there).
-            let (tx, waker) = (app.tx.clone(), app.waker.clone());
-            windows_platform.set_toast_activation(Arc::new(move |url| {
-                let _ = tx.send(UiEvent::OpenUrl(url));
-                waker();
-            }));
             session.ready();
             start_background(root, &app);
             Ok(Box::new(Shell { app, exit: shell_exit }))
