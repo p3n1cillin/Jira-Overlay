@@ -290,6 +290,25 @@ pub fn animations_enabled() -> bool {
     read.is_err() || on.as_bool()
 }
 
+/// The notification area's small-icon size in pixels: Windows' metric at
+/// the DPI of the monitor holding the taskbar (16 px at 100%, 24 at 150%).
+pub fn tray_icon_size() -> u32 {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromWindow};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SM_CXSMICON};
+    // SAFETY: plain Win32 queries with pointers to stack values.
+    unsafe {
+        let taskbar = FindWindowW(&HSTRING::from("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+        let monitor = MonitorFromWindow(taskbar, MONITOR_DEFAULTTOPRIMARY);
+        let (mut dx, mut dy) = (96_u32, 96_u32);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_err() {
+            dx = 96;
+        }
+        let metric = GetSystemMetricsForDpi(SM_CXSMICON, dx);
+        if metric > 0 { metric as u32 } else { crate::tray_image::size_for_dpi(dx) }
+    }
+}
+
 pub fn cursor_pos() -> Option<(i32, i32)> {
     let mut p = POINT::default();
     // SAFETY: pointer to a stack value.

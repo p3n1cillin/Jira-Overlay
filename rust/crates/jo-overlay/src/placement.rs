@@ -138,6 +138,12 @@ pub fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// Exponential ease-out (0 to exactly 1): a decisive start, a soft landing.
+pub fn ease_out_expo(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t >= 1.0 { 1.0 } else { (1.0 - 2f32.powf(-10.0 * t)) / (1.0 - 2f32.powf(-10.0)) }
+}
+
 /// Where a popup goes, in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PopupSpot {
@@ -149,11 +155,13 @@ pub struct PopupSpot {
 
 /// A `size` popup (physical px) for the overlay at `anchor`: above it with
 /// `gap` when the overlay's own monitor (`area`) has room, else below, else
-/// on the roomier side; left edges aligned and always inside `area` (which
-/// may sit at negative coordinates on a secondary monitor).
+/// on the roomier side; right edges aligned (a popup wider than the overlay
+/// extends to the left, away from a right-hand corner) and always inside
+/// `area` (which may sit at negative coordinates on a secondary monitor).
+/// The x depends only on the anchor and the width, never on the height.
 pub fn popup_spot(anchor: Rect, size: (i32, i32), area: WorkArea, gap: i32) -> PopupSpot {
     let (w, h) = size;
-    let x = anchor.x.min(area.right - w).max(area.left);
+    let x = (anchor.x + anchor.w - w).min(area.right - w).max(area.left);
     let above_y = anchor.y - gap - h;
     let below_y = anchor.y + anchor.h + gap;
     let (y, above) = if above_y >= area.top {
@@ -267,15 +275,34 @@ mod tests {
     #[test]
     fn alert_popup_flips_below_near_the_top_of_the_screen() {
         let overlay = Rect { x: 600, y: 400, w: 260, h: 180 };
-        assert_eq!(popup_spot(overlay, (360, 120), MONITOR, 6), PopupSpot { x: 600, y: 274, above: true });
+        assert_eq!(popup_spot(overlay, (360, 120), MONITOR, 6), PopupSpot { x: 500, y: 274, above: true });
         // Snapped to the top: above would be clamped onto the overlay itself.
         let top = Rect { y: 10, ..overlay };
         let spot = popup_spot(top, (360, 120), MONITOR, 6);
-        assert_eq!(spot, PopupSpot { x: 600, y: 196, above: false }, "below, never covering the overlay");
+        assert_eq!(spot, PopupSpot { x: 500, y: 196, above: false }, "below, never covering the overlay");
         assert!(spot.y >= top.y + top.h);
         // No room either side: the roomier side, inside the screen.
         let tall = popup_spot(Rect { y: 300, ..overlay }, (360, 900), MONITOR, 6);
         assert!(tall.y >= 0 && tall.y + 900 <= 1032);
+        // Snapped to the left edge: a wide popup is pushed back on screen.
+        let left = popup_spot(Rect { x: 10, ..overlay }, (460, 120), MONITOR, 6);
+        assert_eq!(left.x, 0);
+    }
+
+    #[test]
+    fn a_popup_never_moves_sideways_as_its_height_changes() {
+        let overlay = Rect { x: 1650, y: 700, w: 260, h: 300 };
+        let xs: Vec<i32> = [40, 120, 336, 600].iter().map(|h| popup_spot(overlay, (420, *h), MONITOR, 6).x).collect();
+        assert!(xs.iter().all(|x| *x == 1650 + 260 - 420), "{xs:?}");
+        // Above: the bottom edge stays put while the height changes.
+        let bottoms: Vec<i32> = [40, 120, 336]
+            .iter()
+            .map(|h| popup_spot(overlay, (420, *h), MONITOR, 6))
+            .map(|s| s.y)
+            .zip([40, 120, 336])
+            .map(|(y, h)| y + h)
+            .collect();
+        assert!(bottoms.iter().all(|b| *b == 694), "{bottoms:?}");
     }
 
     #[test]
@@ -284,12 +311,12 @@ mod tests {
         let left = WorkArea { left: -1920, top: 0, right: 0, bottom: 1032 };
         let overlay = Rect { x: -270, y: 800, w: 260, h: 200 };
         let spot = popup_spot(overlay, (540, 180), left, 9);
-        assert_eq!((spot.x, spot.y), (-540, 611), "kept on that monitor, not clamped to x >= 0");
+        assert_eq!((spot.x, spot.y), (-550, 611), "kept on that monitor, not clamped to x >= 0");
         // A 150% monitor right of the primary: sizes are physical pixels.
         let right = WorkArea { left: 1920, top: 0, right: 3840, bottom: 1032 };
         let overlay = Rect { x: 3440, y: 600, w: 390, h: 300 };
         let spot = popup_spot(overlay, (600, 200), right, 9);
-        assert_eq!((spot.x, spot.y, spot.above), (3240, 391, true), "within that monitor's right edge");
+        assert_eq!((spot.x, spot.y, spot.above), (3230, 391, true), "right edges aligned, on that monitor");
     }
 
     #[test]

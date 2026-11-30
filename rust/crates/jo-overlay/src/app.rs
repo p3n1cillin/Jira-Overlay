@@ -131,6 +131,10 @@ pub struct OverlayApp<'a> {
     pub tray: Option<Tray>,
     /// Height the compact content needed last frame (points).
     pub content_height: f32,
+    /// Of which the queue rows (shown or scrolled) took this much, and
+    /// everything around them the rest (points).
+    pub rows_h: f32,
+    pub chrome_h: f32,
     pub ppp: f32,
     /// Whether an alert queue row was hovered last frame.
     pub alert_row_hovered: bool,
@@ -225,6 +229,8 @@ impl<'a> OverlayApp<'a> {
             report: None,
             tray: None,
             content_height: 0.0,
+            rows_h: 0.0,
+            chrome_h: 150.0,
             ppp: ctx.pixels_per_point(),
             alert_row_hovered: false,
             snooze_anchor: egui::Rect::NOTHING,
@@ -315,6 +321,9 @@ impl<'a> OverlayApp<'a> {
         }
         self.theme_dirty = false;
         self.next_theme_check = now + THEME_EVERY;
+        if let Some(tray) = &mut self.tray {
+            tray.follow_dpi();
+        }
         let palette = crate::theme::apply_palette(ctx, self.wants_light());
         let motion = crate::theme::apply_motion(ctx, self.wants_motion());
         self.st.motion = crate::theme::c::motion();
@@ -411,6 +420,7 @@ impl<'a> OverlayApp<'a> {
             UiEvent::Menu(id) => self.menu(ctx, &id, now),
             UiEvent::TrayHover => {
                 if let Some(tray) = &mut self.tray {
+                    tray.follow_dpi();
                     tray.refresh_learner_item(&self.root);
                 }
             }
@@ -519,6 +529,9 @@ impl<'a> OverlayApp<'a> {
         }
         self.ppp = ppp;
         self.st.resize_requested = true;
+        if let Some(tray) = &mut self.tray {
+            tray.follow_dpi();
+        }
         self.popup_size = None;
         self.preview_size = None;
         ctx.request_repaint();
@@ -928,8 +941,17 @@ impl<'a> OverlayApp<'a> {
         let desk = config::get_str(&cfg, "serviceDeskName", "JIRA").to_owned();
         // Overlay width less the frame insets, the gear button and a gap.
         let avail = (util::overlay_width(&cfg) - 30 - 30 - 8) as f32;
-        let font = crate::theme::bold(8.0);
-        state::fit_title(&desk, avail, |t| crate::widgets::text_size(ui, t, &font).x)
+        let font = crate::theme::display_cond(8.5);
+        // Letter-spaced candidates are measured as the header draws them.
+        let measure = |t: &str| match t.strip_prefix("● ") {
+            Some(name) if name.contains('\u{2009}') => {
+                let plain = name.replace('\u{2009}', "");
+                crate::widgets::text_size(ui, "● ", &font).x
+                    + crate::widgets::tracked_width(ui.painter(), &plain, &font, crate::widgets::TRACKING)
+            }
+            _ => crate::widgets::text_size(ui, t, &font).x,
+        };
+        state::fit_title(&desk, avail, measure)
     }
 }
 

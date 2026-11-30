@@ -930,3 +930,152 @@ fn setup_checks_then_saves_and_closes() {
     assert!(on_disk.get("token").is_none() && on_disk.get("tokenProtected").is_some(), "never written in plain text");
     assert_eq!(jira.requests()[0].url, "https://acme.atlassian.net/rest/api/3/myself");
 }
+
+/// A Jira whose queue-2 preview takes a moment, so the loading state shows.
+fn slow_preview_jira() -> FakeJira {
+    FakeJira::new(|req| {
+        if req.url.ends_with("/queue/2/issue") {
+            std::thread::sleep(Duration::from_millis(400));
+            let values: Vec<Value> = (1..=5)
+                .map(|i| {
+                    json!({"key": format!("SD-{i}"), "fields": {
+                        "summary": format!("A much longer summary for ticket {i} that runs on and on"),
+                        "created": format!("2026-11-27T{:02}:00:00.000+0000", i)}})
+                })
+                .collect();
+            return ok_json(json!({ "values": values }));
+        }
+        ok_json(json!({}))
+    })
+}
+
+#[test]
+fn the_preview_never_jumps_sideways_from_loading_to_loaded() {
+    use crate::windows::{POPUP_W, popup_rect};
+    let mut f = fixture_in(tempfile::tempdir().unwrap(), cfg(wiring_config()), slow_preview_jira(), None);
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 0), ("In Progress", 5)], &[]));
+    f.harness.get_by_label("In Progress 5").hover();
+    f.steps(2);
+    std::thread::sleep(crate::app::PREVIEW_DWELL + Duration::from_millis(30));
+    f.steps(2);
+    assert!(f.app().preview.get("2").is_none(), "still loading");
+    let loading = f.app().preview_size.expect("the popup shows while loading");
+    assert!(f.has_text("IN PROGRESS — newest"), "with its title at once");
+    wait_for(&mut f, |f| f.app().preview.get("2").is_some());
+    let loaded = f.app().preview_size.expect("and once loaded");
+    assert_eq!(loading.x, POPUP_W, "a fixed width, decided before anything loaded");
+    assert_eq!(loading, loaded, "five skeleton rows for five tickets: the same size throughout");
+    let area = crate::platform::WorkArea { left: 0, top: 0, right: 1920, bottom: 1032 };
+    let anchor = f.app().rect;
+    for ppp in [1.0, 1.5] {
+        let (a, _) = popup_rect(anchor, loading, ppp, area);
+        let (b, _) = popup_rect(anchor, loaded, ppp, area);
+        assert_eq!((a.x, a.w), (b.x, b.w), "same x and width at {ppp}");
+        assert_eq!(a.x + a.w, anchor.x + anchor.w, "right edges aligned with the overlay");
+    }
+    assert!(f.has_text("SD-5 A much longer summary for ticket 5"), "the tickets replaced the skeleton");
+}
+
+#[test]
+fn the_alert_popup_is_sized_from_its_tickets_before_it_shows() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 2)], &[("SD-1", "Open"), ("SD-2", "Open")]));
+    f.harness.get_by_label("Open 2").hover();
+    f.steps(2);
+    let first = f.app().popup_size.expect("open");
+    f.steps(4);
+    assert_eq!(f.app().popup_size, Some(first), "never re-measured into another size");
+    assert_eq!(first.x, crate::windows::POPUP_W);
+}
+
+#[test]
+fn without_slas_the_status_line_shows_only_the_completed_count() {
+    let mut config = wiring_config();
+    config["slaEnabled"] = json!(false);
+    let mut f = fixture(config);
+    f.steps(2);
+    let mut snap = snapshot(&[("Open", 1)], &[]);
+    snap.sla_compliance = None;
+    snap.sla_trend = None;
+    snap.at_risk = None;
+    f.feed(snap);
+    assert!(f.app().st.sla.is_none() && f.app().st.at_risk.is_none());
+    assert!(f.has_text("✓  Completed today — 5"));
+    assert!(!f.texts().iter().any(|t| t.contains("at risk") || t.starts_with("SLA")), "no empty SLA placeholders");
+}
+
+#[test]
+fn without_a_learner_there_are_no_hints_or_learner_settings() {
+    let mut f = fixture_in(tempfile::tempdir().unwrap(), cfg(wiring_config()), slow_preview_jira(), None);
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 0), ("In Progress", 5)], &[]));
+    f.harness.get_by_label("In Progress 5").hover();
+    f.steps(2);
+    std::thread::sleep(crate::app::PREVIEW_DWELL + Duration::from_millis(30));
+    f.steps(2);
+    wait_for(&mut f, |f| f.app().preview.get("2").is_some());
+    assert!(f.has_text("SD-1 A much longer summary"));
+    assert!(!f.texts().iter().any(|t| t.starts_with("→") || t.starts_with("⚠\u{FE0E}")), "no learner hints");
+    f.app().close_preview();
+    f.click("Settings");
+    assert!(!f.has_text("TRIAGE LEARNER"), "no learner section without its status file");
+    assert!(!f.has_text("Accuracy"), "and no accuracy table");
+}
+
+#[test]
+fn a_desk_with_no_queues_says_so() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    f.feed(Snapshot::default());
+    assert!(f.has_text("No queues found in this service desk"));
+    assert!(f.has_text("✓  Completed today — 0"), "the status line still shows");
+    assert!(f.app().st.rows.is_empty());
+}
+
+#[test]
+fn many_queues_scroll_inside_a_capped_overlay() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    let names: Vec<String> = (0..60).map(|i| format!("Queue {i}")).collect();
+    let queues: Vec<(&str, u64)> = names.iter().map(|n| (n.as_str(), 3)).collect();
+    f.feed(snapshot(&queues, &[]));
+    f.steps(3);
+    let rect = f.app().rect;
+    let work_h = 1032;
+    assert!(rect.h <= work_h - 20, "the overlay stops growing at the work area ({} px)", rect.h);
+    assert!(rect.h >= 400, "but does use the room ({} px)", rect.h);
+    assert!(f.has_text("Queue 0 3"), "the first rows show");
+    assert!(f.has_text("Quit"), "and the footer stays reachable");
+
+    // Compact rows: the same list in less height.
+    let mut config = wiring_config();
+    config["compactRows"] = json!(true);
+    let mut g = fixture(config);
+    g.steps(2);
+    g.feed(snapshot(&queues[..10], &[]));
+    g.steps(2);
+    f.feed(snapshot(&queues[..10], &[]));
+    f.steps(2);
+    assert!(g.app().rect.h < f.app().rect.h, "{} vs {}", g.app().rect.h, f.app().rect.h);
+}
+
+#[test]
+fn long_names_and_huge_counts_stay_inside_the_overlay() {
+    let mut config = wiring_config();
+    config["overlayWidth"] = json!(200);
+    config["serviceDeskName"] = json!("Global Infrastructure and Workplace Technology Service Desk");
+    let mut f = fixture(config);
+    f.steps(2);
+    let long = "Customer escalations awaiting a second-line engineer in the regional office";
+    f.feed(snapshot(&[(long, 99_999), ("Q", 123_456)], &[]));
+    f.steps(2);
+    let label = format!("{long} 99999");
+    assert!(f.has_text(&label), "the full name stays readable to screen readers");
+    assert!(f.has_text("Q 123456"), "the exact count stays readable to screen readers");
+    assert_eq!(crate::view::count_text(123_456), "99,999+");
+    let title = f.harness.get_by_label("Open service desk in Jira").rect();
+    let gear = f.harness.get_by_label("Settings").rect();
+    assert!(title.right() <= gear.left() + 4.0, "a long desk name is cut before the gear: {title:?} {gear:?}");
+}
