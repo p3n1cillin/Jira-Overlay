@@ -8,7 +8,7 @@ use crate::{hotkey, stats, theme, util};
 /// Settings this build added after `jo_core::config::OVERLAY_KEYS` was
 /// fixed. The shared save treats unknown keys as another tool's and keeps
 /// the copy on disk, so `Shared::save` writes these explicitly.
-pub const EXTRA_KEYS: [&str; 4] = ["slaAtRiskMinutes", "slaAtRiskToast", "hotkey", "theme"];
+pub const EXTRA_KEYS: [&str; 5] = ["slaAtRiskMinutes", "slaAtRiskToast", "hotkey", "theme", "compactRows"];
 
 /// At-risk warning choices (minutes left; 0 = off).
 pub const AT_RISK_CHOICES: [(i64, &str); 4] = [(0, "Off"), (15, "15 min"), (30, "30 min"), (60, "1 hour")];
@@ -39,11 +39,14 @@ pub struct SettingsForm {
     pub at_risk_toast: bool,
     pub hotkey: String,
     pub theme: String,
+    /// Tighter queue rows for long lists (`compactRows`).
+    pub compact_rows: bool,
     was_width: i64,
     was_at_risk_minutes: i64,
     was_at_risk_toast: bool,
     was_hotkey: String,
     was_theme: String,
+    was_compact_rows: bool,
     was_sla_enabled: bool,
     was_sla_field: String,
     previous_hidden: Vec<String>,
@@ -86,11 +89,13 @@ impl SettingsForm {
             at_risk_toast: config::truthy(cfg, "slaAtRiskToast", true),
             hotkey: hotkey::configured(cfg),
             theme: theme::theme_choice(cfg).to_owned(),
+            compact_rows: config::is_true(cfg, "compactRows"),
             was_width: util::cfg_int(cfg, "overlayWidth", 260),
             was_at_risk_minutes: stats::at_risk_minutes(cfg),
             was_at_risk_toast: config::truthy(cfg, "slaAtRiskToast", true),
             was_hotkey: hotkey::configured(cfg),
             was_theme: theme::theme_choice(cfg).to_owned(),
+            was_compact_rows: config::is_true(cfg, "compactRows"),
             was_sla_enabled: config::truthy(cfg, "slaEnabled", true),
             was_sla_field: config::get_str(cfg, "slaField", "").trim().to_owned(),
             previous_hidden: hidden,
@@ -200,6 +205,9 @@ impl SettingsForm {
         }
         if self.theme != self.was_theme {
             cfg.insert("theme".into(), json!(self.theme));
+        }
+        if self.compact_rows != self.was_compact_rows {
+            cfg.insert("compactRows".into(), Value::Bool(self.compact_rows));
         }
         self.sla_enabled != self.was_sla_enabled
             || self.sla_field.trim() != self.was_sla_field

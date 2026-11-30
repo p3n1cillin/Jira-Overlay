@@ -1,44 +1,86 @@
-//! The tray badge: a 128×128 circle in Jira blue (alert red) with the count
-//! in white Arial Bold, "99+" past 99.
+//! The tray badge: a disc in Jira blue (alert red) with the count in white,
+//! rendered at the exact small-icon size the taskbar uses (16 px at 100%,
+//! 20 at 125%, 24 at 150%, 32 at 200%) so Windows never rescales it. Digits
+//! use Bahnschrift Bold (condensed for two digits, Segoe UI Bold / Arial
+//! Bold if it is missing), sized to fill the disc with their cap height on
+//! whole pixels; a thin dark rim keeps the disc readable on a light taskbar.
 
 use std::sync::OnceLock;
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontRef, OutlinedGlyph, PxScale, ScaleFont, VariableFont, point};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
+/// The large rendering (tests and any caller without a DPI).
 pub const SIZE: u32 = 128;
 pub const BLUE: [u8; 3] = [0, 82, 204];
-pub const ALERT_RED: [u8; 3] = [220, 80, 60];
+/// A brighter red than the original (220, 80, 60): it reads as "alert" at
+/// 16 px against both taskbar colours, and white digits on it stay > 4:1.
+pub const ALERT_RED: [u8; 3] = [214, 38, 38];
 
-/// What the badge says.
+/// What the badge says (the full text; small sizes draw "99" and a plus).
 pub fn badge_text(count: u64) -> String {
     if count < 100 { count.to_string() } else { "99+".to_owned() }
 }
 
-fn font() -> Option<&'static FontRef<'static>> {
-    static FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
-    FONT.get_or_init(|| {
-        ["arialbd.ttf", "arial.ttf", "calibrib.ttf"]
-            .iter()
-            .find_map(|name| crate::theme::system_font(&[name]).and_then(|bytes| FontRef::try_from_slice(bytes).ok()))
+/// The small-icon size (px) for a display at `dpi`, as Windows computes it
+/// when the system metric can't be read.
+pub fn size_for_dpi(dpi: u32) -> u32 {
+    (16 * dpi.max(96)).div_ceil(96).clamp(16, 64)
+}
+
+/// Bahnschrift (variable: weight and width set per badge), else a static bold.
+fn font_bytes() -> Option<(&'static [u8], bool)> {
+    static FONT: OnceLock<Option<(&'static [u8], bool)>> = OnceLock::new();
+    *FONT.get_or_init(|| {
+        if let Some(b) = crate::theme::system_font(&["bahnschrift.ttf"]).filter(|b| FontRef::try_from_slice(b).is_ok())
+        {
+            return Some((b, true));
+        }
+        ["segoeuib.ttf", "arialbd.ttf", "arial.ttf"].iter().find_map(|name| {
+            crate::theme::system_font(&[name]).filter(|b| FontRef::try_from_slice(b).is_ok()).map(|b| (b, false))
+        })
     })
-    .as_ref()
 }
 
 /// The badge as straight (non-premultiplied) RGBA, `SIZE`×`SIZE`.
 pub fn render(count: u64, alert: bool) -> Vec<u8> {
-    let mut pixmap = Pixmap::new(SIZE, SIZE).expect("non-zero size");
+    render_at(count, alert, SIZE)
+}
+
+/// The badge as straight RGBA, `size`×`size` pixels.
+pub fn render_at(count: u64, alert: bool, size: u32) -> Vec<u8> {
+    let size = size.max(8);
+    let mut pixmap = Pixmap::new(size, size).expect("non-zero size");
+    let s = size as f32;
+    let rim = (s / 16.0).max(1.0);
     let [r, g, b] = if alert { ALERT_RED } else { BLUE };
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(r, g, b, 255);
-    paint.anti_alias = true;
-    if let Some(circle) = PathBuilder::from_oval(
-        tiny_skia::Rect::from_ltrb(2.0, 2.0, SIZE as f32 - 2.0, SIZE as f32 - 2.0).expect("rect"),
-    ) {
-        pixmap.fill_path(&circle, &paint, FillRule::Winding, Transform::identity(), None);
+    let mut paint = Paint { anti_alias: true, ..Default::default() };
+    let disc =
+        |inset: f32| tiny_skia::Rect::from_ltrb(inset, inset, s - inset, s - inset).and_then(PathBuilder::from_oval);
+    // A dark rim (half-transparent), then the coloured disc inside it.
+    paint.set_color_rgba8(0, 0, 0, 120);
+    if let Some(outer) = disc(0.0) {
+        pixmap.fill_path(&outer, &paint, FillRule::Winding, Transform::identity(), None);
     }
-    if let Some(font) = font() {
-        draw_text(&mut pixmap, font, &badge_text(count));
+    paint.set_color_rgba8(r, g, b, 255);
+    if let Some(inner) = disc(rim * 0.75) {
+        pixmap.fill_path(&inner, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    if let Some((bytes, variable)) = font_bytes()
+        && let Ok(mut font) = FontRef::try_from_slice(bytes)
+    {
+        let small = size < 24;
+        let text = if count >= 100 && small { "99".to_owned() } else { badge_text(count) };
+        if variable {
+            font.set_variation(b"wght", 700.0);
+            font.set_variation(b"wdth", if text.len() >= 2 { 75.0 } else { 100.0 });
+        }
+        let more = count >= 100 && small;
+        let arm = (s / 16.0).round().max(1.0);
+        let ink = draw_text(&mut pixmap, &font, &text, rim, if more { arm * 2.0 + 1.0 } else { 0.0 });
+        if more {
+            plus(&mut pixmap, ink, arm);
+        }
     }
     pixmap
         .pixels()
@@ -50,11 +92,8 @@ pub fn render(count: u64, alert: bool) -> Vec<u8> {
         .collect()
 }
 
-/// White text centred on its ink bounds, 64 px to the em like PIL's
-/// `truetype(size=64)`.
-fn draw_text(pixmap: &mut Pixmap, font: &FontRef<'_>, text: &str) {
-    let em = font.units_per_em().unwrap_or(2048.0);
-    let scale = PxScale::from(64.0 * font.height_unscaled() / em);
+/// Lay `text` out at `scale` and return its outlines and ink bounds.
+fn layout(font: &FontRef<'_>, text: &str, scale: PxScale) -> (Vec<OutlinedGlyph>, ab_glyph::Rect) {
     let scaled = font.as_scaled(scale);
     let mut caret = 0.0_f32;
     let mut previous = None;
@@ -71,27 +110,52 @@ fn draw_text(pixmap: &mut Pixmap, font: &FontRef<'_>, text: &str) {
             outlines.push(outlined);
         }
     }
-    let Some(first) = outlines.first() else { return };
-    let mut bounds = first.px_bounds();
-    for o in &outlines[1..] {
+    let mut bounds = ab_glyph::Rect::default();
+    for (i, o) in outlines.iter().enumerate() {
         let b = o.px_bounds();
-        bounds.min.x = bounds.min.x.min(b.min.x);
-        bounds.min.y = bounds.min.y.min(b.min.y);
-        bounds.max.x = bounds.max.x.max(b.max.x);
-        bounds.max.y = bounds.max.y.max(b.max.y);
+        if i == 0 {
+            bounds = b;
+        } else {
+            bounds.min.x = bounds.min.x.min(b.min.x);
+            bounds.min.y = bounds.min.y.min(b.min.y);
+            bounds.max.x = bounds.max.x.max(b.max.x);
+            bounds.max.y = bounds.max.y.max(b.max.y);
+        }
     }
-    let size = SIZE as i32;
-    let (tw, th) = ((bounds.max.x - bounds.min.x) as i32, (bounds.max.y - bounds.min.y) as i32);
-    let dx = (size - tw).div_euclid(2) - bounds.min.x as i32;
-    let dy = (size - th).div_euclid(2) - bounds.min.y as i32;
-    let width = SIZE as usize;
+    (outlines, bounds)
+}
+
+/// White digits filling the disc: as tall as fits (cap height on a whole
+/// number of pixels, ~60% of the icon) and no wider than the disc's chord,
+/// centred on whole pixels. Returns the ink rectangle `(x0, y0, x1, y1)`.
+/// `reserve` keeps that many pixels free to the right of the digits.
+fn draw_text(pixmap: &mut Pixmap, font: &FontRef<'_>, text: &str, rim: f32, reserve: f32) -> (f32, f32, f32, f32) {
+    let size = pixmap.width() as f32;
+    // Measure at a reference scale, then scale to the box.
+    let reference = PxScale::from(100.0);
+    let (_, ink) = layout(font, text, reference);
+    let (iw, ih) = ((ink.max.x - ink.min.x).max(1.0), (ink.max.y - ink.min.y).max(1.0));
+    let inner = size - 2.0 * rim;
+    let max_h = (inner * if text.len() >= 3 { 0.46 } else { 0.70 }).round().max(5.0);
+    let max_w = inner * if text.len() >= 3 { 0.86 } else { 0.84 } - reserve;
+    let mut k = (max_h / ih).min(max_w / iw);
+    // A whole-pixel cap height keeps horizontal stems and the top crisp.
+    let cap = (ih * k).floor().max(5.0);
+    k = cap / ih;
+    let scale = PxScale::from(100.0 * k);
+    let (outlines, bounds) = layout(font, text, scale);
+    let (tw, th) = (bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y);
+    let dx = ((size - tw - reserve) / 2.0).round() - bounds.min.x;
+    let dy = ((size - th) / 2.0).round() - bounds.min.y;
+    let width = pixmap.width() as usize;
+    let side = pixmap.width() as i32;
     let data = pixmap.data_mut();
     for o in &outlines {
         let b = o.px_bounds();
         o.draw(|x, y, coverage| {
-            let px = b.min.x as i32 + x as i32 + dx;
-            let py = b.min.y as i32 + y as i32 + dy;
-            if !(0..size).contains(&px) || !(0..size).contains(&py) {
+            let px = (b.min.x + dx) as i32 + x as i32;
+            let py = (b.min.y + dy) as i32 + y as i32;
+            if !(0..side).contains(&px) || !(0..side).contains(&py) {
                 return;
             }
             let i = (py as usize * width + px as usize) * 4;
@@ -102,11 +166,35 @@ fn draw_text(pixmap: &mut Pixmap, font: &FontRef<'_>, text: &str) {
             }
         });
     }
+    (bounds.min.x + dx, bounds.min.y + dy, bounds.max.x + dx, bounds.max.y + dy)
+}
+
+/// A small white "+" beside the digits' top (more than 99, at sizes too
+/// small for "99+" to be legible).
+fn plus(pixmap: &mut Pixmap, ink: (f32, f32, f32, f32), arm: f32) {
+    let size = pixmap.width() as f32;
+    let cx = (ink.2 + 1.0 + arm).round();
+    let cy = (ink.1 + arm).round();
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(255, 255, 255, 255);
+    let thick = (size / 16.0).round().max(1.0);
+    let bar = |x: f32, y: f32, w: f32, h: f32| tiny_skia::Rect::from_xywh(x, y, w, h);
+    for r in [bar(cx - arm, cy - thick / 2.0, arm * 2.0, thick), bar(cx - thick / 2.0, cy - arm, thick, arm * 2.0)]
+        .into_iter()
+        .flatten()
+    {
+        pixmap.fill_rect(r, &paint, Transform::identity(), None);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn px(rgba: &[u8], size: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * size + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    }
 
     #[test]
     fn badge_renders_for_any_count() {
@@ -120,16 +208,63 @@ mod tests {
 
     #[test]
     fn colours_and_text() {
-        let px = |rgba: &[u8], x: u32, y: u32| {
-            let i = ((y * SIZE + x) * 4) as usize;
-            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
-        };
         let blue = render(0, false);
-        assert_eq!(px(&blue, 0, 0)[3], 0, "transparent outside the circle");
-        assert_eq!(px(&blue, 20, 64), [0, 82, 204, 255]);
+        assert_eq!(px(&blue, SIZE, 0, 0)[3], 0, "transparent outside the circle");
+        assert_eq!(px(&blue, SIZE, 20, 64), [0, 82, 204, 255]);
         let red = render(5, true);
-        assert_eq!(px(&red, 20, 64), [220, 80, 60, 255]);
+        assert_eq!(px(&red, SIZE, 20, 64), [214, 38, 38, 255]);
         let white = red.chunks(4).filter(|p| p[0] > 250 && p[1] > 250 && p[2] > 250).count();
         assert!(white > 100, "the count is drawn in white ({white} px)");
+    }
+
+    #[test]
+    fn tray_sizes_follow_the_display_scale() {
+        assert_eq!([96, 120, 144, 192].map(size_for_dpi), [16, 20, 24, 32]);
+        assert_eq!(size_for_dpi(0), 16, "an unreadable DPI is 100%");
+        for size in [16, 20, 24, 32] {
+            for count in [0, 7, 42, 100, 99_999] {
+                assert_eq!(render_at(count, count > 50, size).len(), (size * size * 4) as usize);
+            }
+        }
+    }
+
+    /// White-ish pixels' bounding box `(x0, y0, x1, y1)`.
+    fn ink(rgba: &[u8], size: u32) -> (u32, u32, u32, u32) {
+        let (mut x0, mut y0, mut x1, mut y1) = (size, size, 0, 0);
+        for y in 0..size {
+            for x in 0..size {
+                let [r, g, b, _] = px(rgba, size, x, y);
+                if r > 200 && g > 200 && b > 200 {
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                }
+            }
+        }
+        (x0, y0, x1, y1)
+    }
+
+    #[test]
+    fn small_counts_fill_the_icon_and_stay_centred() {
+        for size in [16, 20, 24, 32] {
+            for count in [3, 8, 47] {
+                let (x0, y0, x1, y1) = ink(&render_at(count, false, size), size);
+                let (w, h) = (x1 + 1 - x0, y1 + 1 - y0);
+                assert!(h * 2 >= size, "{count} at {size}px is at least half the icon tall ({h})");
+                assert!(w * 4 >= size, "{count} at {size}px is wide enough to read ({w})");
+                // Centred within a pixel either way.
+                let (left, right) = (x0, size - 1 - x1);
+                let (top, bottom) = (y0, size - 1 - y1);
+                assert!(left.abs_diff(right) <= 2 && top.abs_diff(bottom) <= 2, "{count} at {size}px");
+            }
+        }
+        // More than 99 at 16 px: "99" plus a corner "+", still inside the disc.
+        let (x0, _, x1, _) = ink(&render_at(250, true, 16), 16);
+        assert!(x0 >= 1 && x1 <= 14);
+    }
+
+    #[test]
+    fn the_rim_reads_on_a_light_taskbar() {
+        let rgba = render_at(5, false, 16);
+        let edge = px(&rgba, 16, 0, 8);
+        assert!(edge[3] > 60 && edge[2] < 120, "a dark, visible rim at the edge: {edge:?}");
     }
 }

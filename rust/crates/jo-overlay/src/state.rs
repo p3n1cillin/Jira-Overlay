@@ -30,6 +30,10 @@ pub const FLASH: Duration = Duration::from_millis(14 * 28);
 pub const ALERT_PULSE: Duration = Duration::from_millis(2400);
 /// The "at risk" label's attention pulse when it first appears.
 pub const RISK_PULSE: Duration = Duration::from_millis(1800);
+/// The "Live" dot's one-shot pulse after a poll that changed something
+/// (or, at most once a minute, any good poll), only while shown.
+pub const LIVE_PULSE: Duration = Duration::from_millis(900);
+pub const LIVE_HEARTBEAT: Duration = Duration::from_secs(60);
 pub const RELATIVE_TIME_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +76,9 @@ pub struct OverlayState {
     pub done_text: String,
     /// `"✓  5 done"`: the same figure when the row also carries at-risk.
     pub done_short: String,
+    /// Completed count and its day ("today", or "Fri" at weekends) once a
+    /// poll has landed.
+    pub done: Option<(u64, String)>,
     pub sla: Option<(String, Tone)>,
     /// `"5d 94% · 20d 95%"` beside today's SLA %, once fetched.
     pub sla_trend: Option<String>,
@@ -117,6 +124,10 @@ pub struct OverlayState {
     pub at_risk_since: Option<Instant>,
     /// Local time of the last good poll (the "Live" stamp).
     live_at: Option<DateTime<Local>>,
+    /// When the "Live" dot last pulsed.
+    pub live_pulse: Option<Instant>,
+    /// Times the overlay has been shown (each show re-staggers the rows in).
+    pub shows: u64,
 }
 
 impl OverlayState {
@@ -130,6 +141,7 @@ impl OverlayState {
             status: ("Connecting…".into(), Tone::Dim),
             done_text: "✓  Completed today — —".into(),
             done_short: "✓  — done".into(),
+            done: None,
             sla: None,
             sla_trend: None,
             at_risk: None,
@@ -160,6 +172,8 @@ impl OverlayState {
             pulses: HashMap::new(),
             at_risk_since: None,
             live_at: None,
+            live_pulse: None,
+            shows: 0,
         }
     }
 
@@ -214,6 +228,7 @@ impl OverlayState {
 
         let alert_qs: HashSet<String> = util::alert_queues(&cfg).into_iter().collect();
         let mut rows = Vec::with_capacity(self.snap.queues.len());
+        let mut changed = false;
         for q in &self.snap.queues {
             let is_alert = alert_qs.contains(&q.name);
             // Alert queues use the live reconciled count: JSM's cached
@@ -227,6 +242,7 @@ impl OverlayState {
                 && prev != count
                 && self.motion
             {
+                changed = true;
                 self.flashes.insert(q.name.clone(), now);
                 if is_alert && count > prev {
                     self.pulses.insert(q.name.clone(), now);
@@ -279,16 +295,12 @@ impl OverlayState {
         self.done_text = format!("✓  Completed {day} — {}", self.snap.completed_today);
         let suffix = if day == "today" { String::new() } else { format!(" {day}") };
         self.done_short = format!("✓  {} done{suffix}", self.snap.completed_today);
-        self.sla = self.snap.sla_compliance.map(|pct| {
-            let tone = if pct >= 95 {
-                Tone::Ok
-            } else if pct >= 80 {
-                Tone::Warn
-            } else {
-                Tone::Alert
-            };
-            (format!("SLA {pct}%"), tone)
-        });
+        self.done = Some((self.snap.completed_today, day.to_string()));
+        let due = self.live_pulse.is_none_or(|at| now.saturating_duration_since(at) >= LIVE_HEARTBEAT);
+        if self.motion && self.visible && (changed || due) {
+            self.live_pulse = Some(now);
+        }
+        self.sla = self.snap.sla_compliance.map(|pct| (format!("SLA {pct}%"), sla_tone(pct)));
         self.sla_trend = self.sla.as_ref().and(self.snap.sla_trend.as_ref()).map(stats::trend_text);
         self.at_risk_update(&cfg, notify && !snoozed, now, platform);
 
@@ -431,7 +443,9 @@ impl OverlayState {
                     self.mapped = false;
                 }
             } else {
-                self.alpha = (f.start + (f.target - f.start) * placement::ease_out(t)).clamp(0.0, 1.0);
+                // Shows land with an expo ease-out; hides glide off evenly.
+                let eased = if f.target > f.start { placement::ease_out_expo(t) } else { placement::ease_in_out(t) };
+                self.alpha = (f.start + (f.target - f.start) * eased).clamp(0.0, 1.0);
             }
         }
         self.flashes.retain(|_, began| now.saturating_duration_since(*began) < FLASH);
@@ -439,7 +453,12 @@ impl OverlayState {
         if self.at_risk_since.is_some_and(|t| now.saturating_duration_since(t) >= RISK_PULSE) {
             self.at_risk_since = None;
         }
-        self.fade.is_some() || !self.flashes.is_empty() || !self.pulses.is_empty() || self.at_risk_since.is_some()
+        let pulsing = self.live_pulse.is_some_and(|t| now.saturating_duration_since(t) < LIVE_PULSE);
+        self.fade.is_some()
+            || !self.flashes.is_empty()
+            || !self.pulses.is_empty()
+            || self.at_risk_since.is_some()
+            || pulsing
     }
 
     /// A row's flash progress (0 = just changed, 1 = settled back).
@@ -460,6 +479,13 @@ impl OverlayState {
         Some((now.saturating_duration_since(began).as_secs_f32() / RISK_PULSE.as_secs_f32()).min(1.0))
     }
 
+    /// The "Live" dot's pulse progress (0..1) just after a poll.
+    pub fn live_pulse_t(&self, now: Instant) -> Option<f32> {
+        let began = self.live_pulse?;
+        let t = now.saturating_duration_since(began).as_secs_f32() / LIVE_PULSE.as_secs_f32();
+        (t < 1.0).then_some(t)
+    }
+
     /// The configured alpha (clamped: never an invisible window).
     pub fn target_alpha(&self) -> f32 {
         util::overlay_alpha(&self.config())
@@ -473,6 +499,9 @@ impl OverlayState {
         }
         if self.visible && self.fade.is_none() {
             return;
+        }
+        if !self.visible {
+            self.shows += 1;
         }
         self.visible = true;
         self.mapped = true;
@@ -555,6 +584,17 @@ impl OverlayState {
             let rel = if secs < 3600 { format!("{}m", secs / 60) } else { format!("{}h", secs / 3600) };
             self.status = (format!("Updated {rel} ago"), Tone::Warn);
         }
+    }
+}
+
+/// An SLA percentage's colour: 95+ good, 80+ a warning, else an alert.
+pub fn sla_tone(pct: i64) -> Tone {
+    if pct >= 95 {
+        Tone::Ok
+    } else if pct >= 80 {
+        Tone::Warn
+    } else {
+        Tone::Alert
     }
 }
 

@@ -1,7 +1,14 @@
-//! Design tokens, typography and icon glyphs.
+//! Design tokens, typography, motion curves and icon names.
+//!
+//! Type: Bahnschrift (Windows' DIN-style variable face) for the display
+//! roles (the title, figures and section heads) and Segoe UI Variable Text
+//! for body copy, both selected through their variation axes and
+//! memory-mapped from the Windows font folder, falling back to Segoe UI
+//! (and egui's bundled fonts) when a file is missing.
 
 use std::sync::Arc;
 
+use eframe::egui::epaint::text::{FontTweak, VariationCoords};
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId};
 
 /// Colour roles. The dark palette is a deep, low-chroma base that lets one
@@ -18,7 +25,10 @@ pub mod c {
     /// Every colour role the overlay paints with.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Palette {
+        /// The overlay's base (the bottom of its vertical gradient).
         pub bg: Color32,
+        /// The top of the background gradient.
+        pub bg_top: Color32,
         pub bg_dark: Color32,
         pub border: Color32,
         pub divider: Color32,
@@ -49,12 +59,22 @@ pub mod c {
         pub done_hover: Color32,
         /// Drop shadow under popups and menus (premultiplied).
         pub shadow: Color32,
+        /// The lit top of the hairline border (the gradient's start).
+        pub border_hi: Color32,
+        /// The soft inner highlight along a surface's top edge (premultiplied).
+        pub sheen: Color32,
+        /// Accent glow behind the header dot and fresh counts (premultiplied).
+        pub glow: Color32,
+        /// Skeleton placeholder bars and the shimmer sweeping across them.
+        pub skeleton: Color32,
+        pub shimmer: Color32,
         /// Text on the accent fill (both palettes).
         pub white: Color32,
     }
 
     pub const DARK: Palette = Palette {
-        bg: rgb(0x11151d),
+        bg: rgb(0x10141c),
+        bg_top: rgb(0x172030),
         bg_dark: rgb(0x0c0f15),
         border: rgb(0x2a3441),
         divider: rgb(0x1f2731),
@@ -78,13 +98,19 @@ pub mod c {
         flash: rgb(0x28405e),
         done_hover: rgb(0x16281f),
         shadow: Color32::from_rgba_premultiplied(0, 0, 0, 120),
+        border_hi: rgb(0x3d4b60),
+        sheen: Color32::from_rgba_premultiplied(20, 24, 30, 22),
+        glow: Color32::from_rgba_premultiplied(24, 50, 84, 84),
+        skeleton: rgb(0x1f2835),
+        shimmer: rgb(0x2c3849),
         white: Color32::WHITE,
     };
 
     /// The same roles on a light base; status colours are darkened so they
     /// keep 4.5:1 against the light background.
     pub const LIGHT: Palette = Palette {
-        bg: rgb(0xf7f8fa),
+        bg: rgb(0xf3f5f8),
+        bg_top: rgb(0xfdfdfe),
         bg_dark: rgb(0xeef1f5),
         border: rgb(0xc5cdd8),
         divider: rgb(0xdde3ea),
@@ -108,6 +134,11 @@ pub mod c {
         flash: rgb(0xcde0fa),
         done_hover: rgb(0xe0f2e9),
         shadow: Color32::from_rgba_premultiplied(4, 6, 10, 46),
+        border_hi: rgb(0xdde3eb),
+        sheen: Color32::from_rgba_premultiplied(230, 230, 230, 230),
+        glow: Color32::from_rgba_premultiplied(10, 40, 84, 60),
+        skeleton: rgb(0xe3e8ef),
+        shimmer: rgb(0xf6f8fa),
         white: Color32::WHITE,
     };
 
@@ -141,6 +172,24 @@ pub mod c {
 
     pub fn bg() -> Color32 {
         palette().bg
+    }
+    pub fn bg_top() -> Color32 {
+        palette().bg_top
+    }
+    pub fn border_hi() -> Color32 {
+        palette().border_hi
+    }
+    pub fn sheen() -> Color32 {
+        palette().sheen
+    }
+    pub fn glow() -> Color32 {
+        palette().glow
+    }
+    pub fn skeleton() -> Color32 {
+        palette().skeleton
+    }
+    pub fn shimmer() -> Color32 {
+        palette().shimmer
     }
     pub fn bg_dark() -> Color32 {
         palette().bg_dark
@@ -244,6 +293,62 @@ pub fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+/// Exponential ease-out: a quick, decisive move that settles softly.
+pub fn ease_out_expo(t: f32) -> f32 {
+    crate::placement::ease_out_expo(t)
+}
+
+/// A critically damped spring released at 0 and settling on 1 over `0..1`:
+/// no overshoot, no wobble, and it lands exactly on 1.
+pub fn spring(t: f32) -> f32 {
+    const W: f32 = 7.5;
+    let t = t.clamp(0.0, 1.0);
+    let at = |t: f32| 1.0 - (1.0 + W * t) * (-W * t).exp();
+    at(t) / at(1.0)
+}
+
+/// A change of `value`: the value it changed from and the eased progress
+/// (`0..=1`) of a `duration`-second transition. The first value seen is
+/// already settled, unless `initial` gives one to animate from. Requests
+/// repaints only while running, so it stops by itself; with motion off it
+/// is always settled.
+pub fn transition<T>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    value: T,
+    initial: Option<T>,
+    duration: f32,
+    ease: fn(f32) -> f32,
+) -> (T, f32)
+where
+    T: Clone + PartialEq + Send + Sync + 'static,
+{
+    #[derive(Clone)]
+    struct Change<T> {
+        from: T,
+        to: T,
+        at: f64,
+    }
+    let now = ctx.input(|i| i.time);
+    let duration = secs(duration);
+    let previous = ctx.data(|d| d.get_temp::<Change<T>>(id));
+    let change = match previous {
+        Some(c) if c.to == value => c,
+        Some(c) => Change { from: c.to, to: value, at: now },
+        None => match initial {
+            Some(from) => Change { from, to: value, at: now },
+            None => Change { from: value.clone(), to: value, at: f64::NEG_INFINITY },
+        },
+    };
+    let t = if duration <= 0.0 { 1.0 } else { ((now - change.at) as f32 / duration).clamp(0.0, 1.0) };
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    let from = change.from.clone();
+    ctx.data_mut(|d| d.insert_temp(id, change));
+    (from, ease(t))
+}
+
 /// A soft attention pulse over `0..1`: `cycles` swells that fade out and
 /// end at rest.
 pub fn pulse(t: f32, cycles: f32) -> f32 {
@@ -260,20 +365,28 @@ pub fn alpha(color: Color32, alpha: f32) -> Color32 {
 }
 
 /// One radius family: chips, buttons and fields, popups and menus.
-pub const R_CHIP: u8 = 4;
-pub const R_BUTTON: u8 = 5;
-pub const R_POPUP: u8 = 7;
+pub const R_CHIP: u8 = 5;
+pub const R_BUTTON: u8 = 6;
+pub const R_POPUP: u8 = 8;
 
 pub fn regular(size: f32) -> FontId {
     FontId::new(pt(size), FontFamily::Proportional)
 }
 
+/// Body semibold (Segoe UI Variable at weight 600, else Segoe UI Semibold).
 pub fn bold(size: f32) -> FontId {
     FontId::new(pt(size), FontFamily::Name("bold".into()))
 }
 
-pub fn icon_font(size: f32) -> FontId {
-    FontId::new(pt(size), FontFamily::Name("icons".into()))
+/// Display figures and labels: Bahnschrift SemiBold.
+pub fn display(size: f32) -> FontId {
+    FontId::new(pt(size), FontFamily::Name("display".into()))
+}
+
+/// Tight display caps (the title, section heads): Bahnschrift Bold
+/// SemiCondensed.
+pub fn display_cond(size: f32) -> FontId {
+    FontId::new(pt(size), FontFamily::Name("display-cond".into()))
 }
 
 /// Letter-space a short label with thin spaces (Python `_track`).
@@ -356,48 +469,71 @@ fn map_read_only(path: &std::path::Path) -> Option<&'static [u8]> {
     }
 }
 
-/// Install Segoe UI (regular/bold), Segoe UI Symbol and the Windows icon
-/// font, keeping egui's bundled fonts as fallbacks. Returns whether an icon
-/// font was found.
-pub fn install_fonts(ctx: &egui::Context) -> bool {
-    let mut fonts = FontDefinitions::default();
-    let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let mut add = |name: &str, files: &[&str]| -> bool {
-        match system_font(files) {
-            Some(bytes) => {
-                fonts.font_data.insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
-                true
+/// One face of a (possibly variable) system font: its files in order of
+/// preference and the variation axes it is drawn at.
+pub struct Face {
+    pub name: &'static str,
+    pub files: &'static [&'static str],
+    pub axes: &'static [(&'static [u8; 4], f32)],
+}
+
+/// Body: Segoe UI Variable Text (optical size for small text), else Segoe UI.
+pub const BODY: Face = Face { name: "body", files: &["SegUIVar.ttf"], axes: &[(b"wght", 400.0), (b"opsz", 10.5)] };
+const BODY_STATIC: Face = Face { name: "body-static", files: &["segoeui.ttf"], axes: &[] };
+const SEMIBOLD: Face = Face { name: "semibold", files: &["SegUIVar.ttf"], axes: &[(b"wght", 600.0), (b"opsz", 10.5)] };
+const SEMIBOLD_STATIC: Face = Face { name: "semibold-static", files: &["seguisb.ttf", "segoeuib.ttf"], axes: &[] };
+/// Display: Bahnschrift SemiBold, and Bold SemiCondensed for caps.
+pub const DISPLAY: Face =
+    Face { name: "display", files: &["bahnschrift.ttf"], axes: &[(b"wght", 600.0), (b"wdth", 100.0)] };
+const DISPLAY_COND: Face =
+    Face { name: "display-cond", files: &["bahnschrift.ttf"], axes: &[(b"wght", 700.0), (b"wdth", 87.5)] };
+const SYMBOL: Face = Face { name: "symbol", files: &["seguisym.ttf"], axes: &[] };
+const ICONS: Face = Face { name: "icons", files: &["SegoeIcons.ttf", "segmdl2.ttf"], axes: &[] };
+
+/// The font families: each is its preferred faces, then Segoe UI, Segoe UI
+/// Symbol and egui's bundled fonts, so a missing file only changes the look.
+fn families(found: &dyn Fn(&Face) -> bool, defaults: &[String]) -> Vec<(FontFamily, Vec<String>)> {
+    let pick = |faces: &[&Face]| -> Vec<String> {
+        let mut list: Vec<String> = faces.iter().filter(|f| found(f)).map(|f| f.name.to_owned()).collect();
+        for fallback in [&BODY_STATIC, &SYMBOL] {
+            if found(fallback) && !list.iter().any(|n| n == fallback.name) {
+                list.push(fallback.name.to_owned());
             }
-            None => false,
-        }
-    };
-    let regular = add("segoe", &["segoeui.ttf"]);
-    let bold = add("segoe-bold", &["segoeuib.ttf", "segoeuisb.ttf"]);
-    let symbol = add("segoe-symbol", &["seguisym.ttf"]);
-    let icons = add("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
-    let chain = |first: Option<&str>| {
-        let mut list: Vec<String> = first.map(str::to_owned).into_iter().collect();
-        if symbol {
-            list.push("segoe-symbol".into());
         }
         list.extend(defaults.iter().cloned());
         list
     };
-    let body = chain(regular.then_some("segoe"));
-    let heavy = chain(if bold {
-        Some("segoe-bold")
-    } else if regular {
-        Some("segoe")
-    } else {
-        None
-    });
-    let mut icon_chain: Vec<String> = icons.then(|| "icons".to_owned()).into_iter().collect();
-    icon_chain.extend(body.iter().cloned());
-    fonts.families.insert(FontFamily::Proportional, body);
-    fonts.families.insert(FontFamily::Name("bold".into()), heavy);
-    fonts.families.insert(FontFamily::Name("icons".into()), icon_chain);
+    let body = pick(&[&BODY]);
+    let mut icons: Vec<String> = found(&ICONS).then(|| ICONS.name.to_owned()).into_iter().collect();
+    icons.extend(body.iter().cloned());
+    vec![
+        (FontFamily::Proportional, body),
+        (FontFamily::Name("bold".into()), pick(&[&SEMIBOLD, &SEMIBOLD_STATIC])),
+        (FontFamily::Name("display".into()), pick(&[&DISPLAY, &SEMIBOLD, &SEMIBOLD_STATIC])),
+        (FontFamily::Name("display-cond".into()), pick(&[&DISPLAY_COND, &DISPLAY, &SEMIBOLD, &SEMIBOLD_STATIC])),
+        (FontFamily::Name("icons".into()), icons),
+    ]
+}
+
+/// Install the overlay's faces (see the module docs). Returns whether an
+/// icon font was found.
+pub fn install_fonts(ctx: &egui::Context) -> bool {
+    let mut fonts = FontDefinitions::default();
+    let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    for face in [&BODY, &BODY_STATIC, &SEMIBOLD, &SEMIBOLD_STATIC, &DISPLAY, &DISPLAY_COND, &SYMBOL, &ICONS] {
+        if let Some(bytes) = system_font(face.files) {
+            let coords = VariationCoords::new(face.axes.iter().map(|(tag, v)| (**tag, *v)));
+            let tweak = FontTweak { coords, ..FontTweak::default() };
+            fonts.font_data.insert(face.name.to_owned(), Arc::new(FontData::from_static(bytes).tweak(tweak)));
+        }
+    }
+    let loaded: Vec<String> = fonts.font_data.keys().cloned().collect();
+    let found = |face: &Face| loaded.iter().any(|n| n == face.name);
+    for (family, list) in families(&found, &defaults) {
+        fonts.families.insert(family, list);
+    }
     ctx.set_fonts(fonts);
-    icons
+    found(&ICONS)
 }
 
 /// Visuals matching the active palette, applied to every viewport.
@@ -410,7 +546,7 @@ pub fn install_style(ctx: &egui::Context) {
         v.window_stroke = egui::Stroke::new(1.0, c::border());
         v.window_corner_radius = egui::CornerRadius::same(R_POPUP);
         v.menu_corner_radius = egui::CornerRadius::same(R_POPUP);
-        let shadow = egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: c::shadow() };
+        let shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: c::shadow() };
         v.popup_shadow = shadow;
         v.window_shadow = shadow;
         v.extreme_bg_color = c::field();
@@ -454,7 +590,7 @@ pub fn install_style(ctx: &egui::Context) {
         style.spacing.button_padding = egui::vec2(8.0, 3.0);
         style.spacing.interact_size.y = 22.0;
         style.animation_time = secs(0.14);
-        style.interaction.tooltip_delay = 0.5;
+        style.interaction.tooltip_delay = 0.45;
         style.text_styles.insert(egui::TextStyle::Body, regular(9.0));
         style.text_styles.insert(egui::TextStyle::Button, regular(9.0));
         style.text_styles.insert(egui::TextStyle::Small, regular(8.0));
@@ -559,7 +695,90 @@ mod tests {
     }
 
     #[test]
+    fn the_glass_layers_keep_text_readable() {
+        for (name, p) in [("dark", c::DARK), ("light", c::LIGHT)] {
+            // The gradient's lit top carries the header and first rows.
+            assert!(contrast(p.fg_bright, p.bg_top) >= 7.0, "{name}: headline on the gradient top");
+            assert!(contrast(p.fg, p.bg_top) >= 4.5, "{name}: body on the gradient top");
+            assert!(contrast(p.fg_dim, p.bg_top) >= 4.5, "{name}: dim on the gradient top");
+            assert!(contrast(p.accent, p.bg_top) >= 4.5, "{name}: accent title on the gradient top");
+            for (role, colour) in [("ok", p.ok), ("warn", p.warn), ("alert", p.alert)] {
+                assert!(contrast(colour, p.bg_top) >= 4.5, "{name}: {role} on the gradient top");
+            }
+            // Count chips: their figures on their fills.
+            assert!(contrast(p.fg_bright, p.badge) >= 7.0, "{name}: counts on the chip");
+            assert!(contrast(p.fg_dim, p.badge) >= 3.0, "{name}: zero counts on the chip");
+            // Skeleton bars are visible but quiet on the popup surface.
+            let bar = contrast(p.skeleton, p.surface);
+            assert!((1.08..2.0).contains(&bar), "{name}: skeleton on the popup ({bar:.2})");
+        }
+    }
+
+    #[test]
+    fn every_family_falls_back_to_something() {
+        let defaults = vec!["egui-default".to_owned()];
+        // Nothing found at all: egui's own fonts everywhere.
+        for (_, list) in families(&|_| false, &defaults) {
+            assert_eq!(list, defaults);
+        }
+        // Only static Segoe UI (no Bahnschrift, no variable Segoe): it stands in.
+        let only_static = |f: &Face| f.name == "body-static";
+        for (family, list) in families(&only_static, &defaults) {
+            assert_eq!(list.first().map(String::as_str), Some("body-static"), "{family:?}");
+        }
+        // Everything present: the display faces lead their families.
+        let all = families(&|_| true, &defaults);
+        let lead = |name: &str| all.iter().find(|(f, _)| *f == FontFamily::Name(name.into())).unwrap().1[0].clone();
+        assert_eq!(lead("display"), "display");
+        assert_eq!(lead("display-cond"), "display-cond");
+        assert_eq!(lead("bold"), "semibold");
+    }
+
+    #[test]
+    fn bahnschrift_and_segoe_ui_variable_ship_with_windows() {
+        // Not required (fallbacks cover their absence), but expected here.
+        assert!(system_font(DISPLAY.files).is_some() || system_font(&["segoeui.ttf"]).is_some());
+    }
+
+    #[test]
+    fn transitions_settle_and_stop_by_themselves() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("t");
+        let at = |time: f64| {
+            let mut out = (0, 0.0);
+            let mut o = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                out = transition(ui.ctx(), id, if time < 1.0 { 3_u64 } else { 5 }, None, 0.4, ease_out);
+            });
+            o.textures_delta.clear();
+            out
+        };
+        assert_eq!(at(0.0), (3, 1.0), "the first value is already settled");
+        let (from, t) = at(1.0);
+        assert_eq!(from, 3, "a change animates from the old value");
+        assert!(t < 0.01, "{t}");
+        let (_, mid) = at(1.2);
+        assert!(mid > 0.3 && mid < 1.0, "{mid}");
+        assert_eq!(at(1.5).1, 1.0, "and lands");
+        c::set_motion(false);
+        let id2 = egui::Id::unique("t2");
+        let mut out = 0.0;
+        for value in [1_u64, 2] {
+            let mut o = ctx.run_ui(egui::RawInput { time: Some(9.0), ..Default::default() }, |ui| {
+                out = transition(ui.ctx(), id2, value, None, 0.4, ease_out).1;
+            });
+            o.textures_delta.clear();
+        }
+        assert_eq!(out, 1.0, "reduced motion: changes apply at once");
+        c::set_motion(true);
+    }
+
+    #[test]
     fn motion_helpers() {
+        assert_eq!(spring(0.0), 0.0);
+        assert!((spring(1.0) - 1.0).abs() < 1e-6, "the spring lands exactly");
+        let samples: Vec<f32> = (0..=20).map(|i| spring(i as f32 / 20.0)).collect();
+        assert!(samples.windows(2).all(|w| w[1] >= w[0]) && samples.iter().all(|v| *v <= 1.0), "no overshoot");
+        assert_eq!(ease_out_expo(1.0), 1.0);
         assert_eq!(pulse(0.0, 2.0), 0.0);
         assert_eq!(pulse(1.0, 2.0), 0.0, "a pulse ends at rest");
         assert!(pulse(0.25, 2.0) > 0.5, "and swells in between");

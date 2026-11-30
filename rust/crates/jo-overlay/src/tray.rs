@@ -24,14 +24,18 @@ pub enum Item {
 
 pub struct Tray {
     icon: TrayIcon,
+    /// The icon's pixel size (the taskbar's small-icon size) and what it shows.
+    size: u32,
+    shown: (u64, bool),
     menu: Menu,
     learner: MenuItem,
     learner_shown: bool,
     ids: Vec<(MenuId, Item)>,
 }
 
-fn image(count: u64, alert: bool) -> Option<Icon> {
-    Icon::from_rgba(tray_image::render(count, alert), tray_image::SIZE, tray_image::SIZE).ok()
+/// The badge rendered at exactly `size` pixels, so Windows never rescales it.
+fn image(count: u64, alert: bool, size: u32) -> Option<Icon> {
+    Icon::from_rgba(tray_image::render_at(count, alert, size), size, size).ok()
 }
 
 impl Tray {
@@ -51,11 +55,12 @@ impl Tray {
         menu.append(&check).ok()?;
         menu.append(&PredefinedMenuItem::separator()).ok()?;
         menu.append(&quit).ok()?;
+        let size = crate::platform::tray_icon_size();
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
             .with_tooltip("Jira Overlay")
-            .with_icon(image(0, false)?)
+            .with_icon(image(0, false, size)?)
             .build()
             .ok()?;
         let ids = vec![
@@ -89,7 +94,7 @@ impl Tray {
                 waker();
             }
         }));
-        Some(Self { icon, menu, learner, learner_shown, ids })
+        Some(Self { icon, size, shown: (0, false), menu, learner, learner_shown, ids })
     }
 
     pub fn item(&self, id: &MenuId) -> Option<Item> {
@@ -111,7 +116,18 @@ impl Tray {
 
     pub fn show_state(&mut self, state: &TrayState) {
         let (count, alert, _) = state;
-        let _ = self.icon.set_icon(image(*count, *alert));
+        self.shown = (*count, *alert);
+        self.size = crate::platform::tray_icon_size();
+        let _ = self.icon.set_icon(image(*count, *alert, self.size));
         let _ = self.icon.set_tooltip(Some(tray_tooltip(state)));
+    }
+
+    /// Re-render at the taskbar's current icon size if its DPI changed.
+    pub fn follow_dpi(&mut self) {
+        let size = crate::platform::tray_icon_size();
+        if size != self.size {
+            self.size = size;
+            let _ = self.icon.set_icon(image(self.shown.0, self.shown.1, size));
+        }
     }
 }
