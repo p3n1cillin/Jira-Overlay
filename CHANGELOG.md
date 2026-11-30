@@ -4,7 +4,9 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
-## [Unreleased]
+## [2026.11.30]
+
+First native (Rust) build released to an IT update share; the GitHub release stays on the Python 2026.11.24 build until IT decides otherwise.
 
 ### Signed automatic updates from an IT share (native build, opt-in)
 - The native build can install updates from a folder or file share the organisation controls. It is off unless the installed build carries a trusted Ed25519 public key (`update-signing.pub`, staged by `build_installer_rust.py --update-key` or `JIRA_UPDATE_PUBKEY`) and an update source is set (`updateSource` in `jira_config.json`, or setup's new `/UPDATESOURCE="..."` preset). Without both, behaviour is unchanged: GitHub checks stay notify-only.

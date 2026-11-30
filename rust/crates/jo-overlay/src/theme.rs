@@ -558,6 +558,18 @@ pub fn system_prefers_light() -> Option<bool> {
         .map(|v| v != 0)
 }
 
+/// The taskbar's mode (Windows' "system" mode, which can differ from the
+/// app mode): `Some(true)` for light, `None` when unreadable.
+pub fn taskbar_is_light() -> Option<bool> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|k| k.get_value::<u32, _>("SystemUsesLightTheme"))
+        .ok()
+        .map(|v| v != 0)
+}
+
 /// Whether to paint with the light palette. `system` is only asked for
 /// "System"; an unreadable registry means dark, the original look.
 pub fn wants_light(choice: &str, system: impl FnOnce() -> Option<bool>) -> bool {

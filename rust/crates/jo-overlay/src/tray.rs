@@ -24,8 +24,10 @@ pub enum Item {
 
 pub struct Tray {
     icon: TrayIcon,
-    /// The icon's pixel size (the taskbar's small-icon size) and what it shows.
+    /// The icon's pixel size (the taskbar's small-icon size), the taskbar's
+    /// mode, and what it shows.
     size: u32,
+    light: bool,
     shown: (u64, bool),
     menu: Menu,
     learner: MenuItem,
@@ -33,9 +35,14 @@ pub struct Tray {
     ids: Vec<(MenuId, Item)>,
 }
 
-/// The badge rendered at exactly `size` pixels, so Windows never rescales it.
-fn image(count: u64, alert: bool, size: u32) -> Option<Icon> {
-    Icon::from_rgba(tray_image::render_at(count, alert, size), size, size).ok()
+/// The count rendered at exactly `size` pixels, so Windows never rescales it.
+fn image(count: u64, alert: bool, size: u32, light: bool) -> Option<Icon> {
+    Icon::from_rgba(tray_image::render_at(count, alert, size, light), size, size).ok()
+}
+
+/// The taskbar's mode; an unreadable registry means dark (Windows' default).
+fn taskbar_light() -> bool {
+    crate::theme::taskbar_is_light().unwrap_or(false)
 }
 
 impl Tray {
@@ -56,11 +63,12 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator()).ok()?;
         menu.append(&quit).ok()?;
         let size = crate::platform::tray_icon_size();
+        let light = taskbar_light();
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
             .with_tooltip("Jira Overlay")
-            .with_icon(image(0, false, size)?)
+            .with_icon(image(0, false, size, light)?)
             .build()
             .ok()?;
         let ids = vec![
@@ -94,7 +102,7 @@ impl Tray {
                 waker();
             }
         }));
-        Some(Self { icon, size, shown: (0, false), menu, learner, learner_shown, ids })
+        Some(Self { icon, size, light, shown: (0, false), menu, learner, learner_shown, ids })
     }
 
     pub fn item(&self, id: &MenuId) -> Option<Item> {
@@ -118,16 +126,17 @@ impl Tray {
         let (count, alert, _) = state;
         self.shown = (*count, *alert);
         self.size = crate::platform::tray_icon_size();
-        let _ = self.icon.set_icon(image(*count, *alert, self.size));
+        self.light = taskbar_light();
+        let _ = self.icon.set_icon(image(*count, *alert, self.size, self.light));
         let _ = self.icon.set_tooltip(Some(tray_tooltip(state)));
     }
 
-    /// Re-render at the taskbar's current icon size if its DPI changed.
+    /// Re-render if the taskbar's icon size (DPI) or light/dark mode changed.
     pub fn follow_dpi(&mut self) {
-        let size = crate::platform::tray_icon_size();
-        if size != self.size {
-            self.size = size;
-            let _ = self.icon.set_icon(image(self.shown.0, self.shown.1, size));
+        let (size, light) = (crate::platform::tray_icon_size(), taskbar_light());
+        if (size, light) != (self.size, self.light) {
+            (self.size, self.light) = (size, light);
+            let _ = self.icon.set_icon(image(self.shown.0, self.shown.1, size, light));
         }
     }
 }
