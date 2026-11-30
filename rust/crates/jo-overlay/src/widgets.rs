@@ -384,8 +384,14 @@ pub fn trend_bars(ui: &mut Ui, bars: &[(String, Option<u8>, Option<String>)], co
     let label_w = bars.iter().map(|(l, _, _)| text_size(ui, l, &font).x).fold(0.0, f32::max) + 8.0;
     let note_w =
         bars.iter().filter_map(|(_, _, n)| n.as_deref()).map(|n| text_size(ui, n, &font).x + 8.0).fold(0.0, f32::max);
+    let pct_w = text_size(ui, "100%", &figure).x + 6.0;
+    // Sized to the content, and never wider than the window the tooltip is
+    let fits = ui.ctx().content_rect().width() - 28.0;
+    // drawn in (the overlay): the bar gives way first, and is left out
+    // when a very narrow overlay has no room for it.
+    let width = (label_w + 96.0 + pct_w + note_w).min(fits).max(label_w + pct_w + note_w);
     for (label, pct, note) in bars {
-        let (row, _) = ui.allocate_exact_size(vec2(200.0 + note_w, 16.0), Sense::hover());
+        let (row, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
         let p = ui.painter();
         if let Some(note) = note {
             p.text(pos2(row.right(), row.center().y), Align2::RIGHT_CENTER, note, font.clone(), c::fg_dim());
@@ -394,12 +400,18 @@ pub fn trend_bars(ui: &mut Ui, bars: &[(String, Option<u8>, Option<String>)], co
         p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, label, font.clone(), c::fg_dim());
         let track = Rect::from_min_max(
             pos2(rect.left() + label_w, rect.center().y - 2.0),
-            pos2(rect.right() - 38.0, rect.center().y + 2.0),
+            pos2(rect.right() - pct_w, rect.center().y + 2.0),
         );
-        p.rect_filled(track, CornerRadius::same(2), c::input());
+        let bar = track.width() >= 16.0;
+        if bar {
+            p.rect_filled(track, CornerRadius::same(2), c::input());
+        }
         if let Some(pct) = pct {
-            let fill = Rect::from_min_size(track.min, vec2(track.width() * f32::from(*pct) / 100.0, track.height()));
-            p.rect_filled(fill, CornerRadius::same(2), colour(*pct));
+            if bar {
+                let fill =
+                    Rect::from_min_size(track.min, vec2(track.width() * f32::from(*pct) / 100.0, track.height()));
+                p.rect_filled(fill, CornerRadius::same(2), colour(*pct));
+            }
             figures(
                 p,
                 pos2(rect.right(), rect.center().y),
