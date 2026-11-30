@@ -22,7 +22,8 @@ fn keygen_restricts_the_private_key_and_never_overwrites() {
     let out = dir.path().join("keys");
     let files = keygen(&out).unwrap();
     assert_eq!(files.private, out.join(PRIVATE_FILE));
-    assert_eq!(acl::dacl(&files.private).unwrap(), acl::owner_only_sddl().unwrap(), "current user only, protected");
+    let expected = acl::canonical_sddl(&acl::owner_only_sddl().unwrap()).unwrap();
+    assert_eq!(acl::dacl(&files.private).unwrap(), expected, "current user only, protected");
     let key = load_private(&files.private).unwrap();
     let public = load_public(&files.public).unwrap();
     assert_eq!(public.keys(), [key.verifying_key()]);

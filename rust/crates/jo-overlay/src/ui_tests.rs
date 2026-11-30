@@ -1831,3 +1831,30 @@ fn the_new_settings_save_only_when_changed() {
         assert!(!saved.contains_key(key), "{key} untouched, not written");
     }
 }
+
+#[test]
+fn the_trend_rows_fit_inside_the_overlay_window() {
+    use crate::model::SlaTrend;
+    use crate::view::trend_rows;
+    let t = SlaTrend { five: Some(94), twenty: Some(95), five_total: Some(152), twenty_total: Some(698) };
+    let rows = trend_rows(&t, true);
+    for width in [220.0_f32, 260.0, 400.0] {
+        let used = Arc::new(Mutex::new(0.0_f32));
+        let (seen, rows) = (used.clone(), rows.clone());
+        let mut harness =
+            Harness::builder().with_size([width, 120.0]).with_accessibility_check(false).build_ui(move |ui| {
+                crate::theme::install_fonts(ui.ctx());
+                let start = ui.cursor().left();
+                widgets_trend(ui, &rows);
+                *seen.lock().unwrap() = ui.min_rect().right() - start;
+            });
+        harness.run_steps(2);
+        let used = *used.lock().unwrap();
+        // The tooltip adds its own margins around the rows.
+        assert!(used + 28.0 <= width + 0.5, "rows {used} pt wide in a {width} pt window");
+    }
+}
+
+fn widgets_trend(ui: &mut egui::Ui, rows: &[(String, Option<u8>, Option<String>)]) {
+    crate::widgets::trend_bars(ui, rows, |_| egui::Color32::GREEN);
+}

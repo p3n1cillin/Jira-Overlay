@@ -126,3 +126,34 @@ pub fn dacl(path: &Path) -> io::Result<String> {
     // SAFETY: a NUL-terminated string from Windows.
     unsafe { text.to_string() }.map_err(io::Error::other)
 }
+
+/// `sddl` as Windows prints it back, so it compares equal to [`dacl`]'s
+/// output (Windows writes well-known accounts as aliases, e.g. `LA` for the
+/// built-in Administrator).
+pub fn canonical_sddl(sddl: &str) -> io::Result<String> {
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: valid SDDL string; the descriptor is freed by `Local`.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &HSTRING::from(sddl),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )?
+    };
+    let _owned = Local(descriptor.0);
+    let mut text = PWSTR::null();
+    // SAFETY: valid descriptor; the string is freed by `Local`.
+    unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            None,
+        )?
+    };
+    let _string = Local(text.0.cast());
+    // SAFETY: a NUL-terminated string from Windows.
+    unsafe { text.to_string() }.map_err(io::Error::other)
+}
