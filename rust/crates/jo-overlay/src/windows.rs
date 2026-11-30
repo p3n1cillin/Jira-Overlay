@@ -336,7 +336,8 @@ impl OverlayApp<'_> {
                             ("Snooze 30 min", "30 minutes", 30),
                             ("Snooze 1 hour", "1 hour", 60),
                         ] {
-                            let until = (now + chrono::Duration::minutes(minutes)).format("until %H:%M").to_string();
+                            let end = now + chrono::Duration::minutes(minutes);
+                            let until = format!("until {}", crate::clock::clock_hm(end, crate::clock::twelve_hour()));
                             if menu_row(ui, label, text, &until).clicked() {
                                 picked = Some(minutes);
                             }

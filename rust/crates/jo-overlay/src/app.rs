@@ -19,7 +19,7 @@ use crate::platform::{self, Platform};
 use crate::poll::{self, MakeTransport, PollCmd, PollEvent, Poller, Shared};
 use crate::report::{Outcome, Person};
 use crate::settings::SettingsForm;
-use crate::state::{self, OverlayState, RELATIVE_TIME_EVERY};
+use crate::state::{self, OverlayState};
 use crate::tray::Tray;
 use crate::updates_ui::{self, LatestRelease, UpdateUi};
 use crate::util;
@@ -65,7 +65,39 @@ pub enum UiEvent {
     },
     /// Setup/the updater asked this installation's apps to stop.
     StopForUpdate,
+    /// The Settings panel's file/registry/process reads, done off this thread.
+    SettingsFacts(Box<SettingsFacts>),
 }
+
+/// What the Settings panel shows that costs file, registry or process
+/// probes: read on a background thread, cached, and refreshed whenever
+/// Settings open (never on the opening frame).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsFacts {
+    pub learner: Option<LearnerLines>,
+    pub accuracy: Option<AccuracyView>,
+    pub recovery: Option<(bool, String)>,
+    pub startup: bool,
+}
+
+impl SettingsFacts {
+    pub fn read(root: &Path, platform: &dyn Platform) -> Self {
+        let recovery = jo_core::updates::native_install(root).then(|| {
+            jo_core::lifecycle::recovery_status(root, |name| jo_core::ipc::component_running(name).unwrap_or(false))
+        });
+        let status = learner::load_status(&root.join("triage_status.json"));
+        Self {
+            learner: status.as_ref().map(learner::learner_lines),
+            accuracy: status.as_ref().map(learner::accuracy_view).filter(|v| !v.is_empty()),
+            recovery,
+            startup: platform.startup_enabled(),
+        }
+    }
+}
+
+/// How long after start-up the Settings view is laid out once, unseen, so
+/// its glyphs are rasterised before the first real open.
+pub const PREWARM_AFTER: Duration = Duration::from_secs(3);
 
 /// The settings panel while it is open.
 pub struct SettingsPanel {
@@ -75,9 +107,12 @@ pub struct SettingsPanel {
     pub accuracy: Option<AccuracyView>,
     /// `(healthy, message)` for native installs.
     pub recovery: Option<(bool, String)>,
+    /// The Windows startup setting as read when the panel was built (a
+    /// fresher reading only replaces an untouched checkbox).
+    pub startup_read: bool,
 }
 
-/// An in-flight window-rect animation (settings expand/collapse).
+/// An in-flight window-rect animation (the settings collapse).
 pub struct GeomAnim {
     pub from: Rect,
     pub to: Rect,
@@ -86,6 +121,120 @@ pub struct GeomAnim {
 }
 
 pub const SETTINGS_MS: Duration = Duration::from_millis(240);
+
+/// Opening Settings fades through instead of growing the window: growing a
+/// GL window frame by frame exposes unpainted area at every step (DWM shows
+/// it black or stale until the next swap), which reads as judder. So the
+/// overlay fades out, the window jumps to the settings rect while
+/// invisible, holds until a frame has been painted at the new size, then
+/// fades in with the Settings content sliding up a few points.
+pub const OPEN_OUT: Duration = Duration::from_millis(90);
+pub const OPEN_IN: Duration = Duration::from_millis(160);
+/// Frames painted at the new size before the fade-in starts (the first one
+/// must have been presented before any alpha goes up).
+pub const OPEN_HOLD_FRAMES: u8 = 2;
+/// The hold's safety limit (a size Windows adjusted never "matches").
+pub const OPEN_HOLD_MAX: Duration = Duration::from_millis(150);
+/// How far (points) the Settings content rises as it fades in.
+pub const OPEN_SLIDE: f32 = 6.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenPhase {
+    /// Fading the compact overlay out where it is.
+    Out,
+    /// Invisible at the settings rect, waiting for a frame at that size.
+    Hold,
+    /// Fading in with the Settings content.
+    In,
+}
+
+/// The Settings fade-through (see [`OPEN_OUT`]).
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsOpen {
+    pub phase: OpenPhase,
+    /// When the current phase began.
+    pub began: Instant,
+    /// The alpha the fade-out starts from.
+    pub from_alpha: f32,
+    /// The settings rect the window jumps to.
+    pub target: Rect,
+    frames_at_size: u8,
+}
+
+/// What one frame of the fade-through asks of the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenFrame {
+    pub alpha: f32,
+    /// Move/resize to the target now (once, at alpha 0).
+    pub jump: bool,
+    /// The transition is over (alpha 1, settings rect).
+    pub done: bool,
+}
+
+impl SettingsOpen {
+    /// From a visible overlay at `from_alpha`, or (`already_there`: the
+    /// window is invisible and already at `target`) straight to the hold.
+    pub fn new(from_alpha: f32, target: Rect, now: Instant, already_there: bool) -> Self {
+        let phase = if already_there { OpenPhase::Hold } else { OpenPhase::Out };
+        Self { phase, began: now, from_alpha, target, frames_at_size: 0 }
+    }
+
+    /// Advance one frame; `at_size`: this frame is being painted at the
+    /// target size.
+    pub fn step(&mut self, now: Instant, at_size: bool) -> OpenFrame {
+        let progress =
+            |began: Instant, d: Duration| now.saturating_duration_since(began).as_secs_f32() / d.as_secs_f32();
+        if self.phase == OpenPhase::Out {
+            let t = progress(self.began, OPEN_OUT);
+            let alpha = (self.from_alpha * (1.0 - placement::ease_out(t.min(1.0)))).clamp(0.0, 1.0);
+            // The eased tail is invisible well before the end: jump once
+            // the layered alpha would round to 0 anyway.
+            if t < 1.0 && alpha * 255.0 >= 0.5 {
+                return OpenFrame { alpha, jump: false, done: false };
+            }
+            self.phase = OpenPhase::Hold;
+            self.began = now;
+            self.frames_at_size = 0;
+            return OpenFrame { alpha: 0.0, jump: true, done: false };
+        }
+        if self.phase == OpenPhase::Hold {
+            if at_size {
+                self.frames_at_size = self.frames_at_size.saturating_add(1);
+            }
+            if self.frames_at_size < OPEN_HOLD_FRAMES && progress(self.began, OPEN_HOLD_MAX) < 1.0 {
+                return OpenFrame { alpha: 0.0, jump: false, done: false };
+            }
+            // The fade-in starts from 0 on this frame: on a real window the
+            // surface at the new size reaches the screen a frame after egui
+            // first lays out at that size (measured: fading in one frame
+            // earlier showed the old-size surface over black at 25%).
+            self.phase = OpenPhase::In;
+            self.began = now;
+        }
+        let t = progress(self.began, OPEN_IN);
+        if t >= 1.0 {
+            return OpenFrame { alpha: 1.0, jump: false, done: true };
+        }
+        OpenFrame { alpha: placement::ease_out(t).clamp(0.0, 1.0), jump: false, done: false }
+    }
+
+    /// The window already shows the Settings content (not while fading out).
+    pub fn shows_settings(&self) -> bool {
+        self.phase != OpenPhase::Out
+    }
+
+    /// How far below its resting place the Settings content is drawn.
+    pub fn slide(&self, now: Instant) -> f32 {
+        match self.phase {
+            OpenPhase::Out => 0.0, // the compact view, where it is
+            OpenPhase::Hold => OPEN_SLIDE,
+            OpenPhase::In => {
+                let t = now.saturating_duration_since(self.began).as_secs_f32() / OPEN_IN.as_secs_f32();
+                OPEN_SLIDE * (1.0 - placement::ease_out(t.min(1.0)))
+            }
+        }
+    }
+}
 
 /// A press that may become a window drag.
 #[derive(Clone, Copy)]
@@ -108,7 +257,9 @@ pub struct OverlayApp<'a> {
     pub closing: bool,
     pub updates: UpdateUi,
     report_previous_at: Option<Instant>,
-    next_relative: Instant,
+    /// When the next stats (slow-path) refresh is due (`None`: unknown,
+    /// or one was just asked for).
+    pub stats_due: Option<Instant>,
     pub hwnd: Option<isize>,
     applied_mapped: bool,
     applied_alpha: f32,
@@ -116,11 +267,12 @@ pub struct OverlayApp<'a> {
     applied_ppp: f32,
     /// The overlay's rectangle in physical pixels (kept even without a real window).
     pub rect: Rect,
-    pub has_icon_font: bool,
     /// Fonts and visuals are installed on the first frame.
     styled: bool,
     pub settings: Option<SettingsPanel>,
     pub geom: Option<GeomAnim>,
+    /// Opening Settings (the fade-through).
+    pub opening: Option<SettingsOpen>,
     queue_geom: Option<Rect>,
     pub drag: Option<Drag>,
     pub suppress_click: bool,
@@ -165,6 +317,13 @@ pub struct OverlayApp<'a> {
     /// Re-read the Windows app theme at this time (and after Settings).
     next_theme_check: Instant,
     pub theme_dirty: bool,
+    /// The latest background read for the Settings panel.
+    pub settings_facts: Option<SettingsFacts>,
+    facts_pending: bool,
+    /// When to lay the Settings view out once, unseen (real window only).
+    pub prewarm_at: Option<Instant>,
+    /// The fitted header title for `(desk name, width, scale)`.
+    title_cache: Option<((String, i64, u32), String)>,
 }
 
 /// Construction options (tests skip the tray and the poller thread).
@@ -210,16 +369,16 @@ impl<'a> OverlayApp<'a> {
             closing: false,
             updates: UpdateUi::new(now),
             report_previous_at: Some(now + updates_ui::REPORT_PREVIOUS_AFTER),
-            next_relative: now + RELATIVE_TIME_EVERY,
+            stats_due: None,
             hwnd: options.hwnd,
             applied_mapped: false,
             applied_alpha: -1.0,
             applied_ppp: 0.0,
             rect: Rect { x: 100, y: 100, w: 260, h: 60 },
-            has_icon_font: false,
             styled: false,
             settings: None,
             geom: None,
+            opening: None,
             queue_geom: None,
             drag: None,
             suppress_click: false,
@@ -251,7 +410,12 @@ impl<'a> OverlayApp<'a> {
             preview_client: None,
             next_theme_check: now + THEME_EVERY,
             theme_dirty: false,
+            settings_facts: None,
+            facts_pending: false,
+            prewarm_at: options.hwnd.map(|_| now + PREWARM_AFTER),
+            title_cache: None,
         };
+        app.refresh_settings_facts();
         if let Some(h) = app.hwnd {
             platform::round_corners(h, false);
             if let Some((x, y, w, hgt)) = platform::window_rect(h) {
@@ -294,7 +458,7 @@ impl<'a> OverlayApp<'a> {
     /// Install fonts and visuals once, on the context actually rendering.
     pub fn ensure_style(&mut self, ctx: &egui::Context) {
         if !self.styled {
-            self.has_icon_font = crate::theme::install_fonts(ctx);
+            crate::theme::install_fonts(ctx);
             crate::theme::c::set_light(self.wants_light());
             crate::theme::c::set_motion(self.wants_motion());
             self.st.motion = crate::theme::c::motion();
@@ -358,13 +522,12 @@ impl<'a> OverlayApp<'a> {
             let platform = self.svc.platform.clone();
             self.updates.report_previous(&self.root, platform.as_ref());
         }
-        if now >= self.next_relative {
-            self.next_relative = now + RELATIVE_TIME_EVERY;
-            self.st.relative_time(now);
-        }
+        self.st.refresh_status(now);
         self.follow_theme(ctx, now);
         self.follow_scale(ctx);
-        let animating = self.st.tick(now) || self.geom.is_some() || self.drag.is_some();
+        let fading = self.st.tick(now);
+        self.tick_opening(ctx, now);
+        let animating = fading || self.opening.is_some() || self.geom.is_some() || self.drag.is_some();
         self.apply_window();
         if let Some(pending) = self.st.tray_pending.take()
             && let Some(tray) = &mut self.tray
@@ -378,8 +541,10 @@ impl<'a> OverlayApp<'a> {
                 self.st.show_at,
                 self.updates.next_check,
                 self.report_previous_at,
-                Some(self.next_relative),
+                self.next_tick(now, chrono::Local::now()),
                 Some(self.next_theme_check),
+                // Only a shown overlay paints, so only then is it due.
+                self.prewarm_at.filter(|_| self.st.visible && self.st.mapped),
             ];
             if let Some(next) = deadlines.into_iter().flatten().min() {
                 ctx.request_repaint_after(next.saturating_duration_since(now));
@@ -390,6 +555,7 @@ impl<'a> OverlayApp<'a> {
     fn handle(&mut self, ctx: &egui::Context, event: UiEvent, now: Instant) {
         match event {
             UiEvent::Poll(PollEvent::Fetched(snapshot)) => {
+                self.stats_due = snapshot.next_stats_in.map(|d| now + d);
                 self.st.snap = *snapshot;
                 self.update_ui_logged(now);
             }
@@ -442,6 +608,38 @@ impl<'a> OverlayApp<'a> {
                 (self.record_reason)("update", false);
                 self.close(ctx);
             }
+            UiEvent::SettingsFacts(facts) => {
+                self.facts_pending = false;
+                if let Some(panel) = &mut self.settings {
+                    panel.learner = facts.learner.clone();
+                    panel.accuracy = facts.accuracy.clone();
+                    panel.recovery = facts.recovery.clone();
+                    if panel.form.startup == panel.startup_read {
+                        panel.form.startup = facts.startup;
+                    }
+                    panel.startup_read = facts.startup;
+                    ctx.request_repaint();
+                }
+                self.settings_facts = Some(*facts);
+            }
+        }
+    }
+
+    /// Re-read the Settings panel's facts on a background thread.
+    pub fn refresh_settings_facts(&mut self) {
+        if self.facts_pending {
+            return;
+        }
+        self.facts_pending = true;
+        let (root, platform, tx, waker) =
+            (self.root.clone(), self.svc.platform.clone(), self.tx.clone(), self.waker.clone());
+        let spawned = std::thread::Builder::new().name("settings-facts".into()).spawn(move || {
+            let facts = SettingsFacts::read(&root, platform.as_ref());
+            let _ = tx.send(UiEvent::SettingsFacts(Box::new(facts)));
+            waker();
+        });
+        if spawned.is_err() {
+            self.facts_pending = false;
         }
     }
 
@@ -478,17 +676,19 @@ impl<'a> OverlayApp<'a> {
     /// the compact size): hiding with the panel still open left the overlay
     /// unmapped with no way to show it again.
     pub fn hide_by_user(&mut self, now: Instant) {
-        if self.st.in_settings || self.settings.is_some() || self.geom.is_some() {
+        if self.st.in_settings || self.settings.is_some() || self.geom.is_some() || self.opening.is_some() {
             self.close_settings_now();
         }
         self.st.user_hide(now);
     }
 
-    /// Drop the Settings panel without its collapse animation.
+    /// Drop the Settings panel without its collapse animation (or the rest
+    /// of its opening: the alpha stays where it is for the caller's fade).
     pub fn close_settings_now(&mut self) {
         self.st.in_settings = false;
         self.st.geom_animating = false;
         self.geom = None;
+        self.opening = None;
         self.settings = None;
         if let Some(compact) = self.queue_geom {
             self.set_rect(compact);
@@ -576,8 +776,10 @@ impl<'a> OverlayApp<'a> {
     // ── Drag and snap ──────────────────────────────────────────────────────
 
     pub fn begin_drag(&mut self) {
-        if self.hwnd.is_none() {
-            return; // headless (tests): there is no real window to move
+        if self.hwnd.is_none() || self.opening.is_some() {
+            // Headless (tests): there is no real window to move. Opening
+            // Settings: the window is about to jump to its settings rect.
+            return;
         }
         if let Some(cursor0) = platform::cursor_pos() {
             self.drag = Some(Drag { cursor0, win0: (self.rect.x, self.rect.y), moved: false });
@@ -679,8 +881,32 @@ impl<'a> OverlayApp<'a> {
         });
     }
 
-    pub fn refresh(&self) {
+    /// "Refresh now": queues and stats at once (the countdown restarts
+    /// when the result lands).
+    pub fn refresh(&mut self) {
+        self.stats_due = None;
         self.send_poll(PollCmd::Refresh);
+    }
+
+    /// When something on screen next changes by the clock alone: the next
+    /// whole second while a text that tells the time is shown (the clock, a
+    /// countdown, "Updated Nm ago", Settings' next refresh), the next whole
+    /// minute while a popup lists ticket ages; never while hidden.
+    pub fn next_tick(&self, now: Instant, wall: chrono::DateTime<chrono::Local>) -> Option<Instant> {
+        use chrono::Timelike;
+        if !(self.st.visible && self.st.mapped) {
+            return None;
+        }
+        let at_risk_countdown =
+            self.st.at_risk.is_some() && self.st.snap.at_risk.as_ref().is_some_and(|r| r.breach_at_ms.is_some());
+        let second = crate::clock::next_second(now, wall);
+        if self.st.status_ticks || at_risk_countdown || self.settings.is_some() {
+            return Some(second);
+        }
+        if self.st.tooltip_open || self.preview_queue.is_some() {
+            return Some(second + Duration::from_secs(u64::from(59 - wall.second().min(59))));
+        }
+        None
     }
 
     pub fn snooze_cycle(&mut self) {
@@ -797,40 +1023,95 @@ impl<'a> OverlayApp<'a> {
         if self.queue_geom.is_none() || self.geom.is_none() {
             self.queue_geom = Some(self.rect);
         }
+        self.prewarm_at = None; // this open does that work now
         self.settings = Some(self.build_settings());
+        // Fresh facts follow a moment later (the panel updates in place).
+        self.refresh_settings_facts();
         let compact = self.queue_geom.unwrap_or(self.rect);
         let area = self.work_area_at(compact.x + compact.w / 2, compact.y + compact.h / 2);
         let target = placement::settings_target(compact, area, self.ppp);
-        if was_hidden || !self.st.motion {
-            self.geom = None;
+        // A collapse in flight (reopened mid-close) stops where it is.
+        self.geom = None;
+        if !self.st.motion {
+            self.opening = None;
+            self.st.geom_animating = false;
             self.set_rect(target);
-        } else {
-            self.geom = Some(GeomAnim { from: self.rect, to: target, began: now, closing: false });
-            self.st.geom_animating = true;
+            // Settings are read, not glanced at: fully opaque whatever the
+            // overlay's transparency (the desktop showed through the text).
+            self.st.animate_alpha(1.0, false, now);
+            return;
         }
-        // Settings are read, not glanced at: fully opaque whatever the
-        // overlay's transparency (the desktop showed through the text).
-        self.st.animate_alpha(1.0, false, now);
+        // The fade-through drives the alpha itself (to 1.0, as above).
+        self.st.fade = None;
+        let invisible = was_hidden || self.st.alpha <= 0.001;
+        if invisible {
+            self.st.alpha = 0.0;
+            self.apply_window();
+            self.set_rect(target);
+        }
+        self.opening = Some(SettingsOpen::new(self.st.alpha, target, now, invisible));
+        self.st.geom_animating = true;
     }
 
-    fn build_settings(&self) -> SettingsPanel {
+    /// Advance the Settings fade-through (before the alpha is applied).
+    fn tick_opening(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(mut open) = self.opening else { return };
+        if !self.st.visible {
+            // Hidden some other way meanwhile: back to compact, and the
+            // hide's own fade (already running) finishes the job.
+            self.close_settings_now();
+            return;
+        }
+        let size = ctx.content_rect().size() * ctx.pixels_per_point();
+        let near = |a: f32, b: i32| (a.round() as i32 - b).abs() <= 2;
+        // Headless (tests) there is no real surface to wait for.
+        let at_size = self.hwnd.is_none() || (near(size.x, open.target.w) && near(size.y, open.target.h));
+        let frame = open.step(now, at_size);
+        self.st.fade = None;
+        self.st.alpha = frame.alpha;
+        self.st.mapped = true;
+        if frame.jump {
+            // Invisible first, then move: never a frame of the old content
+            // stretched over the new rect.
+            self.apply_window();
+            self.set_rect(open.target);
+        }
+        if frame.done {
+            self.opening = None;
+            self.st.geom_animating = false;
+        } else {
+            self.opening = Some(open);
+        }
+    }
+
+    /// The window shows the Settings panel (not while the overlay is still
+    /// fading out on its way there).
+    pub fn showing_settings(&self) -> bool {
+        self.st.in_settings && self.settings.is_some() && self.opening.is_none_or(|o| o.shows_settings())
+    }
+
+    /// The Settings content's offset as it fades in (points).
+    pub fn settings_slide(&self, now: Instant) -> f32 {
+        self.opening.map_or(0.0, |o| o.slide(now))
+    }
+
+    /// The panel from the cached background read (read here only when none
+    /// has landed yet, in the first moments after start-up).
+    pub fn build_settings(&self) -> SettingsPanel {
         let cfg = self.config();
         let names = if self.st.snap.all_queue_names.is_empty() {
             self.st.snap.queues.iter().map(|q| q.name.clone()).collect()
         } else {
             self.st.snap.all_queue_names.clone()
         };
-        let recovery = jo_core::updates::native_install(&self.root).then(|| {
-            jo_core::lifecycle::recovery_status(&self.root, |name| {
-                jo_core::ipc::component_running(name).unwrap_or(false)
-            })
-        });
-        let status = learner::load_status(&self.root.join("triage_status.json"));
+        let facts =
+            self.settings_facts.clone().unwrap_or_else(|| SettingsFacts::read(&self.root, self.svc.platform.as_ref()));
         SettingsPanel {
-            form: SettingsForm::from_config(&cfg, names, self.svc.platform.startup_enabled()),
-            learner: status.as_ref().map(learner::learner_lines),
-            accuracy: status.as_ref().map(learner::accuracy_view).filter(|v| !v.is_empty()),
-            recovery,
+            form: SettingsForm::from_config(&cfg, names, facts.startup),
+            learner: facts.learner,
+            accuracy: facts.accuracy,
+            recovery: facts.recovery,
+            startup_read: facts.startup,
         }
     }
 
@@ -838,6 +1119,7 @@ impl<'a> OverlayApp<'a> {
         // Intent, not animation state: a click mid-collapse is not another close.
         self.st.in_settings = false;
         let now = Instant::now();
+        let opening = self.opening.take();
         // Back to the overlay's own transparency (a just-saved one included).
         if self.st.visible {
             let alpha = self.st.target_alpha();
@@ -845,6 +1127,20 @@ impl<'a> OverlayApp<'a> {
         }
         if !self.st.motion {
             self.close_settings_now();
+            return;
+        }
+        if opening.is_some_and(|o| o.phase != OpenPhase::In) {
+            // Closed before Settings ever showed: the window is still at the
+            // compact rect (fading out) or invisible at the settings one, so
+            // it goes straight back while the alpha returns.
+            self.st.geom_animating = false;
+            self.settings = None;
+            if let Some(compact) = self.queue_geom
+                && compact != self.rect
+            {
+                self.set_rect(compact);
+            }
+            self.st.resize_requested = true;
             return;
         }
         let Some(compact) = self.queue_geom else { return };
@@ -890,6 +1186,7 @@ impl<'a> OverlayApp<'a> {
         self.theme_dirty = true;
         self.st.rows.clear();
         self.st.flashes.clear();
+        self.stats_due = None; // a new interval applies from the re-poll
         self.send_poll(PollCmd::SettingsSaved { reset_sla });
         self.close_settings();
     }
@@ -932,18 +1229,27 @@ impl<'a> OverlayApp<'a> {
         }
     }
 
-    pub fn now_snoozed(&mut self) -> bool {
-        self.st.is_snoozed()
+    /// The header's title, fitted to the space (measured once per desk name,
+    /// width and scale, not every frame).
+    pub fn title_text(&mut self, ui: &egui::Ui) -> String {
+        let (desk, width) = self
+            .shared()
+            .read(|cfg| (config::get_str(cfg, "serviceDeskName", "JIRA").to_owned(), util::overlay_width(cfg)));
+        let key = (desk, width, self.ppp.to_bits());
+        if let Some((cached, title)) = &self.title_cache
+            && *cached == key
+        {
+            return title.clone();
+        }
+        let title = self.fit_title(ui, &key.0, key.1);
+        self.title_cache = Some((key, title.clone()));
+        title
     }
 
-    pub fn title_text(&self, ui: &egui::Ui) -> String {
-        let cfg = self.config();
-        let desk = config::get_str(&cfg, "serviceDeskName", "JIRA").to_owned();
+    fn fit_title(&self, ui: &egui::Ui, desk: &str, width: i64) -> String {
         // Overlay width less the padding, the gear's glyph and a gap.
         let grid = |v: f32| v as i64;
-        let avail =
-            (util::overlay_width(&cfg) - 2 * grid(crate::view::grid::PAD_X) - grid(crate::view::grid::ICON) - 10)
-                as f32;
+        let avail = (width - 2 * grid(crate::view::grid::PAD_X) - grid(crate::view::grid::ICON) - 10) as f32;
         let font = crate::theme::title();
         // Measured as the header draws them: the dot's lead, then the name,
         // letter-spaced when the candidate carries (thin-space) tracking.
@@ -953,19 +1259,96 @@ impl<'a> OverlayApp<'a> {
             let plain = name.replace('\u{2009}', "");
             crate::view::grid::TITLE_LEAD + crate::widgets::spaced_width(ui.painter(), &plain, &font, spacing)
         };
-        state::fit_title(&desk, avail, measure)
+        state::fit_title(desk, avail, measure)
     }
 }
-
-pub use crate::links::quote_all;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const TARGET: Rect = Rect { x: 10, y: 20, w: 400, h: 700 };
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
     #[test]
-    fn jql_links_are_fully_encoded() {
-        assert_eq!(quote_all("a = \"b\" & c"), "a%20%3D%20%22b%22%20%26%20c");
-        assert_eq!(quote_all("SD-1_x.y~"), "SD-1_x.y~");
+    fn opening_fades_out_jumps_once_holds_then_fades_in() {
+        let t0 = Instant::now();
+        let mut open = SettingsOpen::new(0.8, TARGET, t0, false);
+        assert_eq!(open.phase, OpenPhase::Out);
+        assert!(!open.shows_settings(), "the compact view fades out where it is");
+        assert_eq!(open.slide(t0), 0.0);
+
+        // Out: from the overlay's own alpha down, never up, until the jump.
+        let mut last = 0.8;
+        let mut t1 = None;
+        for i in 0..=OPEN_OUT.as_millis() as u64 {
+            let f = open.step(t0 + ms(i), true);
+            assert!(!f.done);
+            if f.jump {
+                // Exactly once, at alpha 0, once the alpha rounds to nothing.
+                assert_eq!(f.alpha, 0.0);
+                assert!(last * 255.0 < 2.0, "{i} ms: jumped while still visible ({last})");
+                t1 = Some(t0 + ms(i));
+                break;
+            }
+            assert!(f.alpha <= last + 1e-6 && f.alpha <= 0.8, "{i} ms: {} after {last}", f.alpha);
+            last = f.alpha;
+        }
+        let t1 = t1.expect("the jump happens within the fade-out");
+        assert!(t1 >= t0 + ms(60), "not cut short: {:?}", t1 - t0);
+        assert_eq!(open.phase, OpenPhase::Hold);
+        assert!(open.shows_settings());
+        assert_eq!(open.slide(t1), OPEN_SLIDE);
+
+        // Hold: invisible until enough frames were painted at the new size.
+        assert_eq!(open.step(t1 + ms(16), false), OpenFrame { alpha: 0.0, jump: false, done: false });
+        assert_eq!(open.phase, OpenPhase::Hold, "a frame at the old size doesn't count");
+        let mut at = t1 + ms(16);
+        for _ in 1..OPEN_HOLD_FRAMES {
+            at += ms(16);
+            assert_eq!(open.step(at, true).alpha, 0.0);
+            assert_eq!(open.phase, OpenPhase::Hold);
+        }
+        // The frame that completes the hold starts the fade-in, from 0.
+        let t2 = at + ms(16);
+        assert_eq!(open.step(t2, true), OpenFrame { alpha: 0.0, jump: false, done: false });
+        assert_eq!((open.phase, open.began), (OpenPhase::In, t2));
+
+        // In: up to fully opaque, never down, the content rising into place.
+        let (mut last, mut last_slide) = (0.0, OPEN_SLIDE);
+        for i in 1..OPEN_IN.as_millis() as u64 {
+            let f = open.step(t2 + ms(i), true);
+            assert!(!f.jump && !f.done);
+            assert!(f.alpha >= last - 1e-6 && f.alpha < 1.0, "{i} ms: {} after {last}", f.alpha);
+            let slide = open.slide(t2 + ms(i));
+            assert!(slide <= last_slide + 1e-6 && slide >= 0.0);
+            (last, last_slide) = (f.alpha, slide);
+        }
+        let f = open.step(t2 + OPEN_IN, true);
+        assert_eq!(f, OpenFrame { alpha: 1.0, jump: false, done: true });
+        assert_eq!(open.slide(t2 + OPEN_IN), 0.0);
+    }
+
+    #[test]
+    fn opening_never_waits_forever_for_the_new_size() {
+        let t0 = Instant::now();
+        let mut open = SettingsOpen::new(1.0, TARGET, t0, true);
+        assert_eq!(open.phase, OpenPhase::Hold, "already invisible at the target: no fade-out");
+        assert!(!open.step(t0 + ms(1), false).jump, "and no second jump");
+        assert_eq!(open.phase, OpenPhase::Hold);
+        open.step(t0 + OPEN_HOLD_MAX, false);
+        assert_eq!(open.phase, OpenPhase::In, "a size Windows adjusted still fades in");
+    }
+
+    #[test]
+    fn opening_from_a_faded_overlay_starts_from_its_alpha() {
+        let t0 = Instant::now();
+        let mut open = SettingsOpen::new(0.3, TARGET, t0, false);
+        assert!(open.step(t0, true).alpha <= 0.3 + 1e-6, "no flash up to full opacity first");
+        // A late frame (a stall) lands on the jump, not past it.
+        assert_eq!(open.step(t0 + ms(500), true), OpenFrame { alpha: 0.0, jump: true, done: false });
     }
 }

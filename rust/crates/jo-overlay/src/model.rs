@@ -30,6 +30,7 @@ pub struct Issue {
 }
 
 impl Issue {
+    #[cfg(test)]
     pub fn new(key: &str, summary: Option<&str>, queue: &str) -> Self {
         Self { key: key.into(), summary: summary.map(str::to_owned), queue: queue.into(), ..Self::default() }
     }
@@ -51,6 +52,10 @@ pub struct AtRisk {
     pub count: u64,
     /// `(key, summary)` of the tickets returned (at most one page).
     pub tickets: Vec<(String, Option<String>)>,
+    /// When the nearest of those SLAs breaches (Unix ms), from the SLA
+    /// fields' running clocks at the time of the search; `None` when Jira
+    /// did not say (the line then shows no countdown).
+    pub breach_at_ms: Option<i64>,
 }
 
 /// SLA % over the last 5 and 20 working days (slow path, cached).
@@ -58,6 +63,9 @@ pub struct AtRisk {
 pub struct SlaTrend {
     pub five: Option<i64>,
     pub twenty: Option<i64>,
+    /// The completed tickets each figure is based on.
+    pub five_total: Option<u64>,
+    pub twenty_total: Option<u64>,
 }
 
 /// A service desk returned by discovery.
@@ -111,4 +119,7 @@ pub struct Snapshot {
     /// `None`: switched off, not supported by this Jira, or not fetched yet.
     pub at_risk: Option<AtRisk>,
     pub sla_trend: Option<SlaTrend>,
+    /// How long until the next slow-path (stats) refresh is due, as of
+    /// this snapshot (`None` before the first).
+    pub next_stats_in: Option<std::time::Duration>,
 }

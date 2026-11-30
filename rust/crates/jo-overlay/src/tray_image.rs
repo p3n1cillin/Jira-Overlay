@@ -11,6 +11,7 @@ use ab_glyph::{Font, FontRef, OutlinedGlyph, PxScale, ScaleFont, VariableFont, p
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 /// The large rendering (tests and any caller without a DPI).
+#[cfg(test)]
 pub const SIZE: u32 = 128;
 pub const BLUE: [u8; 3] = [0, 82, 204];
 /// A brighter red than the original (220, 80, 60): it reads as "alert" at
@@ -43,6 +44,7 @@ fn font_bytes() -> Option<(&'static [u8], bool)> {
 }
 
 /// The badge as straight (non-premultiplied) RGBA, `SIZE`×`SIZE`.
+#[cfg(test)]
 pub fn render(count: u64, alert: bool) -> Vec<u8> {
     render_at(count, alert, SIZE)
 }

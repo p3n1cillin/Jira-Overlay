@@ -372,24 +372,6 @@ pub enum Icon {
     Settings,
 }
 
-impl Icon {
-    /// Segoe Fluent Icons / MDL2 code point, else a plain-text stand-in.
-    pub fn glyph(self, icon_font: bool) -> &'static str {
-        match (self, icon_font) {
-            (Icon::Refresh, true) => "\u{E72C}",
-            (Icon::Snooze, true) => "\u{E708}",
-            (Icon::Hide, true) => "\u{E921}",
-            (Icon::Close, true) => "\u{E8BB}",
-            (Icon::Settings, true) => "\u{E713}",
-            (Icon::Refresh, false) => "↻",
-            (Icon::Snooze, false) => "☾",
-            (Icon::Hide, false) => "—",
-            (Icon::Close, false) => "✕",
-            (Icon::Settings, false) => "⚙",
-        }
-    }
-}
-
 /// The first of `names` found in the Windows font folder, mapped read-only.
 pub fn system_font(names: &[&str]) -> Option<&'static [u8]> {
     let dir = std::env::var_os("SystemRoot")
@@ -452,7 +434,6 @@ const BODY_STATIC: Face = Face { name: "body-static", files: &["segoeui.ttf"], a
 const SEMIBOLD: Face = Face { name: "semibold", files: &["SegUIVar.ttf"], axes: &[(b"wght", 600.0), (b"opsz", 10.5)] };
 const SEMIBOLD_STATIC: Face = Face { name: "semibold-static", files: &["seguisb.ttf", "segoeuib.ttf"], axes: &[] };
 const SYMBOL: Face = Face { name: "symbol", files: &["seguisym.ttf"], axes: &[] };
-const ICONS: Face = Face { name: "icons", files: &["SegoeIcons.ttf", "segmdl2.ttf"], axes: &[] };
 
 /// The font families: each is its preferred faces, then Segoe UI, Segoe UI
 /// Symbol and egui's bundled fonts, so a missing file only changes the look.
@@ -467,22 +448,18 @@ fn families(found: &dyn Fn(&Face) -> bool, defaults: &[String]) -> Vec<(FontFami
         list.extend(defaults.iter().cloned());
         list
     };
-    let body = pick(&[&BODY]);
-    let mut icons: Vec<String> = found(&ICONS).then(|| ICONS.name.to_owned()).into_iter().collect();
-    icons.extend(body.iter().cloned());
     vec![
-        (FontFamily::Proportional, body),
+        (FontFamily::Proportional, pick(&[&BODY])),
         (FontFamily::Name("bold".into()), pick(&[&SEMIBOLD, &SEMIBOLD_STATIC])),
-        (FontFamily::Name("icons".into()), icons),
     ]
 }
 
-/// Install the overlay's faces (see the module docs). Returns whether an
-/// icon font was found.
-pub fn install_fonts(ctx: &egui::Context) -> bool {
+/// Install the overlay's faces (see the module docs). The icons are vector
+/// shapes (`widgets::paint_icon`), so no icon font is loaded.
+pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    for face in [&BODY, &BODY_STATIC, &SEMIBOLD, &SEMIBOLD_STATIC, &SYMBOL, &ICONS] {
+    for face in [&BODY, &BODY_STATIC, &SEMIBOLD, &SEMIBOLD_STATIC, &SYMBOL] {
         if let Some(bytes) = system_font(face.files) {
             let coords = VariationCoords::new(face.axes.iter().map(|(tag, v)| (**tag, *v)));
             let tweak = FontTweak { coords, ..FontTweak::default() };
@@ -495,7 +472,6 @@ pub fn install_fonts(ctx: &egui::Context) -> bool {
         fonts.families.insert(family, list);
     }
     ctx.set_fonts(fonts);
-    found(&ICONS)
 }
 
 /// Visuals matching the active palette, applied to every viewport.
@@ -621,7 +597,6 @@ mod tests {
         assert_eq!(lerp(c::flash(), c::bg(), 0.0), c::flash());
         assert_eq!(lerp(c::flash(), c::bg(), 1.0), c::bg());
         assert_eq!(track("AB"), "A\u{2009}B");
-        assert_eq!(Icon::Settings.glyph(false), "⚙");
     }
 
     fn luminance(c: Color32) -> f64 {
@@ -701,7 +676,7 @@ mod tests {
         let lead = |family: FontFamily| all.iter().find(|(f, _)| *f == family).unwrap().1[0].clone();
         assert_eq!(lead(FontFamily::Proportional), "body");
         assert_eq!(lead(FontFamily::Name("bold".into())), "semibold");
-        assert_eq!(all.len(), 3, "body, semibold and icons only");
+        assert_eq!(all.len(), 2, "body and semibold only (the icons are vector shapes)");
         assert!(title().family == FontFamily::Name("bold".into()) && heading().size < title().size);
     }
 

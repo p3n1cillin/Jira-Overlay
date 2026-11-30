@@ -179,6 +179,7 @@ impl Hotkey {
     }
 
     /// Wait (briefly) until the thread has acted on the latest request.
+    #[cfg(test)]
     pub fn settle(&self, timeout: std::time::Duration) -> Status {
         let until = std::time::Instant::now() + timeout;
         loop {

@@ -181,7 +181,7 @@ pub fn parse_at_risk(body: &serde_json::Value) -> Option<(AtRisk, bool)> {
         .collect();
     let next = body.get("nextPageToken").and_then(|t| t.as_str()).is_some_and(|t| !t.is_empty());
     let more = next && body.get("isLast") != Some(&serde_json::Value::Bool(true));
-    Some((AtRisk { count: tickets.len() as u64, tickets }, more))
+    Some((AtRisk { count: tickets.len() as u64, tickets, breach_at_ms: None }, more))
 }
 
 /// `(start, end)` day offsets (as in `startOfDay(-n)`) of the `days`
@@ -244,17 +244,55 @@ pub fn sla_trend(
     }
     let fields = sla_fields(cfg);
     let mut pcts = [None, None];
-    for (slot, days) in pcts.iter_mut().zip(TREND_DAYS) {
+    let mut totals = [None, None];
+    for ((slot, total_slot), days) in pcts.iter_mut().zip(totals.iter_mut()).zip(TREND_DAYS) {
         if *sla_unavailable {
             break;
         }
         let base = trend_jql(cfg, today, days);
         *slot = match count(&base).0 {
-            Some(total) if total > 0 => sla_pct(&base, total, &fields, sla_unavailable, count),
-            _ => None,
+            Some(total) if total > 0 => {
+                *total_slot = Some(total);
+                sla_pct(&base, total, &fields, sla_unavailable, count)
+            }
+            other => {
+                *total_slot = other;
+                None
+            }
         };
     }
-    Some(SlaTrend { five: pcts[0], twenty: pcts[1] })
+    Some(SlaTrend { five: pcts[0], twenty: pcts[1], five_total: totals[0], twenty_total: totals[1] })
+}
+
+/// A trend window's caption: working days when weekends are off (the
+/// windows then skip them), else calendar days.
+pub fn trend_label(days: u32, weekends_off: bool) -> String {
+    if weekends_off { format!("{days} working days") } else { format!("{days} days") }
+}
+
+/// `"82 tickets"` behind a trend figure.
+pub fn tickets_text(n: u64) -> String {
+    if n == 1 { "1 ticket".to_owned() } else { format!("{n} tickets") }
+}
+
+/// The nearest SLA breach among at-risk tickets (Unix ms), from each SLA
+/// field's running cycle: `ongoingCycle.remainingTime.millis` measured at
+/// `now_ms`. Paused cycles, cycles outside calendar hours (their clock is
+/// not running) and already breached ones are skipped.
+pub fn nearest_breach(body: &serde_json::Value, field_ids: &[String], now_ms: i64) -> Option<i64> {
+    let issues = body.get("issues")?.as_array()?;
+    issues
+        .iter()
+        .filter_map(|i| i.get("fields"))
+        .flat_map(|f| field_ids.iter().filter_map(move |id| f.get(id)?.get("ongoingCycle")))
+        .filter(|c| {
+            let flag = |k: &str| c.get(k).and_then(serde_json::Value::as_bool);
+            flag("paused") != Some(true) && flag("breached") != Some(true) && flag("withinCalendarHours") != Some(false)
+        })
+        .filter_map(|c| c.get("remainingTime")?.get("millis")?.as_i64())
+        .filter(|ms| *ms >= 0)
+        .min()
+        .map(|ms| now_ms + ms)
 }
 
 /// `"5d 94% · 20d 95%"` (a window with nothing completed shows "—").
@@ -428,6 +466,32 @@ mod tests {
     }
 
     #[test]
+    fn the_nearest_breach_comes_from_running_sla_clocks() {
+        let ids = vec!["customfield_1".to_owned(), "customfield_2".to_owned()];
+        let cycle = |ms: i64, extra: Value| {
+            let mut c = json!({"remainingTime": {"millis": ms}, "breached": false, "paused": false,
+                               "withinCalendarHours": true});
+            c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({"ongoingCycle": c})
+        };
+        let body = json!({"issues": [
+            {"key": "SD-1", "fields": {"customfield_1": cycle(1_200_000, json!({})),
+                                       "customfield_2": cycle(60_000, json!({"paused": true}))}},
+            {"key": "SD-2", "fields": {"customfield_2": cycle(900_000, json!({}))}},
+            {"key": "SD-3", "fields": {"customfield_1": cycle(30_000, json!({"withinCalendarHours": false}))}},
+            {"key": "SD-4", "fields": {"customfield_1": cycle(-5_000, json!({"breached": true}))}},
+            {"key": "SD-5", "fields": {"customfield_1": {"completedCycles": []}, "summary": "x"}}
+        ]});
+        assert_eq!(nearest_breach(&body, &ids, 1_000), Some(901_000), "SD-2: the nearest clock that is running");
+        assert_eq!(nearest_breach(&body, &[], 1_000), None, "no field ids (lookup failed): no countdown");
+        assert_eq!(nearest_breach(&json!({"issues": []}), &ids, 1_000), None);
+        assert_eq!(nearest_breach(&json!({"nope": 1}), &ids, 1_000), None);
+        assert_eq!(trend_label(5, true), "5 working days");
+        assert_eq!(trend_label(20, false), "20 days");
+        assert_eq!((tickets_text(1), tickets_text(82)), ("1 ticket".to_owned(), "82 tickets".to_owned()));
+    }
+
+    #[test]
     fn trend_windows_count_working_days() {
         let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
         // Calendar days without weekendsOff.
@@ -465,11 +529,11 @@ mod tests {
             if jql.contains("everBreached") { (Some(1), false) } else { (Some(20), false) }
         })
         .unwrap();
-        assert_eq!(out, SlaTrend { five: Some(95), twenty: Some(95) });
+        assert_eq!(out, SlaTrend { five: Some(95), twenty: Some(95), five_total: Some(20), twenty_total: Some(20) });
         assert_eq!(seen.borrow().len(), 4);
         assert!(seen.borrow()[1].ends_with(r#"AND ("Time to resolution" = everBreached())"#));
         assert_eq!(trend_text(&out), "5d 95% · 20d 95%");
-        assert_eq!(trend_text(&SlaTrend { five: None, twenty: Some(80) }), "5d — · 20d 80%");
+        assert_eq!(trend_text(&SlaTrend { twenty: Some(80), ..Default::default() }), "5d — · 20d 80%");
 
         // A window with nothing completed costs one count and shows "—".
         seen.borrow_mut().clear();
@@ -477,7 +541,7 @@ mod tests {
             seen.borrow_mut().push(jql.to_owned());
             (Some(0), false)
         });
-        assert_eq!(out, Some(SlaTrend::default()));
+        assert_eq!(out, Some(SlaTrend { five_total: Some(0), twenty_total: Some(0), ..Default::default() }));
         assert_eq!(seen.borrow().len(), 2);
 
         // A rejected breach query latches SLA off and stops.
@@ -486,7 +550,9 @@ mod tests {
             seen.borrow_mut().push(jql.to_owned());
             if jql.contains("everBreached") { (None, true) } else { (Some(3), false) }
         });
-        assert!(latch && out == Some(SlaTrend::default()) && seen.borrow().len() == 2);
+        assert!(
+            latch && out == Some(SlaTrend { five_total: Some(3), ..Default::default() }) && seen.borrow().len() == 2
+        );
         assert!(sla_trend(&c, today, &mut latch, &|_| panic!("latched")).is_none());
         let mut fresh = false;
         assert!(

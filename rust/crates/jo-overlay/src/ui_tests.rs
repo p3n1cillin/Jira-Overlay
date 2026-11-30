@@ -13,7 +13,7 @@ use egui_kittest::kittest::{By, NodeT, Queryable};
 use jo_core::config::{self, Config};
 use serde_json::{Value, json};
 
-use crate::app::{Options, OverlayApp, Services, UiEvent};
+use crate::app::{OPEN_HOLD_FRAMES, OPEN_IN, OPEN_OUT, OpenPhase, Options, OverlayApp, Services, UiEvent};
 use crate::model::{Desk, Issue, Queue, Snapshot};
 use crate::poll::PollEvent;
 use crate::state::Tone;
@@ -346,8 +346,14 @@ fn snooze_menu_and_footer_quit() {
     f.click("Snooze alerts");
     assert!(f.app().snooze_popup);
     f.click("Snooze 30 min");
-    assert!(f.app().st.status.0.starts_with("Snoozed until "));
-    f.click("Snooze alerts");
+    assert!(f.app().st.status.0.starts_with("Snoozed · ") && f.app().st.status.0.ends_with(" left"));
+    // The moon now says the same, counting down, and is named as it reads.
+    let moon = f
+        .labels(Role::Button)
+        .into_iter()
+        .find(|l| l.starts_with("Snoozed · ") && l.ends_with(" left — click to resume alerts"))
+        .expect("the snoozed moon button");
+    f.click(&moon);
     assert!(f.app().st.snooze_until.is_none(), "a second click cancels the snooze");
     f.click("Quit");
     assert!(f.app().closing);
@@ -463,8 +469,7 @@ fn settings_are_opaque_and_a_saved_transparency_applies_at_once() {
     f.steps(2);
     assert_eq!(f.app().st.alpha, 0.8);
     f.click("Settings");
-    std::thread::sleep(crate::state::FADE);
-    f.steps(2);
+    finish_opening(&mut f);
     assert_eq!(f.app().st.alpha, 1.0, "Settings never show the desktop through their text");
     f.app().settings.as_mut().unwrap().form.alpha = 0.6;
     f.click("✓  Save");
@@ -472,6 +477,188 @@ fn settings_are_opaque_and_a_saved_transparency_applies_at_once() {
     f.steps(3);
     assert!(!f.app().st.in_settings);
     assert!((f.app().st.alpha - 0.6).abs() < 1e-6, "the new transparency, without a hide/show: {}", f.app().st.alpha);
+}
+
+/// Run frames until the Settings fade-through is over.
+fn finish_opening(f: &mut Fixture) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while f.app().opening.is_some() {
+        assert!(Instant::now() < until, "the opening finishes");
+        std::thread::sleep(Duration::from_millis(5));
+        f.steps(1);
+    }
+}
+
+/// Pretend the current phase of the opening began `by` earlier.
+fn age_opening(f: &mut Fixture, by: Duration) {
+    let open = f.app().opening.as_mut().expect("opening");
+    open.began -= by;
+}
+
+fn phase(f: &mut Fixture) -> Option<OpenPhase> {
+    f.app().opening.map(|o| o.phase)
+}
+
+/// Exactly one frame of `logic` per tick (a kittest step can run several
+/// passes when new widgets appear), so phases can be checked one by one.
+fn tick(f: &mut Fixture, n: usize) {
+    let ctx = f.harness.ctx.clone();
+    for _ in 0..n {
+        f.app().logic(&ctx);
+    }
+}
+
+/// A shown overlay at 0.8 alpha with one queue row, settled.
+fn translucent_overlay() -> (Fixture, crate::placement::Rect) {
+    let mut config = wiring_config();
+    config["alpha"] = json!(0.8);
+    let mut f = fixture(config);
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 3)], &[]));
+    std::thread::sleep(crate::state::FADE);
+    f.steps(3);
+    assert_eq!(f.app().st.alpha, 0.8);
+    let compact = f.app().rect;
+    (f, compact)
+}
+
+#[test]
+fn opening_settings_fades_through_to_the_settings_rect() {
+    let (mut f, compact) = translucent_overlay();
+    f.app().toggle_settings();
+    assert_eq!(phase(&mut f), Some(OpenPhase::Out));
+    assert_eq!(f.app().rect, compact, "no resize while it can be seen");
+    assert!(f.app().st.fade.is_none(), "the fade-through owns the alpha");
+    let target = f.app().opening.unwrap().target;
+    assert_ne!(target, compact);
+    f.steps(1);
+    assert!(f.app().st.alpha <= 0.8 && f.app().st.mapped);
+    assert!(!f.app().showing_settings() && f.has_text("Open 3"), "the compact view fades out");
+
+    age_opening(&mut f, OPEN_OUT);
+    tick(&mut f, 1);
+    assert_eq!(phase(&mut f), Some(OpenPhase::Hold));
+    assert_eq!((f.app().st.alpha, f.app().rect), (0.0, target), "jumped while invisible");
+    assert!(f.app().showing_settings());
+    tick(&mut f, OPEN_HOLD_FRAMES as usize);
+    assert_eq!(phase(&mut f), Some(OpenPhase::In));
+    age_opening(&mut f, OPEN_IN);
+    tick(&mut f, 1);
+    assert!(f.app().opening.is_none());
+    assert_eq!((f.app().st.alpha, f.app().rect), (1.0, target), "opaque at the settings rect");
+    assert!(!f.app().st.geom_animating && f.app().geom.is_none());
+    f.steps(1);
+    assert!(f.app().st.in_settings && f.has_text("Reconfigure credentials…"));
+
+    // Closing still collapses (smoothly: a shrink never exposes new area).
+    f.app().toggle_settings();
+    assert!(f.app().geom.as_ref().is_some_and(|g| g.closing && g.to == compact));
+    std::thread::sleep(crate::app::SETTINGS_MS.max(crate::state::FADE));
+    f.steps(3);
+    assert_eq!((f.app().rect, f.app().st.alpha), (compact, 0.8));
+    assert!(f.app().settings.is_none() && f.has_text("Open 3"));
+}
+
+#[test]
+fn reduced_motion_opens_settings_at_once() {
+    let (mut f, compact) = translucent_overlay();
+    f.app().st.motion = false;
+    f.app().toggle_settings();
+    assert!(f.app().opening.is_none() && f.app().geom.is_none());
+    assert_ne!(f.app().rect, compact);
+    assert_eq!(f.app().st.alpha, 1.0);
+    assert!(f.app().showing_settings());
+    f.app().toggle_settings();
+    assert_eq!((f.app().rect, f.app().st.alpha), (compact, 0.8));
+    assert!(f.app().settings.is_none());
+}
+
+#[test]
+fn closing_settings_mid_opening_goes_straight_back() {
+    // While still fading out: the window never moved.
+    let (mut f, compact) = translucent_overlay();
+    f.app().toggle_settings();
+    f.steps(1);
+    f.app().toggle_settings();
+    assert!(f.app().opening.is_none() && f.app().geom.is_none() && f.app().settings.is_none());
+    assert!(!f.app().st.in_settings && !f.app().st.geom_animating);
+    assert_eq!(f.app().rect, compact);
+    std::thread::sleep(crate::state::FADE);
+    f.steps(3);
+    assert_eq!(f.app().st.alpha, 0.8, "back to its own transparency, not stuck");
+    assert!(f.has_text("Open 3"));
+
+    // While invisible at the settings rect: straight back to compact.
+    f.app().toggle_settings();
+    age_opening(&mut f, OPEN_OUT);
+    tick(&mut f, 1);
+    assert_eq!(phase(&mut f), Some(OpenPhase::Hold));
+    f.app().toggle_settings();
+    assert_eq!(f.app().rect, compact);
+    assert!(f.app().opening.is_none() && f.app().geom.is_none());
+    std::thread::sleep(crate::state::FADE);
+    f.steps(3);
+    assert_eq!(f.app().st.alpha, 0.8);
+
+    // Once fading in: the usual collapse.
+    f.app().toggle_settings();
+    age_opening(&mut f, OPEN_OUT);
+    tick(&mut f, 1 + OPEN_HOLD_FRAMES as usize);
+    assert_eq!(phase(&mut f), Some(OpenPhase::In));
+    f.app().toggle_settings();
+    assert!(f.app().opening.is_none() && f.app().geom.as_ref().is_some_and(|g| g.closing));
+    std::thread::sleep(crate::app::SETTINGS_MS.max(crate::state::FADE));
+    f.steps(3);
+    assert_eq!((f.app().rect, f.app().st.alpha), (compact, 0.8));
+    assert!(f.app().settings.is_none());
+}
+
+#[test]
+fn hiding_mid_opening_loses_nothing() {
+    for phase_reached in [OpenPhase::Out, OpenPhase::Hold, OpenPhase::In] {
+        let (mut f, compact) = translucent_overlay();
+        f.app().toggle_settings();
+        if phase_reached != OpenPhase::Out {
+            age_opening(&mut f, OPEN_OUT);
+            tick(&mut f, 1);
+        }
+        if phase_reached == OpenPhase::In {
+            tick(&mut f, OPEN_HOLD_FRAMES as usize);
+        }
+        assert_eq!(phase(&mut f), Some(phase_reached));
+        let tx = f.app().tx.clone();
+        tx.send(UiEvent::Hotkey).unwrap();
+        f.steps(1);
+        assert!(f.app().opening.is_none() && !f.app().st.in_settings, "{phase_reached:?}");
+        assert_eq!(f.app().rect, compact, "{phase_reached:?}");
+        std::thread::sleep(crate::state::FADE);
+        f.steps(2);
+        assert!(!f.app().st.visible && !f.app().st.mapped && f.app().st.alpha == 0.0, "{phase_reached:?}");
+        tx.send(UiEvent::Hotkey).unwrap();
+        f.steps(1);
+        std::thread::sleep(crate::state::FADE);
+        f.steps(3);
+        assert!(f.app().st.visible && f.app().st.mapped, "{phase_reached:?}");
+        assert_eq!(f.app().st.alpha, 0.8, "{phase_reached:?}");
+        assert!(f.has_text("Open 3"), "{phase_reached:?}");
+    }
+}
+
+#[test]
+fn opening_settings_while_hidden_skips_the_fade_out() {
+    let mut config = wiring_config();
+    config["alwaysVisible"] = json!(false);
+    let mut f = fixture(config);
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 3)], &[]));
+    assert!(!f.app().st.visible);
+    f.app().toggle_settings();
+    let target = f.app().opening.unwrap().target;
+    assert_eq!(phase(&mut f), Some(OpenPhase::Hold));
+    assert_eq!(f.app().rect, target, "moved before it was ever visible");
+    assert!(f.app().st.visible && f.app().st.mapped && f.app().st.alpha == 0.0);
+    finish_opening(&mut f);
+    assert_eq!((f.app().rect, f.app().st.alpha), (target, 1.0));
 }
 
 #[test]
@@ -670,20 +857,21 @@ fn at_risk_gets_its_own_line_under_the_completed_row_and_opens_its_jql() {
     let mut f = fixture(wiring_config());
     f.steps(2);
     let mut snap = snapshot(&[("Open", 0)], &[]);
-    snap.at_risk = Some(AtRisk { count: 2, tickets: vec![("SD-1".into(), None), ("SD-2".into(), None)] });
-    snap.sla_trend = Some(SlaTrend { five: Some(94), twenty: Some(95) });
+    snap.at_risk =
+        Some(AtRisk { count: 2, tickets: vec![("SD-1".into(), None), ("SD-2".into(), None)], breach_at_ms: None });
+    snap.sla_trend = Some(SlaTrend { five: Some(94), twenty: Some(95), ..Default::default() });
     f.feed(snap);
     let risk = "⚠ 2 tickets near SLA breach";
     assert!(f.has_text(risk));
     assert_eq!(f.app().st.sla_trend.as_deref(), Some("5d 94% · 20d 95%"));
-    let (line, done) = (f.harness.get_by_label(risk).rect(), f.harness.get_by_label("✓  Completed today — 5").rect());
+    let (line, done) = (f.harness.get_by_label(risk).rect(), f.harness.get_by_label("5 completed today").rect());
     assert!(line.top() >= done.bottom() - 0.5, "a line of its own, under the completed row: {line:?} {done:?}");
     assert_eq!(line.left(), done.left(), "with the same left edge");
     f.click(risk);
     let urls = f.platform.with(|r| r.urls.clone());
     assert_eq!(urls.len(), 1, "the at-risk label takes the click, not the completed row: {urls:?}");
     assert!(urls[0].contains("running%28%29") && urls[0].contains("remaining%28%2230m%22%29"), "{urls:?}");
-    f.click("✓  Completed today — 5");
+    f.click("5 completed today");
     assert!(f.platform.with(|r| r.urls[1].contains("statusCategory%20%3D%20Done")), "the row still opens completed");
 }
 
@@ -1006,7 +1194,7 @@ fn without_slas_the_status_line_shows_only_the_completed_count() {
     snap.at_risk = None;
     f.feed(snap);
     assert!(f.app().st.sla.is_none() && f.app().st.at_risk.is_none());
-    assert!(f.has_text("✓  Completed today — 5"));
+    assert!(f.has_text("5 completed today"));
     let sla_text = |t: &String| t.contains("at risk") || t.contains("SLA breach") || t.starts_with("SLA");
     assert!(!f.texts().iter().any(sla_text), "no empty SLA placeholders");
 }
@@ -1035,7 +1223,7 @@ fn a_desk_with_no_queues_says_so() {
     f.steps(2);
     f.feed(Snapshot::default());
     assert!(f.has_text("No queues found in this service desk"));
-    assert!(f.has_text("✓  Completed today — 0"), "the status line still shows");
+    assert!(f.has_text("0 completed today"), "the status line still shows");
     assert!(f.app().st.rows.is_empty());
 }
 
@@ -1099,7 +1287,7 @@ fn the_overlay_is_compact_and_keeps_one_left_and_one_right_edge() {
     assert!((240..=265).contains(&h), "seven queues at 260 px wide: about the older layout's height ({h} px)");
 
     let row = f.harness.get_by_label("In Progress 7").rect();
-    let done = f.harness.get_by_label("✓  Completed today — 5").rect();
+    let done = f.harness.get_by_label("5 completed today").rect();
     let title = f.harness.get_by_label("Open service desk in Jira").rect();
     let gear = f.harness.get_by_label("Settings").rect();
     let live =
@@ -1118,10 +1306,241 @@ fn the_overlay_is_compact_and_keeps_one_left_and_one_right_edge() {
 
     // The at-risk warning is a slim line of its own, adding just its height.
     let mut snap = snapshot(&queues, &[]);
-    snap.at_risk = Some(AtRisk { count: 1, tickets: vec![("SD-1".into(), None)] });
+    snap.at_risk = Some(AtRisk { count: 1, tickets: vec![("SD-1".into(), None)], breach_at_ms: None });
     f.feed(snap);
     f.steps(2);
     let line = f.harness.get_by_label("⚠ 1 ticket near SLA breach").rect();
     assert_eq!(line.left(), row.left());
     assert_eq!(f.app().rect.h, h + grid::RISK_H as i32, "only the line's own height");
+}
+
+// ── Live texts, schedules and the first open ─────────────────────────────
+
+#[test]
+fn the_overlay_ticks_once_a_second_only_while_a_live_text_shows() {
+    use chrono::TimeZone;
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 1)], &[]));
+    f.steps(2);
+    let now = Instant::now();
+    let wall = chrono::Local.with_ymd_and_hms(2026, 11, 30, 14, 0, 7).unwrap() + chrono::Duration::milliseconds(400);
+    assert!(f.app().st.visible && f.app().st.status_ticks, "shown, saying \"● Live · …\"");
+    assert_eq!(f.app().next_tick(now, wall), Some(now + Duration::from_millis(602)), "just after the next second");
+
+    // A status that doesn't tell the time: no ticking at all...
+    f.app().st.status_ticks = false;
+    assert_eq!(f.app().next_tick(now, wall), None);
+    // ...unless a popup lists ticket ages: then once a minute.
+    f.app().st.tooltip_open = true;
+    assert_eq!(f.app().next_tick(now, wall), Some(now + Duration::from_millis(602) + Duration::from_secs(52)));
+    f.app().st.tooltip_open = false;
+    // Settings open (the next-refresh countdown): every second.
+    f.app().settings = Some(f.app().build_settings());
+    assert_eq!(f.app().next_tick(now, wall), Some(now + Duration::from_millis(602)));
+    f.app().settings = None;
+
+    // Hidden: nothing ticks, whatever it would show.
+    f.app().st.status_ticks = true;
+    f.app().st.visible = false;
+    assert_eq!(f.app().next_tick(now, wall), None);
+}
+
+#[test]
+fn ticket_ages_count_on_while_a_popup_is_open() {
+    let mut issue = crate::model::Issue::new("SD-1", Some("Printer"), "Open");
+    issue.created = Some("2026-11-30T12:00:00.000+0000".into());
+    let at = |mins: i64| {
+        crate::preview::parse_created("2026-11-30T12:00:00.000+0000").unwrap() + chrono::Duration::minutes(mins)
+    };
+    let detail =
+        |mins| match &crate::alerts::popup_lines_at(std::slice::from_ref(&issue), &Default::default(), at(mins))[0] {
+            crate::alerts::PopupLine::Ticket { detail, .. } => detail.clone(),
+            _ => None,
+        };
+    assert_eq!(detail(14).as_deref(), Some("14m"));
+    assert_eq!(detail(15).as_deref(), Some("15m"), "re-rendered a minute later, it has moved on");
+    assert_eq!(detail(125).as_deref(), Some("2h"));
+    assert_eq!(detail(60 * 24 + 1).as_deref(), Some("1d"));
+}
+
+#[test]
+fn the_at_risk_line_counts_down_to_the_nearest_breach() {
+    use crate::view::at_risk_line;
+    let now = 1_000_000;
+    assert_eq!(at_risk_line(1, None, now), "1 ticket near SLA breach", "no SLA clock known: the plain line");
+    assert_eq!(at_risk_line(1, Some(now + 18 * 60_000 + 5_000), now), "1 ticket near SLA breach · 18m left");
+    assert_eq!(at_risk_line(3, Some(now + 40_000), now), "3 tickets near SLA breach · <1m left");
+    assert_eq!(at_risk_line(2, Some(now + 65 * 60_000), now), "2 tickets near SLA breach · 1h 05m left");
+    assert_eq!(at_risk_line(1, Some(now - 1), now), "1 ticket near SLA breach · due now");
+    assert_eq!(at_risk_line(123_456, None, now), "99,999+ tickets near SLA breach", "huge counts stay short");
+
+    // On screen: the line and its accessible name carry the countdown.
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    let mut snap = snapshot(&[("Open", 1)], &[]);
+    let breach = chrono::Utc::now().timestamp_millis() + 18 * 60_000 + 30_000;
+    snap.at_risk =
+        Some(crate::model::AtRisk { count: 1, tickets: vec![("SD-1".into(), None)], breach_at_ms: Some(breach) });
+    f.feed(snap);
+    f.steps(2);
+    assert!(f.has_text("⚠ 1 ticket near SLA breach · 18m left"));
+    assert!(f.app().next_tick(Instant::now(), chrono::Local::now()).is_some(), "it ticks while shown");
+}
+
+#[test]
+fn settings_explain_the_interval_and_count_down_to_the_next_refresh() {
+    use crate::view::{REFRESH_NOTE, next_stats_text};
+    assert_eq!(crate::poll::LIVE_POLL, Duration::from_secs(5), "the note says 5 s");
+    assert_eq!(crate::poll::TREND_EVERY, Duration::from_secs(15 * 60), "the note says 15 min");
+    assert!(REFRESH_NOTE.contains("every 5 s") && REFRESH_NOTE.contains("15 min"));
+    assert_eq!(next_stats_text(Some(Duration::from_secs(42))), "Next stats refresh in 0:42");
+    assert_eq!(next_stats_text(Some(Duration::from_secs(300))), "Next stats refresh in 5:00");
+    assert_eq!(next_stats_text(Some(Duration::from_secs(7200))), "Next stats refresh in 2:00:00", "any interval");
+    assert_eq!(next_stats_text(Some(Duration::ZERO)), "Stats refresh due with the next poll");
+    assert_eq!(next_stats_text(None), "Stats refresh pending…");
+
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    let mut snap = snapshot(&[("Open", 1)], &[]);
+    snap.next_stats_in = Some(Duration::from_secs(42));
+    f.feed(snap);
+    f.click("Settings");
+    finish_opening(&mut f);
+    f.steps(1);
+    assert!(
+        f.has_text("Next stats refresh in 0:42") || f.has_text("Next stats refresh in 0:41"),
+        "the countdown shows under the choices"
+    );
+    // Refresh now: pending until the forced refresh reports back.
+    f.app().refresh();
+    f.steps(2);
+    assert!(f.has_text("Stats refresh pending…"));
+}
+
+#[test]
+fn the_trend_tooltip_says_what_each_figure_is_based_on() {
+    use crate::model::SlaTrend;
+    use crate::view::trend_rows;
+    let t = SlaTrend { five: Some(94), twenty: Some(101), five_total: Some(82), twenty_total: Some(1) };
+    assert_eq!(
+        trend_rows(&t, true),
+        [
+            ("5 working days".to_owned(), Some(94), Some("82 tickets".to_owned())),
+            ("20 working days".to_owned(), Some(100), Some("1 ticket".to_owned()))
+        ]
+    );
+    let none = trend_rows(&SlaTrend::default(), false);
+    assert_eq!(none[0], ("5 days".to_owned(), None, None), "nothing fetched: no figure, no count");
+}
+
+#[test]
+fn settings_never_read_files_or_the_registry_on_the_opening_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::Local::now().naive_local().format("%Y-%m-%dT%H:%M:%S").to_string();
+    fs::write(
+        dir.path().join("triage_status.json"),
+        json!({"healthy": true, "updatedAt": now, "provenance": {"trainedOnDecisions": 12}}).to_string(),
+    )
+    .unwrap();
+    let mut f = fixture_in(dir, cfg(wiring_config()), FakeJira::new(|_| ok_json(json!({}))), None);
+    wait_for(&mut f, |f| f.app().settings_facts.is_some());
+    // From here the panel is built from the background read: change the
+    // file and the open shows the cached facts, then the fresh ones.
+    let cached = f.app().settings_facts.clone().unwrap();
+    assert!(cached.learner.is_some());
+    fs::remove_file(f.dir.path().join("triage_status.json")).unwrap();
+    f.app().toggle_settings();
+    assert_eq!(f.app().settings.as_ref().unwrap().learner, cached.learner, "the opening frame used the cache");
+    wait_for(&mut f, |f| f.app().settings.as_ref().is_some_and(|p| p.learner.is_none()));
+    assert!(f.app().settings_facts.as_ref().unwrap().learner.is_none(), "and the cache is fresh for next time");
+}
+
+#[test]
+fn the_settings_view_is_laid_out_once_unseen_before_the_first_open() {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    f.feed(snapshot(&[("Open", 1)], &[]));
+    std::thread::sleep(crate::state::FADE);
+    f.steps(2);
+    let fonts_before = f.harness.ctx.fonts(|fonts| fonts.font_atlas_fill_ratio());
+    f.app().prewarm_at = Some(Instant::now() - Duration::from_millis(1));
+    f.steps(1);
+    assert!(f.app().prewarm_at.is_none(), "done once");
+    assert!(f.app().settings.is_none() && !f.app().st.in_settings, "and nothing opened");
+    assert!(!f.has_text("Reconfigure credentials…"), "nothing of it is shown or announced");
+    assert!(f.has_text("Open 1"), "the overlay is as it was");
+    let fonts_after = f.harness.ctx.fonts(|fonts| fonts.font_atlas_fill_ratio());
+    assert!(fonts_after > fonts_before, "glyphs went into the atlas: {fonts_before} -> {fonts_after}");
+    // Busy (Settings already open): it waits rather than drawing over them.
+    f.app().prewarm_at = Some(Instant::now() - Duration::from_millis(1));
+    f.app().toggle_settings();
+    assert!(f.app().prewarm_at.is_none(), "an open does the work itself");
+}
+
+/// A desk that shares nothing with this one: other queue names, another
+/// project key, an SLA field under another name, a minimal config.
+#[test]
+fn a_minimal_config_against_a_different_desk_works_end_to_end() {
+    let jira = FakeJira::new(|req| {
+        let url = req.url.as_str();
+        if url.ends_with("/queue") {
+            ok_json(json!({"values": [
+                {"id": 31, "name": "Triage Inbox", "issueCount": 2},
+                {"id": 32, "name": "Escalations L2 — Network & Telephony", "issueCount": 41},
+                {"id": 33, "name": "Waiting on vendor", "issueCount": 0}]}))
+        } else if url.ends_with("/rest/api/3/field") {
+            ok_json(json!([{"id": "customfield_900", "name": "Respond By"}]))
+        } else if url.ends_with("approximate-count") {
+            ok_json(json!({"count": 3}))
+        } else if url.ends_with("/search/jql") {
+            ok_json(json!({"issues": [], "isLast": true}))
+        } else {
+            ok_json(json!({"values": []}))
+        }
+    });
+    let platform = Arc::new(FakePlatform::default());
+    let svc =
+        Services { platform: platform.clone(), make_transport: jira.make(), latest_release: Arc::new(|| Ok(None)) };
+    let dir = tempfile::tempdir().unwrap();
+    let config = cfg(json!({"domain": "helpdesk.example.org", "email": "x@example.org", "token": "t",
+                            "serviceDeskId": 7, "projectKey": "HELP"}));
+    let app = OverlayApp::new(
+        &egui::Context::default(),
+        dir.path(),
+        config,
+        svc,
+        Box::new(|_, _| {}),
+        Options { hwnd: None, tray: false, poller: true, hotkey: false },
+    );
+    let harness =
+        Harness::builder().with_size([420.0, 1200.0]).with_accessibility_check(false).with_max_steps(8).build_ui_state(
+            |ui, app: &mut OverlayApp<'static>| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    let mut f = Fixture { harness, platform, reasons: Arc::default(), dir };
+    wait_for(&mut f, |f| !f.app().st.rows.is_empty());
+    f.steps(2);
+    assert!(f.has_text("Triage Inbox 2") && f.has_text("Escalations L2 — Network & Telephony 41"));
+    assert!(f.app().alert_picker.is_some(), "no alert queues yet: the first-run picker is offered");
+    f.click("Don't alert me — just show the counts");
+    f.steps(2);
+    let status = f.app().st.status.0.clone();
+    assert!(status.starts_with("● Live · "), "{status}");
+    // The default SLA name doesn't exist on this desk: at-risk degrades.
+    assert!(f.app().st.snap.at_risk.as_ref().is_none_or(|r| r.breach_at_ms.is_none()));
+    assert!(f.app().stats_due.is_some(), "the next stats refresh is known");
+    f.click("Settings");
+    finish_opening(&mut f);
+    f.steps(1);
+    assert!(f.has_text("Triage Inbox"), "Settings list this desk's queues");
+    assert!(
+        !f.texts().iter().any(|t| t.contains("SD-") || t.contains("Newly Opened") && !t.contains("tray")),
+        "nothing of another desk leaks in"
+    );
+    let ctx = f.harness.ctx.clone();
+    f.app().close(&ctx);
 }

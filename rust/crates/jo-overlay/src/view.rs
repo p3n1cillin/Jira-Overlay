@@ -48,8 +48,6 @@ pub mod grid {
     pub const TITLE_LEAD: f32 = 9.0;
 }
 
-pub use grid::{ROW_H, ROW_H_COMPACT};
-
 /// The list's one quick fade-in when the overlay appears or its rows change.
 const REVEAL: f32 = 0.15;
 /// Soft fade at a scrolled list's edges (points).
@@ -59,7 +57,7 @@ const EDGE_FADE: f32 = 14.0;
 /// area less margins, less the header, status line and footer around the
 /// rows; beyond that the rows scroll.
 pub fn rows_cap(work_area_h: f32, chrome_h: f32) -> f32 {
-    (work_area_h - 2.0 * placement::CORNER_INSET - 24.0 - chrome_h).max(ROW_H * 3.0)
+    (work_area_h - 2.0 * placement::CORNER_INSET - 24.0 - chrome_h).max(grid::ROW_H * 3.0)
 }
 
 /// A count as drawn: digits, never wider than "99,999+".
@@ -134,7 +132,8 @@ impl OverlayApp<'_> {
         widgets::vgradient(ui.painter(), full, c::bg_top(), c::bg());
         ui.painter().rect_stroke(full, CornerRadius::ZERO, Stroke::new(1.0, c::border()), StrokeKind::Inside);
         let pad = vec2(grid::PAD_X, grid::PAD_Y);
-        let inner = Rect::from_min_max(full.min + pad, full.max - pad);
+        // Opening Settings, the content rises into place as the window fades in.
+        let inner = Rect::from_min_max(full.min + pad, full.max - pad).translate(vec2(0.0, self.settings_slide(now)));
         let mut actions = Actions { drag_press: bg.is_pointer_button_down_on(), ..Default::default() };
         if bg.double_clicked() {
             actions.snap_nearest = true;
@@ -144,8 +143,9 @@ impl OverlayApp<'_> {
         body.spacing_mut().item_spacing = vec2(0.0, 0.0);
         self.header(&mut body, &mut actions);
         widgets::divider(&mut body, 5.0, 5.0);
-        let in_settings = self.st.in_settings && self.settings.is_some();
-        // Settings and the compact view fade in as they take over.
+        let in_settings = self.showing_settings();
+        // Settings and the compact view fade in as they take over (opening,
+        // the window's own fade-in already does it for Settings).
         let settings_t = ctx.animate_bool_with_time_and_easing(
             Id::unique("settings-fade"),
             in_settings,
@@ -153,7 +153,8 @@ impl OverlayApp<'_> {
             theme::ease_out,
         );
         if in_settings {
-            body.multiply_opacity(settings_t.max(0.05));
+            let opening = self.opening.is_some();
+            body.multiply_opacity(if opening { 1.0 } else { settings_t.max(0.05) });
             self.settings_view(&mut body, &mut actions);
         } else {
             body.multiply_opacity((1.0 - settings_t).max(0.05));
@@ -171,6 +172,7 @@ impl OverlayApp<'_> {
         if pressed && actions.drag_press && (!in_settings || self.drag.is_none()) {
             self.begin_drag();
         }
+        self.prewarm_settings(ui, now);
         self.apply_actions(&ctx, actions);
         self.secondary_windows(&ctx);
     }
@@ -245,7 +247,7 @@ impl OverlayApp<'_> {
         let update = self.updates.can_open();
         let tip = if update { "Settings — an update is available" } else { "Settings" };
         let gear = IconButton {
-            icon: if self.st.in_settings { Icon::Close } else { Icon::Settings },
+            icon: if self.showing_settings() { Icon::Close } else { Icon::Settings },
             label: "Settings",
             color: c::fg_dim(),
             hover_color: c::fg_bright(),
@@ -312,8 +314,9 @@ impl OverlayApp<'_> {
                     a.drag_press = true;
                 }
             }
-            let rows = self.st.rows.clone();
-            let compact = jo_core::config::is_true(&self.config(), "compactRows");
+            // Borrowed for the frame (handed back below), not cloned.
+            let rows = std::mem::take(&mut self.st.rows);
+            let compact = self.shared().read(|c| jo_core::config::is_true(c, "compactRows"));
             let row_h = if compact { grid::ROW_H_COMPACT } else { grid::ROW_H };
             let list_h = rows.len() as f32 * row_h;
             let r = self.rect;
@@ -363,6 +366,8 @@ impl OverlayApp<'_> {
                 }
             }
             self.rows_h = ui.cursor().top() - rows_top;
+            // A poll can't land mid-frame, so nothing replaced them meanwhile.
+            self.st.rows = rows;
             let (alert_hovered, plain_hovered) = hovered;
             self.alert_hover(ui, alert_hovered);
             self.preview_hover(ui.ctx(), plain_hovered, now);
@@ -391,8 +396,14 @@ impl OverlayApp<'_> {
         let width = ui.available_width();
         let (row_h, chip_h) =
             if compact { (grid::ROW_H_COMPACT, grid::CHIP_H_COMPACT) } else { (grid::ROW_H, grid::CHIP_H) };
-        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-        let key = (names.join("\u{1f}"), self.st.shows);
+        // The list's identity (which rows, in which order) without building
+        // a string of every name each frame.
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            rows.iter().for_each(|r| r.name.hash(&mut h));
+            (h.finish(), self.st.shows)
+        };
         let (_, shown) = theme::transition(&ctx, Id::unique("rows-reveal"), key, None, REVEAL, theme::ease_out);
         let radius = CornerRadius::same(theme::R_BUTTON);
         let name_font = theme::regular(9.0);
@@ -447,7 +458,7 @@ impl OverlayApp<'_> {
             let base = if row.is_alert { c::info() } else { c::fg() };
             let name_color = theme::lerp(base, c::fg_bright(), hover * 0.7);
             p.text(optical_left(rect, &name_font), Align2::LEFT_CENTER, &label, name_font.clone(), name_color);
-            widgets::describe(&resp, Role::Button, &format!("{} {}", row.name, row.count));
+            widgets::describe_with(&resp, Role::Button, || format!("{} {}", row.name, row.count));
             let resp = if label != row.name { resp.on_hover_text(&row.name) } else { resp };
             if resp.is_pointer_button_down_on() {
                 a.drag_press = true;
@@ -497,7 +508,8 @@ impl OverlayApp<'_> {
             right -= 10.0;
         }
         // Completed: the tick, the figure, then "completed today" if it
-        // fits, else "done".
+        // fits, else "done". Its accessible name is the long form.
+        let mut name = "Completed today —".to_owned();
         if let Some((n, day)) = self.st.done.clone() {
             let figure = count_text(n);
             let tick = pos2(rect.left() + 5.5, rect.center().y);
@@ -513,28 +525,24 @@ impl OverlayApp<'_> {
             let long = if day == "today" { "completed today".to_owned() } else { format!("completed {day}") };
             let short = if day == "today" { "done".to_owned() } else { format!("done {day}") };
             let x = fig.right() + 4.0;
+            name = format!("{figure} {long}");
             let label = if x + widgets::text_size(ui, &long, &label_font).x <= right { long } else { short };
             let label = widgets::elided(ui, &label, &label_font, (right - x).max(10.0));
             p.text(pos2(x, y), Align2::LEFT_CENTER, &label, label_font.clone(), c::fg_dim());
         } else {
             p.text(pos2(rect.left(), y), Align2::LEFT_CENTER, "Completed today —", label_font.clone(), c::fg_dim());
         }
-        widgets::describe(&resp, Role::Button, &self.st.done_text);
-        let trend = self.st.snap.sla_trend.as_ref().filter(|_| self.st.sla.is_some()).map(|t| (t.five, t.twenty));
+        widgets::describe(&resp, Role::Button, &name);
+        // The trend only with an SLA figure (SLA off or unknown: no trend).
+        let trend = self.st.snap.sla_trend.filter(|_| self.st.sla.is_some());
         let resp = resp.on_hover_ui(|ui| {
             widgets::label(ui, "Open completed tickets in Jira", theme::regular(8.5), c::fg());
-            if let Some((five, twenty)) = trend {
+            if let Some(t) = trend {
+                let weekends_off = crate::stats::weekends_off(&self.config());
                 ui.add_space(4.0);
-                widgets::label(ui, "SLA over the last working days", theme::regular(7.5), c::fg_dim());
+                widgets::label(ui, "SLA on tickets completed before today", theme::regular(7.5), c::fg_dim());
                 let tone = |pct: u8| tone_color(crate::state::sla_tone(i64::from(pct)));
-                widgets::trend_bars(
-                    ui,
-                    &[
-                        ("5 days", five.map(|v| v.clamp(0, 100) as u8)),
-                        ("20 days", twenty.map(|v| v.clamp(0, 100) as u8)),
-                    ],
-                    tone,
-                );
+                widgets::trend_bars(ui, &trend_rows(&t, weekends_off), tone);
             }
         });
         if resp.is_pointer_button_down_on() {
@@ -549,7 +557,9 @@ impl OverlayApp<'_> {
     /// line, only while an open ticket's SLA is about to breach; it opens
     /// those tickets in Jira.
     fn at_risk_row(&mut self, ui: &mut Ui, a: &mut Actions, now: Instant) {
-        let Some(count) = self.st.at_risk.as_ref().and(self.st.snap.at_risk.as_ref()).map(|r| r.count) else {
+        let Some((count, breach_at)) =
+            self.st.at_risk.as_ref().and(self.st.snap.at_risk.as_ref()).map(|r| (r.count, r.breach_at_ms))
+        else {
             return;
         };
         let width = ui.available_width();
@@ -565,11 +575,11 @@ impl OverlayApp<'_> {
         }
         let colour = theme::lerp(c::warn(), c::fg_bright(), hover * 0.4);
         widgets::paint_warning(p, pos2(rect.left() + 5.5, rect.center().y), 11.0, colour);
-        let text = at_risk_text(count);
+        let text = at_risk_line(count, breach_at, chrono::Utc::now().timestamp_millis());
         let shown = widgets::elided(ui, &text, &font, rect.width() - grid::ICON_TEXT);
         let y = optical_left(rect, &font).y;
         p.text(pos2(rect.left() + grid::ICON_TEXT, y), Align2::LEFT_CENTER, &shown, font, colour);
-        widgets::describe(&resp, Role::Button, &format!("⚠ {text}"));
+        widgets::describe_with(&resp, Role::Button, || format!("⚠ {text}"));
         let resp = resp.on_hover_text("Open the tickets whose SLA is about to breach in Jira");
         if resp.is_pointer_button_down_on() {
             a.drag_press = true;
@@ -668,7 +678,9 @@ impl OverlayApp<'_> {
 
     fn footer(&mut self, ui: &mut Ui, a: &mut Actions, now: Instant) {
         let width = ui.available_width();
-        let snoozed = self.now_snoozed();
+        // Snoozed: the moon says what the status line says, counting down.
+        let snooze_tip = self.st.snooze_text().map(|t| format!("{t} — click to resume alerts"));
+        let snoozed = snooze_tip.is_some();
         let buttons = [
             (Icon::Refresh, "Refresh now", c::fg_bright()),
             (Icon::Snooze, "Snooze alerts", c::fg_bright()),
@@ -685,6 +697,11 @@ impl OverlayApp<'_> {
             let rect = Rect::from_center_size(centre, Vec2::splat(grid::ICON_HIT));
             buttons_end = rect.right();
             let active = icon == Icon::Snooze && snoozed;
+            // Its accessible name is the tooltip it shows.
+            let tip = match &snooze_tip {
+                Some(snoozing) if active => snoozing.as_str(),
+                _ => tip,
+            };
             let button = IconButton {
                 icon,
                 label: tip,
@@ -694,7 +711,6 @@ impl OverlayApp<'_> {
                 glyph: grid::ICON,
                 active: active.then(|| theme::alpha(c::warn(), 0.16)),
             };
-            let tip = if active { "Snoozed — click to resume alerts" } else { tip };
             let resp = button.show_at(ui, rect, Id::unique(("footer", icon_key(icon)))).on_hover_text(tip);
             if icon == Icon::Snooze {
                 self.snooze_anchor = Rect::from_center_size(centre, Vec2::splat(grid::ICON_CHIP));
@@ -739,12 +755,47 @@ impl OverlayApp<'_> {
         }
     }
 
+    /// Once, a few seconds after start-up while nothing animates: lay the
+    /// Settings view out unseen (no paint, no input) so its glyphs and sizes
+    /// are rasterised and the font atlas re-uploaded now, not on the frames
+    /// of the first open (that cost made the first opening judder).
+    pub fn prewarm_settings(&mut self, ui: &mut Ui, now: Instant) {
+        let due = self.prewarm_at.is_some_and(|at| now >= at);
+        let busy = self.st.in_settings
+            || self.settings.is_some()
+            || self.opening.is_some()
+            || self.geom.is_some()
+            || self.st.fade.is_some()
+            || self.drag.is_some();
+        if !due || busy {
+            return;
+        }
+        self.prewarm_at = None;
+        self.settings = Some(self.build_settings());
+        let r = self.rect;
+        let area = self.work_area_at(r.x + r.w / 2, r.y + r.h / 2);
+        let target = crate::placement::settings_target(r, area, self.ppp);
+        let size = vec2(target.w as f32, target.h as f32) / self.ppp.max(0.1);
+        let top = grid::PAD_Y + grid::HEADER_H + 10.0;
+        let rect = Rect::from_min_size(
+            ui.max_rect().min + vec2(grid::PAD_X, top),
+            vec2(size.x - 2.0 * grid::PAD_X, (size.y - top - grid::PAD_Y).max(40.0)),
+        );
+        let mut ghost =
+            ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(egui::Align::Min)).invisible());
+        ghost.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        let mut ignored = Actions::default();
+        self.settings_view(&mut ghost, &mut ignored);
+        self.settings = None;
+    }
+
     fn settings_view(&mut self, ui: &mut Ui, a: &mut Actions) {
         let footer_h = 40.0;
         let avail = ui.available_height();
         let can_open = self.updates.can_open();
         let update_status = self.updates.status.clone();
         let hotkey_problem = self.hotkey.as_ref().and_then(|h| h.status().problem());
+        let stats_left = self.stats_due.map(|due| due.saturating_duration_since(Instant::now()));
         let Some(panel) = self.settings.as_mut() else { return };
         egui::ScrollArea::vertical()
             .id_salt("settings-scroll")
@@ -759,12 +810,13 @@ impl OverlayApp<'_> {
                 let fg8 = |ui: &mut Ui, text: &str| widgets::label(ui, text, theme::regular(8.0), c::fg());
 
                 widgets::section(ui, "Stats refresh interval");
-                dim8(ui, "Queue counts update live every 5 s.  This controls how often\nSLA % and Completed Today refresh (heavier queries).");
+                dim8(ui, REFRESH_NOTE);
                 ui.horizontal(|ui| {
                     for (secs, label) in REFRESH_CHOICES {
                         widgets::radio_value(ui, &mut f.refresh, secs, label);
                     }
                 });
+                dim8(ui, &next_stats_text(stats_left));
 
                 widgets::section(ui, "Alerts");
                 ui.add(Check::new(&mut f.notifications, "Desktop notification"));
@@ -1019,10 +1071,47 @@ fn accuracy_table(ui: &mut Ui, view: &crate::learner::AccuracyView) {
     }
 }
 
+/// The trend tooltip's rows: `("5 working days", 94%, "82 tickets")`.
+pub fn trend_rows(t: &crate::model::SlaTrend, weekends_off: bool) -> Vec<(String, Option<u8>, Option<String>)> {
+    use crate::stats::{TREND_DAYS, tickets_text, trend_label};
+    [(TREND_DAYS[0], t.five, t.five_total), (TREND_DAYS[1], t.twenty, t.twenty_total)]
+        .into_iter()
+        .map(|(days, pct, total)| {
+            (trend_label(days, weekends_off), pct.map(|v| v.clamp(0, 100) as u8), total.map(tickets_text))
+        })
+        .collect()
+}
+
+/// What the Settings refresh interval controls (and what it doesn't).
+pub const REFRESH_NOTE: &str = "Queue counts and alerts refresh live every 5 s; the clock ticks every second.\nThis sets how often the heavier SLA %, completed and at-risk figures\nrefresh (the 5/20-day SLA trend at most every 15 min).";
+
+/// Under the interval choices: when the next stats refresh is due.
+pub fn next_stats_text(left: Option<std::time::Duration>) -> String {
+    match left {
+        Some(left) if !left.is_zero() => format!("Next stats refresh in {}", crate::clock::countdown_text(left)),
+        Some(_) => "Stats refresh due with the next poll".to_owned(),
+        None => "Stats refresh pending…".to_owned(),
+    }
+}
+
 /// "1 ticket near SLA breach", "3 tickets near SLA breach".
 pub fn at_risk_text(count: u64) -> String {
     let n = count_text(count);
     if count == 1 { format!("{n} ticket near SLA breach") } else { format!("{n} tickets near SLA breach") }
+}
+
+/// The at-risk line, with the time to the nearest breach counting down
+/// when Jira said (`"… · 18m left"`, `"… · due now"` once it has passed).
+pub fn at_risk_line(count: u64, breach_at_ms: Option<i64>, now_ms: i64) -> String {
+    let text = at_risk_text(count);
+    match breach_at_ms {
+        None => text,
+        Some(at) if at <= now_ms => format!("{text} · due now"),
+        Some(at) => {
+            let left = std::time::Duration::from_millis(u64::try_from(at - now_ms).unwrap_or(0));
+            format!("{text} · {} left", crate::clock::left_text(left))
+        }
+    }
 }
 
 /// A line of text is centred on its line box, whose ascent outweighs its
@@ -1087,6 +1176,6 @@ mod tests {
         assert_eq!(count_text(99_999), "99,999");
         assert_eq!(count_text(100_000), "99,999+");
         assert_eq!(rows_cap(1032.0, 150.0), 1032.0 - 20.0 - 24.0 - 150.0);
-        assert_eq!(rows_cap(200.0, 400.0), ROW_H * 3.0, "never fewer than three rows");
+        assert_eq!(rows_cap(200.0, 400.0), grid::ROW_H * 3.0, "never fewer than three rows");
     }
 }
