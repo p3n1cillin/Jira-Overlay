@@ -25,8 +25,14 @@ pub fn elided(ui: &Ui, text: &str, font: &FontId, max_width: f32) -> String {
 /// Mark a hand-drawn widget for screen readers (and tests).
 pub fn describe(resp: &Response, kind: Role, label: &str) {
     let enabled = resp.enabled();
-    let label = label.to_owned();
-    resp.widget_info(move || WidgetInfo::labeled(kind, enabled, label.clone()));
+    // Only built when a screen reader or an event asks (no per-frame copy).
+    resp.widget_info(|| WidgetInfo::labeled(kind, enabled, label));
+}
+
+/// As [`describe`], formatting the name only when something asks for it.
+pub fn describe_with(resp: &Response, kind: Role, label: impl Fn() -> String) {
+    let enabled = resp.enabled();
+    resp.widget_info(|| WidgetInfo::labeled(kind, enabled, label()));
 }
 
 /// How far a widget's hover highlight has faded in (eased, 120 ms).
@@ -50,21 +56,7 @@ pub struct Clickable<'a> {
     pub min_size: Vec2,
 }
 
-impl<'a> Clickable<'a> {
-    pub fn new(text: &'a str, font: FontId, color: Color32) -> Self {
-        Self {
-            text,
-            font,
-            color,
-            hover_color: color,
-            bg: None,
-            hover_bg: None,
-            pad: Vec2::ZERO,
-            label: None,
-            min_size: Vec2::ZERO,
-        }
-    }
-
+impl Clickable<'_> {
     pub fn size(&self, ui: &Ui) -> Vec2 {
         (text_size(ui, self.text, &self.font) + self.pad * 2.0).max(self.min_size)
     }
@@ -211,15 +203,6 @@ pub fn label(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Response 
     ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).wrap())
 }
 
-/// Left-aligned single line painted into an allocated rect.
-pub fn line(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Rect {
-    let size = text_size(ui, text, &font);
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(size.x), size.y), Sense::hover());
-    ui.painter().text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, text, font, color);
-    describe(&resp, Role::Label, text.trim());
-    rect
-}
-
 const BOX: f32 = 16.0;
 const BOX_GAP: f32 = 8.0;
 
@@ -336,12 +319,6 @@ pub fn radio_value<V: PartialEq>(ui: &mut Ui, current: &mut V, value: V, text: i
     resp
 }
 
-/// A soft drop shadow under a popup panel at `rect`.
-pub fn shadow(ui: &Ui, rect: Rect) {
-    let shadow = egui::Shadow { offset: [0, 3], blur: 12, spread: 0, color: c::shadow() };
-    ui.painter().add(shadow.as_shape(rect, CornerRadius::same(theme::R_POPUP)));
-}
-
 // ── Surfaces ─────────────────────────────────────────────────────────────
 
 /// A rectangle filled with a vertical gradient (`top` to `bottom`).
@@ -399,15 +376,22 @@ pub fn figures_width(p: &Painter, text: &str, font: &FontId) -> f32 {
     figure_cells(p, text, font).iter().sum()
 }
 
-/// Mini horizontal bars (label, percentage) for the SLA trend tooltip.
-pub fn trend_bars(ui: &mut Ui, bars: &[(&str, Option<u8>)], colour: impl Fn(u8) -> Color32) {
+/// Mini horizontal bars (label, percentage, note such as "82 tickets") for
+/// the SLA trend tooltip.
+pub fn trend_bars(ui: &mut Ui, bars: &[(String, Option<u8>, Option<String>)], colour: impl Fn(u8) -> Color32) {
     let font = theme::regular(8.0);
     let figure = theme::bold(8.0);
-    let label_w = bars.iter().map(|(l, _)| text_size(ui, l, &font).x).fold(0.0, f32::max) + 8.0;
-    for (label, pct) in bars {
-        let (rect, _) = ui.allocate_exact_size(vec2(200.0, 16.0), Sense::hover());
+    let label_w = bars.iter().map(|(l, _, _)| text_size(ui, l, &font).x).fold(0.0, f32::max) + 8.0;
+    let note_w =
+        bars.iter().filter_map(|(_, _, n)| n.as_deref()).map(|n| text_size(ui, n, &font).x + 8.0).fold(0.0, f32::max);
+    for (label, pct, note) in bars {
+        let (row, _) = ui.allocate_exact_size(vec2(200.0 + note_w, 16.0), Sense::hover());
         let p = ui.painter();
-        p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, *label, font.clone(), c::fg_dim());
+        if let Some(note) = note {
+            p.text(pos2(row.right(), row.center().y), Align2::RIGHT_CENTER, note, font.clone(), c::fg_dim());
+        }
+        let rect = Rect::from_min_max(row.min, pos2(row.right() - note_w, row.bottom()));
+        p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, label, font.clone(), c::fg_dim());
         let track = Rect::from_min_max(
             pos2(rect.left() + label_w, rect.center().y - 2.0),
             pos2(rect.right() - 38.0, rect.center().y + 2.0),
@@ -475,23 +459,22 @@ pub fn paint_icon(p: &Painter, icon: Icon, centre: Pos2, size: f32, color: Color
     let at = |x: f32, y: f32| centre + vec2(x * s, y * s);
     match icon {
         Icon::Refresh => {
-            // An open circle with its gap at the upper right, travelling
-            // clockwise into a chevron arrowhead just right of the top.
-            let r = 0.36 * s;
-            let (start, end) = (-PI / 12.0, TAU - 5.0 * PI / 12.0);
-            let arc: Vec<Pos2> = (0..=40)
-                .map(|i| {
-                    let a = start + (end - start) * i as f32 / 40.0;
-                    centre + vec2(a.cos(), a.sin()) * r
-                })
-                .collect();
+            // One clockwise arc ending at the top in a small filled
+            // arrowhead pointing right, a clear gap after its tip (↻). The
+            // head adds weight above the circle, so the circle sits a touch
+            // low to look centred in its chip.
+            let (r, len, half) = (0.34 * s, 0.28 * s, 0.21 * s);
+            let o = centre + vec2(0.0, 0.04 * s);
+            let on = |a: f32| o + vec2(a.cos(), a.sin()) * r;
+            let tip = o + vec2(len, -r);
+            let start = (tip - o).angle() + 45f32.to_radians();
+            // Ends just past the top, under the head's base (no cap shows).
+            let end = TAU - PI / 2.0 + 0.06;
+            let arc: Vec<Pos2> = (0..=48).map(|i| on(start + (end - start) * i as f32 / 48.0)).collect();
             p.add(Shape::line(arc, stroke));
-            let tip = centre + vec2(end.cos(), end.sin()) * r;
-            let along = vec2(-end.sin(), end.cos());
-            let out = vec2(end.cos(), end.sin());
-            let head = 0.22 * s;
-            let back = tip - along * head;
-            p.add(Shape::line(vec![back + out * head * 0.9, tip, back - out * head * 0.9], stroke));
+            let base = o + vec2(0.0, -r);
+            let head = vec![tip, base + vec2(0.0, half), base - vec2(0.0, half)];
+            p.add(Shape::convex_polygon(head, color, Stroke::NONE));
         }
         Icon::Snooze => {
             // A crescent moon: the outer circle less an offset inner one.

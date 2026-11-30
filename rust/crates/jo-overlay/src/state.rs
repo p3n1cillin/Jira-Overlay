@@ -11,6 +11,7 @@ use jo_core::config::{self, Config};
 use serde_json::{Map, Value};
 
 use crate::alerts::{self, SeenSet};
+use crate::clock;
 use crate::learner::Suggestions;
 use crate::links;
 use crate::model::Snapshot;
@@ -34,7 +35,8 @@ pub const RISK_PULSE: Duration = Duration::from_millis(1800);
 /// (or, at most once a minute, any good poll), only while shown.
 pub const LIVE_PULSE: Duration = Duration::from_millis(900);
 pub const LIVE_HEARTBEAT: Duration = Duration::from_secs(60);
-pub const RELATIVE_TIME_EVERY: Duration = Duration::from_secs(30);
+/// Data older than this reads "Updated Nm ago" instead of "Live".
+pub const STALE_AFTER: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -73,9 +75,6 @@ pub struct OverlayState {
     pub rows: Vec<RowView>,
     pub empty_note: Option<&'static str>,
     pub status: (String, Tone),
-    pub done_text: String,
-    /// `"✓  5 done"`: the same figure when the row also carries at-risk.
-    pub done_short: String,
     /// Completed count and its day ("today", or "Fri" at weekends) once a
     /// poll has landed.
     pub done: Option<(u64, String)>,
@@ -122,8 +121,12 @@ pub struct OverlayState {
     pub pulses: HashMap<String, Instant>,
     /// When the at-risk label appeared (its one-off attention pulse).
     pub at_risk_since: Option<Instant>,
-    /// Local time of the last good poll (the "Live" stamp).
-    live_at: Option<DateTime<Local>>,
+    /// A good poll has landed (the status can read "Live").
+    live: bool,
+    /// The wall-clock second the status text was last rendered for.
+    status_second: i64,
+    /// The status tells the time (clock, countdown or age), so it ticks.
+    pub status_ticks: bool,
     /// When the "Live" dot last pulsed.
     pub live_pulse: Option<Instant>,
     /// Times the overlay has been shown (each show fades the rows in again).
@@ -139,8 +142,6 @@ impl OverlayState {
             rows: Vec::new(),
             empty_note: None,
             status: ("Connecting…".into(), Tone::Dim),
-            done_text: "✓  Completed today — —".into(),
-            done_short: "✓  — done".into(),
             done: None,
             sla: None,
             sla_trend: None,
@@ -171,7 +172,9 @@ impl OverlayState {
             motion: true,
             pulses: HashMap::new(),
             at_risk_since: None,
-            live_at: None,
+            live: false,
+            status_second: i64::MIN,
+            status_ticks: false,
             live_pulse: None,
             shows: 0,
         }
@@ -289,12 +292,9 @@ impl OverlayState {
         }
         self.prev_newly = Some(newly_count);
         self.last_refresh = Some(now);
-        self.live_at = Some(Local::now());
+        self.live = true;
 
         let day = stats::working_day_window(stats::today(), stats::weekends_off(&cfg)).1;
-        self.done_text = format!("✓  Completed {day} — {}", self.snap.completed_today);
-        let suffix = if day == "today" { String::new() } else { format!(" {day}") };
-        self.done_short = format!("✓  {} done{suffix}", self.snap.completed_today);
         self.done = Some((self.snap.completed_today, day.to_string()));
         let due = self.live_pulse.is_none_or(|at| now.saturating_duration_since(at) >= LIVE_HEARTBEAT);
         if self.motion && self.visible && (changed || due) {
@@ -304,13 +304,13 @@ impl OverlayState {
         self.sla_trend = self.sla.as_ref().and(self.snap.sla_trend.as_ref()).map(stats::trend_text);
         self.at_risk_update(&cfg, notify && !snoozed, now, platform);
 
-        let tray_queue = tray_queue(&cfg);
+        let tray_queue = tray_queue(&cfg, &self.snap.queues);
         let wanted = tray_queue.to_lowercase();
         let tray_count = self
             .snap
             .queues
             .iter()
-            .find(|q| q.name.to_lowercase().contains(&wanted))
+            .find(|q| tray_queue != ALERT_TOTAL && q.name.to_lowercase().contains(&wanted))
             .map_or(newly_count, |q| self.snap.reconciled.get(&q.name).copied().unwrap_or(q.issue_count));
         self.set_tray((tray_count, newly_count > 0, tray_queue));
 
@@ -323,20 +323,7 @@ impl OverlayState {
     fn present(&mut self, now: Instant, has_new_alert: bool) {
         let cfg = self.config();
         let snoozed = self.is_snoozed();
-        self.status = if self.snap.conn_error {
-            ("Reconnecting…".into(), Tone::Warn)
-        } else if self.body_error.is_some() {
-            ("Tap ↻ to retry".into(), Tone::Alert)
-        } else if snoozed {
-            let until = self.snooze_until.map(|u| u.format("%H:%M").to_string()).unwrap_or_default();
-            (format!("Snoozed until {until}"), Tone::Warn)
-        } else if !self.snap.alert_queues_missing.is_empty() {
-            (format!("Alert queue not found: {}", self.snap.alert_queues_missing.join(", ")), Tone::Warn)
-        } else if let Some(at) = self.live_at {
-            (format!("● Live · {}", at.format("%H:%M:%S")), Tone::Ok)
-        } else {
-            self.status.clone()
-        };
+        self.redo_status(now);
 
         // Settings and transitions manage the window themselves.
         if self.in_settings || self.geom_animating {
@@ -573,18 +560,72 @@ impl OverlayState {
         self.present(now, false);
     }
 
-    /// Flag stale data when polls have stopped landing (every 30 s).
-    pub fn relative_time(&mut self, now: Instant) {
-        let Some(last) = self.last_refresh else { return };
-        if self.snap.error_msg.is_some() || self.snap.conn_error || self.is_snoozed() {
+    /// Time left in the snooze (`None`: not snoozed).
+    pub fn snooze_left(&mut self) -> Option<Duration> {
+        let until = self.snooze_until?;
+        let left = (until - Local::now()).to_std().ok().filter(|d| !d.is_zero());
+        if left.is_none() {
+            self.snooze_until = None;
+        }
+        left
+    }
+
+    /// `"Snoozed · 14:32 left"` while snoozed.
+    pub fn snooze_text(&mut self) -> Option<String> {
+        self.snooze_left().map(|left| format!("Snoozed · {} left", clock::countdown_text(left)))
+    }
+
+    /// Re-render the status line now, whatever second it is.
+    pub fn redo_status(&mut self, now: Instant) {
+        self.status_second = i64::MIN;
+        self.refresh_status(now);
+    }
+
+    /// Re-render the status line once per wall-clock second (the live
+    /// clock, the snooze countdown and "Updated Nm ago" all tell the time).
+    pub fn refresh_status(&mut self, now: Instant) {
+        let wall = Local::now();
+        if wall.timestamp() == self.status_second {
             return;
         }
-        let secs = now.saturating_duration_since(last).as_secs();
-        if secs >= 90 {
-            let rel = if secs < 3600 { format!("{}m", secs / 60) } else { format!("{}h", secs / 3600) };
-            self.status = (format!("Updated {rel} ago"), Tone::Warn);
+        self.status_second = wall.timestamp();
+        let (status, ticks) = self.status_at(now, wall);
+        self.status_ticks = ticks;
+        if self.status != status {
+            self.status = status;
         }
     }
+
+    /// The status line now, and whether it tells the time.
+    fn status_at(&mut self, now: Instant, wall: DateTime<Local>) -> ((String, Tone), bool) {
+        if self.snap.conn_error {
+            return (("Reconnecting…".into(), Tone::Warn), false);
+        }
+        if self.body_error.is_some() {
+            return (("Tap ↻ to retry".into(), Tone::Alert), false);
+        }
+        if let Some(text) = self.snooze_text() {
+            return ((text, Tone::Warn), true);
+        }
+        let age = self.last_refresh.map(|last| now.saturating_duration_since(last));
+        if let Some(age) = age.filter(|a| *a >= STALE_AFTER) {
+            return ((format!("Updated {} ago", stale_age(age)), Tone::Warn), true);
+        }
+        if !self.snap.alert_queues_missing.is_empty() {
+            let text = format!("Alert queue not found: {}", self.snap.alert_queues_missing.join(", "));
+            return ((text, Tone::Warn), false);
+        }
+        if self.live {
+            return ((format!("● Live · {}", clock::clock_text(wall, clock::twelve_hour())), Tone::Ok), true);
+        }
+        (self.status.clone(), false)
+    }
+}
+
+/// How old stale data is: `"2m"` under an hour, then `"2h"`.
+pub fn stale_age(age: Duration) -> String {
+    let secs = age.as_secs();
+    if secs < 3600 { format!("{}m", secs / 60) } else { format!("{}h", secs / 3600) }
 }
 
 /// An SLA percentage's colour: 95+ good, 80+ a warning, else an alert.
@@ -598,11 +639,23 @@ pub fn sla_tone(pct: i64) -> Tone {
     }
 }
 
-/// The tray badge's queue: `trayBadgeQueue`, or "Newly Opened" when absent
-/// or empty (deliberate change: an empty name matched every queue).
-pub fn tray_queue(cfg: &Config) -> String {
+/// The tray badge's name when it counts every alert queue together.
+pub const ALERT_TOTAL: &str = "Alert queues";
+
+/// The tray badge's queue: `trayBadgeQueue`. When that is absent or empty
+/// (an empty name used to match every queue): a queue called "Newly Opened"
+/// if this desk has one (the long-standing default), else the first alert
+/// queue, else every alert queue together ([`ALERT_TOTAL`]), so a desk
+/// with other queue names never shows a name it doesn't have.
+pub fn tray_queue(cfg: &Config, queues: &[crate::model::Queue]) -> String {
     match config::get_str(cfg, "trayBadgeQueue", "") {
-        "" => "Newly Opened".to_owned(),
+        "" => {
+            let legacy = queues.iter().any(|q| q.name.eq_ignore_ascii_case("Newly Opened"));
+            if legacy {
+                return "Newly Opened".to_owned();
+            }
+            util::alert_queues(cfg).into_iter().next().unwrap_or_else(|| ALERT_TOTAL.to_owned())
+        }
         name => name.to_owned(),
     }
 }
@@ -632,16 +685,6 @@ pub fn fit_title(desk: &str, avail: f32, measure: impl Fn(&str) -> f32) -> Strin
         name.pop();
     }
     format!("● {}…", name.iter().collect::<String>())
-}
-
-/// Queue row label: names longer than the width allows are cut.
-pub fn row_label(name: &str, overlay_width: i64) -> String {
-    let max_chars = 12.max((overlay_width - 100).div_euclid(7)) as usize;
-    if name.chars().count() <= max_chars {
-        name.to_owned()
-    } else {
-        format!("{}…", util::take_chars(name, max_chars - 1))
-    }
 }
 
 #[cfg(test)]
@@ -692,7 +735,7 @@ mod tests {
         assert!(s.flashes.contains_key("Open"), "a changed count flashes its row");
         assert_eq!(s.status.1, Tone::Ok);
         assert!(s.status.0.starts_with("● Live · "));
-        assert_eq!(s.done_text, "✓  Completed today — 5");
+        assert_eq!(s.done, Some((5, "today".into())));
         assert_eq!(s.sla, Some(("SLA 98%".into(), Tone::Ok)));
     }
 
@@ -731,7 +774,7 @@ mod tests {
         assert!(s.visible);
         s.snooze(15, now);
         assert!(!s.visible, "snooze hides even dashboard mode");
-        assert!(s.status.0.starts_with("Snoozed until ") && s.status.1 == Tone::Warn);
+        assert!(s.status.0.starts_with("Snoozed · ") && s.status.1 == Tone::Warn);
         s.snap = snap(&[("Open", 2)], &["SD-1", "SD-2"], 2);
         s.update_ui(now, &p);
         assert!(p.with(|r| r.toasts.is_empty() && r.beeps == 0), "no toast or sound while snoozed");
@@ -815,6 +858,7 @@ mod tests {
         let risk = |keys: &[&str]| AtRisk {
             count: keys.len() as u64,
             tickets: keys.iter().map(|k| ((*k).to_owned(), Some(format!("about {k}")))).collect(),
+            breach_at_ms: None,
         };
         let (mut s, _d) = state(json!({"domain": "e.atlassian.net", "projectKey": "SD"}));
         let p = FakePlatform::default();
@@ -874,7 +918,7 @@ mod tests {
         let (mut s, _d) = state(json!({}));
         let p = FakePlatform::default();
         s.snap.sla_compliance = Some(97);
-        s.snap.sla_trend = Some(SlaTrend { five: Some(94), twenty: Some(95) });
+        s.snap.sla_trend = Some(SlaTrend { five: Some(94), twenty: Some(95), ..Default::default() });
         s.update_ui(Instant::now(), &p);
         assert_eq!(s.sla_trend.as_deref(), Some("5d 94% · 20d 95%"));
         s.snap.sla_compliance = None;
@@ -882,7 +926,7 @@ mod tests {
         assert_eq!(s.sla_trend, None, "no SLA figure, no trend");
         s.snap.completed_today = 12;
         s.update_ui(Instant::now(), &p);
-        assert_eq!(s.done_short, "✓  12 done");
+        assert_eq!(s.done.as_ref().map(|d| d.0), Some(12));
     }
 
     #[test]
@@ -947,6 +991,15 @@ mod tests {
         s.snap = snap(&[("Alpha", 7), ("Newly Opened", 2)], &[], 0);
         s.update_ui(Instant::now(), &p);
         assert_eq!(s.tray_pending.take().unwrap(), (2, false, "Newly Opened".into()));
+        // A desk without that queue: its first alert queue, else the total.
+        let (mut s, _d) = state(json!({"alertQueues": ["Triage Inbox"]}));
+        s.snap = snap(&[("Triage Inbox", 4), ("Other", 9)], &[], 4);
+        s.update_ui(Instant::now(), &p);
+        assert_eq!(s.tray_pending.take().unwrap(), (4, true, "Triage Inbox".into()));
+        let (mut s, _d) = state(json!({}));
+        s.snap = snap(&[("Alpha", 7)], &[], 0);
+        s.update_ui(Instant::now(), &p);
+        assert_eq!(s.tray_pending.take().unwrap(), (0, false, ALERT_TOTAL.into()), "no alert queues: the total");
         let (mut s, _d) = state(json!({"trayBadgeQueue": "alp"}));
         s.snap = snap(&[("Alpha", 7)], &[], 0);
         s.update_ui(Instant::now(), &p);
@@ -967,14 +1020,65 @@ mod tests {
         s.tick(now + FADE * 3);
         assert!(!s.mapped && s.alpha == 0.0, "unmapped once faded out");
 
+        // The status counts live: every refresh re-renders it.
         let p = FakePlatform::default();
         s.update_ui(now, &p);
-        s.relative_time(now + Duration::from_secs(89));
-        assert!(s.status.0.starts_with("● Live"));
-        s.relative_time(now + Duration::from_secs(150));
+        s.redo_status(now + Duration::from_secs(89));
+        assert!(s.status.0.starts_with("● Live") && s.status_ticks);
+        s.redo_status(now + Duration::from_secs(150));
         assert_eq!(s.status, ("Updated 2m ago".into(), Tone::Warn));
-        s.relative_time(now + Duration::from_secs(7300));
+        s.redo_status(now + Duration::from_secs(210));
+        assert_eq!(s.status.0, "Updated 3m ago", "the age keeps counting");
+        s.redo_status(now + Duration::from_secs(7300));
         assert_eq!(s.status.0, "Updated 2h ago");
+        assert!(s.status_ticks);
+    }
+
+    #[test]
+    fn the_live_status_tells_the_current_time_and_ticks() {
+        let (mut s, _d) = state(json!({}));
+        let p = FakePlatform::default();
+        let now = Instant::now();
+        assert!(!s.status_ticks, "\"Connecting…\" doesn't tick");
+        s.snap = snap(&[("Q", 1)], &[], 0);
+        s.update_ui(now, &p);
+        let wall = Local::now();
+        let shown = s.status.0.trim_start_matches("● Live · ").to_owned();
+        let expected = [wall, wall + chrono::Duration::seconds(1)].map(|t| clock::clock_text(t, clock::twelve_hour()));
+        assert!(expected.contains(&shown), "the clock shows now ({shown}), not the poll time");
+        assert!(s.status_ticks && s.status.1 == Tone::Ok);
+        // Within the same wall second nothing is re-rendered (no churn).
+        let before = s.status.clone();
+        s.refresh_status(now);
+        assert_eq!(s.status, before);
+        // Reconnecting and errors keep their texts and don't tick.
+        s.snap.conn_error = true;
+        s.update_ui(now, &p);
+        assert_eq!(s.status, ("Reconnecting…".into(), Tone::Warn));
+        assert!(!s.status_ticks);
+    }
+
+    #[test]
+    fn the_snooze_counts_down() {
+        let (mut s, _d) = state(json!({"alwaysVisible": true}));
+        let p = FakePlatform::default();
+        let now = Instant::now();
+        s.snap = snap(&[("Q", 1)], &[], 0);
+        s.update_ui(now, &p);
+        s.snooze(15, now);
+        assert!(s.status_ticks);
+        let text = s.status.0.clone();
+        assert!(text == "Snoozed · 15:00 left" || text == "Snoozed · 14:59 left", "{text}");
+        s.snooze_until = Some(Local::now() + chrono::Duration::seconds(90));
+        s.redo_status(now);
+        assert!(matches!(s.status.0.as_str(), "Snoozed · 1:30 left" | "Snoozed · 1:29 left"), "{}", s.status.0);
+        s.snooze_until = Some(Local::now() + chrono::Duration::minutes(75));
+        s.redo_status(now);
+        assert!(s.status.0.starts_with("Snoozed · 1:1") && s.status.0.ends_with(" left"), "{}", s.status.0);
+        s.snooze_until = Some(Local::now() - chrono::Duration::seconds(1));
+        s.redo_status(now);
+        assert!(s.status.0.starts_with("● Live"), "the snooze ran out: {}", s.status.0);
+        assert_eq!(s.snooze_text(), None);
     }
 
     #[test]
@@ -1046,7 +1150,7 @@ mod tests {
         s.update_ui(now, &p);
         assert!(s.pulses.is_empty(), "nothing pulses on the first poll");
         s.snap = snap(&[("Open", 2), ("Other", 4)], &["SD-1", "SD-2"], 2);
-        s.snap.at_risk = Some(AtRisk { count: 1, tickets: vec![("SD-9".into(), None)] });
+        s.snap.at_risk = Some(AtRisk { count: 1, tickets: vec![("SD-9".into(), None)], breach_at_ms: None });
         s.update_ui(now, &p);
         assert!(s.pulse_t("Open", now).is_some(), "the alert row pulses");
         assert!(s.pulse_t("Other", now).is_none(), "ordinary rows only flash");
@@ -1070,16 +1174,14 @@ mod tests {
     }
 
     #[test]
-    fn title_and_row_labels() {
+    fn the_title_fits_its_space() {
+        // (Row names are cut by measured width in the view; see the
+        // long-names UI test.)
         let measure = |s: &str| s.chars().count() as f32 * 7.0;
         assert_eq!(fit_title("Desk", 200.0, measure), "● D\u{2009}E\u{2009}S\u{2009}K");
         assert_eq!(fit_title("", 200.0, measure), "● J\u{2009}I\u{2009}R\u{2009}A");
         assert_eq!(fit_title("Service Desk", 120.0, measure), "● SERVICE DESK");
         let cut = fit_title("A very long service desk name", 100.0, measure);
         assert!(cut.ends_with('…') && measure(&cut) <= 100.0, "{cut}");
-        assert_eq!(row_label("Short", 260), "Short");
-        let long = "A queue name that is far too long";
-        assert_eq!(row_label(long, 260), format!("{}…", &long[..21]));
-        assert_eq!(row_label(long, 120).chars().count(), 12);
     }
 }

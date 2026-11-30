@@ -18,6 +18,7 @@ use jo_core::lifecycle::{self, Session};
 
 pub mod alerts;
 pub mod app;
+pub mod clock;
 pub mod hotkey;
 pub mod learner;
 pub mod links;
@@ -193,7 +194,8 @@ fn start_background(root: &Path, app: &OverlayApp<'_>) {
         let (tx, waker) = (app.tx.clone(), app.waker.clone());
         let _ = std::thread::Builder::new().name("show-waiter".into()).spawn(move || {
             while event.wait(None) {
-                let _ = event.reset();
+                // A manual-reset event: clear it, or the wait never blocks again.
+                platform::reset_event(jo_core::ipc::SHOW_EVENT);
                 if tx.send(UiEvent::Show).is_err() {
                     break;
                 }

@@ -18,8 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IDYES, LWA_ALPHA, MB_ICONERROR,
     MB_ICONEXCLAMATION, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
     MESSAGEBOX_STYLE, MessageBoxW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WS_EX_LAYERED,
+    SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -239,10 +238,16 @@ pub fn set_mapped(raw: isize, mapped: bool) {
     }
 }
 
-pub fn focus(raw: isize) {
-    // SAFETY: valid HWND owned by this process.
+/// Clear a named manual-reset event (opened by name for just that).
+pub fn reset_event(name: &str) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, ResetEvent};
+    // SAFETY: plain Win32 calls; the handle is closed before returning.
     unsafe {
-        let _ = SetForegroundWindow(hwnd(raw));
+        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name)) {
+            let _ = ResetEvent(h);
+            let _ = CloseHandle(h);
+        }
     }
 }
 
@@ -258,15 +263,6 @@ pub fn set_window_rect(raw: isize, x: i32, y: i32, w: i32, h: i32) {
     // SAFETY: valid HWND owned by this process.
     unsafe {
         let _ = SetWindowPos(hwnd(raw), None, x, y, w.max(1), h.max(1), SWP_NOACTIVATE | SWP_NOZORDER);
-    }
-}
-
-/// Move a window without resizing, activating or re-stacking it.
-pub fn move_window(raw: isize, x: i32, y: i32) {
-    use windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
-    // SAFETY: valid HWND owned by this process.
-    unsafe {
-        let _ = SetWindowPos(hwnd(raw), None, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
     }
 }
 
@@ -352,6 +348,16 @@ mod tests {
         let path = system_binary("notepad.exe");
         assert!(path.is_absolute(), "{path:?}");
         assert!(path.to_string_lossy().to_lowercase().ends_with("notepad.exe"));
+    }
+
+    #[test]
+    fn a_handled_show_event_is_cleared() {
+        let name = format!("JiraOverlayTestShow{}", std::process::id());
+        let event = jo_core::ipc::event(&name).unwrap();
+        event.set().unwrap();
+        assert!(event.wait(Some(std::time::Duration::ZERO)), "signalled");
+        reset_event(&name);
+        assert!(!event.wait(Some(std::time::Duration::ZERO)), "cleared: the waiter blocks again");
     }
 
     #[test]

@@ -72,6 +72,11 @@ impl Shared {
         self.config.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// Read the configuration in place (no copy: per-frame reads use this).
+    pub fn read<R>(&self, f: impl FnOnce(&Config) -> R) -> R {
+        f(&self.config.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
     pub fn update<R>(&self, f: impl FnOnce(&mut Config) -> R) -> R {
         f(&mut self.config.lock().unwrap_or_else(|p| p.into_inner()))
     }
@@ -121,7 +126,8 @@ pub enum PollEvent {
 /// What the UI tells the poller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PollCmd {
-    /// "Refresh now": poll immediately unless a poll is already running.
+    /// "Refresh now": poll queues and stats immediately (straight after the
+    /// poll already running, if any).
     Refresh,
     /// Settings were saved. During a poll this forces an immediate re-poll
     /// with fresh stats; `reset_sla` drops the "no such SLA field" latch.
@@ -162,6 +168,9 @@ pub struct Poller {
     pub at_risk_unavailable: bool,
     /// When the SLA trend was last fetched (`None`: never / forced).
     pub last_trend: Option<Instant>,
+    /// The SLA fields' ids (the at-risk countdown reads their clocks),
+    /// looked up once; empty when the lookup failed (no countdown).
+    pub sla_field_ids: Option<Vec<String>>,
     emit: Box<dyn Fn(PollEvent) + Send>,
 }
 
@@ -180,6 +189,7 @@ impl Poller {
             sla_unavailable: false,
             at_risk_unavailable: false,
             last_trend: None,
+            sla_field_ids: None,
             emit,
         }
     }
@@ -373,6 +383,8 @@ impl Poller {
             self.fetch_trend(&cfg);
             self.last_full_fetch = Some(Instant::now());
         }
+        let interval = Duration::from_secs_f64(interval);
+        self.data.next_stats_in = self.last_full_fetch.map(|t| interval.saturating_sub(t.elapsed()));
 
         self.data.error_msg = None;
         self.data.conn_error = false;
@@ -392,11 +404,17 @@ impl Poller {
                 return;
             }
         };
-        let body = json!({"jql": search, "fields": ["summary"], "maxResults": stats::AT_RISK_PAGE});
+        let ids = self.sla_field_ids(cfg);
+        let mut fields = vec!["summary".to_owned()];
+        fields.extend(ids.iter().cloned());
+        let body = json!({"jql": search, "fields": fields, "maxResults": stats::AT_RISK_PAGE});
         let timeout = Duration::from_secs(10);
         match self.jira.send(Method::Post, jo_jira::SEARCH_PATHS[0], &[], Some(&body), timeout, Retry::Once) {
             Ok(r) if r.ok() => {
-                if let Some((mut risk, more)) = r.json().as_ref().and_then(stats::parse_at_risk) {
+                let json = r.json();
+                if let Some((mut risk, more)) = json.as_ref().and_then(stats::parse_at_risk) {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    risk.breach_at_ms = json.as_ref().and_then(|b| stats::nearest_breach(b, &ids, now_ms));
                     if more && let Some(n) = self.jira.count(&jql).0 {
                         risk.count = n.max(risk.count);
                     }
@@ -511,6 +529,16 @@ JQL: {jql}
         self.at_risk_unavailable &= !reset_sla;
         self.last_full_fetch = None;
         self.last_trend = None;
+        self.sla_field_ids = None; // the SLA field names may have changed
+    }
+
+    /// The configured SLA fields' ids, looked up once (one request).
+    fn sla_field_ids(&mut self, cfg: &Config) -> Vec<String> {
+        if self.sla_field_ids.is_none() {
+            let names = stats::sla_fields(cfg);
+            self.sla_field_ids = Some(crate::report::field_ids(&self.jira, &names).unwrap_or_default());
+        }
+        self.sla_field_ids.clone().unwrap_or_default()
     }
 
     /// Run until [`PollCmd::Quit`] or the UI goes away.
@@ -521,27 +549,30 @@ JQL: {jql}
             // (a poll was already running); a settings save re-polls at once.
             // Drained before the result is handed over, so anything the UI
             // sends after seeing it starts a fresh poll.
-            let mut settings_changed = false;
+            let mut again = false;
             loop {
                 match commands.try_recv() {
-                    Ok(PollCmd::Refresh) => {}
+                    // "Refresh now" during a poll: once more, stats too.
+                    Ok(PollCmd::Refresh) => again = true,
                     Ok(PollCmd::SettingsSaved { reset_sla }) => {
                         self.settings_saved(reset_sla);
-                        settings_changed = true;
+                        again = true;
                     }
                     Ok(PollCmd::Quit) | Err(TryRecvError::Disconnected) => return,
                     Err(TryRecvError::Empty) => break,
                 }
             }
             (self.emit)(PollEvent::Fetched(Box::new(self.data.clone())));
-            let delay = if settings_changed {
+            let delay = if again {
                 self.last_full_fetch = None; // force a stats refresh
                 Duration::ZERO
             } else {
                 self.delay(jitter())
             };
             match commands.recv_timeout(delay) {
-                Ok(PollCmd::Refresh) | Err(RecvTimeoutError::Timeout) => {}
+                // "Refresh now": queues and stats at once.
+                Ok(PollCmd::Refresh) => self.last_full_fetch = None,
+                Err(RecvTimeoutError::Timeout) => {}
                 Ok(PollCmd::SettingsSaved { reset_sla }) => self.settings_saved(reset_sla),
                 Ok(PollCmd::Quit) | Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -1191,6 +1222,114 @@ mod tests {
         assert_eq!(counts, 6, "refreshed after 15 minutes");
     }
 
+    /// A desk whose SLA field has a different name and id than any default,
+    /// with one at-risk ticket whose clock has `left_ms` to run.
+    fn countdown_jira(left_ms: i64, fields_ok: bool) -> FakeJira {
+        FakeJira::new(move |req| {
+            if req.url.ends_with("/rest/api/3/field") {
+                if fields_ok {
+                    ok_json(json!([{"id": "summary", "name": "Summary"},
+                                   {"id": "customfield_777", "name": "Answer Within"}]))
+                } else {
+                    Ok(Response { status: 403, ..Default::default() })
+                }
+            } else if req.url.ends_with("/search/jql") {
+                ok_json(json!({"isLast": true, "issues": [{"key": "HELP-3", "fields": {"summary": "x",
+                    "customfield_777": {"ongoingCycle": {"remainingTime": {"millis": left_ms}, "breached": false,
+                                                         "paused": false, "withinCalendarHours": true}}}}]}))
+            } else if req.url.ends_with("approximate-count") {
+                ok_json(json!({"count": 2}))
+            } else {
+                ok_json(json!({"values": []}))
+            }
+        })
+    }
+
+    #[test]
+    fn the_at_risk_countdown_reads_the_sla_clocks_by_field_id() {
+        let mut cfg = base();
+        cfg.insert("slaField".into(), json!("Answer Within"));
+        let fake = countdown_jira(18 * 60_000, true);
+        let mut r = rig(cfg.clone(), &fake);
+        r.poller.last_full_fetch = None;
+        let before = chrono::Utc::now().timestamp_millis();
+        r.poller.fetch_cycle();
+        let risk = r.poller.data.at_risk.clone().unwrap();
+        let at = risk.breach_at_ms.expect("a countdown");
+        assert!((at - before - 18 * 60_000).abs() < 5_000, "deadline = poll time + time left");
+        let search = fake.requests().into_iter().find(|q| q.url.ends_with("/search/jql")).unwrap();
+        assert_eq!(search.body.unwrap()["fields"], json!(["summary", "customfield_777"]));
+        // The field list is read once, not on every slow refresh.
+        r.poller.last_full_fetch = None;
+        r.poller.fetch_cycle();
+        let lookups = fake.requests().iter().filter(|q| q.url.ends_with("/rest/api/3/field")).count();
+        assert_eq!(lookups, 1);
+
+        // The lookup fails (or no ongoing cycle): the line keeps its plain text.
+        let fake = countdown_jira(60_000, false);
+        let mut r = rig(cfg, &fake);
+        r.poller.last_full_fetch = None;
+        r.poller.fetch_cycle();
+        let risk = r.poller.data.at_risk.clone().unwrap();
+        assert_eq!((risk.count, risk.breach_at_ms), (1, None));
+    }
+
+    #[test]
+    fn the_next_stats_refresh_is_reported_with_every_poll() {
+        let fake = FakeJira::new(|req| {
+            if req.url.ends_with("approximate-count") {
+                ok_json(json!({"count": 1}))
+            } else {
+                ok_json(json!({"values": []}))
+            }
+        });
+        for secs in [30, 300, 1] {
+            let mut cfg = base();
+            cfg.insert("refreshSeconds".into(), json!(secs));
+            let mut r = rig(cfg, &fake);
+            assert_eq!(r.poller.data.next_stats_in, None, "nothing known before the first poll");
+            r.poller.last_full_fetch = None;
+            r.poller.fetch_cycle();
+            let left = r.poller.data.next_stats_in.unwrap();
+            assert!(left <= Duration::from_secs(secs) && left + Duration::from_secs(1) >= Duration::from_secs(secs));
+        }
+    }
+
+    #[test]
+    fn refresh_now_forces_the_stats_too() {
+        let fake = FakeJira::new(|req| {
+            if req.url.ends_with("approximate-count") {
+                ok_json(json!({"count": 1}))
+            } else {
+                ok_json(json!({"values": []}))
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = base();
+        cfg.insert("slaEnabled".into(), json!(false));
+        cfg.insert("refreshSeconds".into(), json!(3600));
+        let shared = Arc::new(Shared::new(dir.path(), cfg));
+        let (tx, rx) = mpsc::channel();
+        let poller = Poller::new(
+            shared,
+            fake.make(),
+            Box::new(move |e| {
+                if let PollEvent::Fetched(s) = e {
+                    let _ = tx.send(s.next_stats_in);
+                }
+            }),
+        );
+        let commands = spawn(poller);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let counted = || fake.requests().iter().filter(|q| q.url.ends_with("approximate-count")).count();
+        assert_eq!(counted(), 1, "stats on the first poll");
+        commands.send(PollCmd::Refresh).unwrap();
+        let next = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(counted(), 2, "Refresh now refreshed the stats, an hour early");
+        assert!(next > Duration::from_secs(3590), "and the countdown restarted: {next:?}");
+        commands.send(PollCmd::Quit).unwrap();
+    }
+
     #[test]
     fn at_risk_counts_beyond_one_page() {
         let fake = slow_path_jira(json!({"issues": [{"key": "SD-1"}], "nextPageToken": "next", "isLast": false}));
@@ -1238,7 +1377,11 @@ mod tests {
             }
         });
         let mut r = rig(base(), &fake);
-        let kept = crate::model::AtRisk { count: 2, tickets: vec![("SD-1".into(), None), ("SD-2".into(), None)] };
+        let kept = crate::model::AtRisk {
+            count: 2,
+            tickets: vec![("SD-1".into(), None), ("SD-2".into(), None)],
+            breach_at_ms: None,
+        };
         r.poller.data.at_risk = Some(kept.clone());
         r.poller.last_full_fetch = None;
         r.poller.fetch_cycle();

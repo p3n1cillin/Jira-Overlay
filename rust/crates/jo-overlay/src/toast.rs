@@ -80,6 +80,7 @@ impl Toaster {
         *self.sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(sink);
     }
 
+    #[cfg(test)]
     pub fn app_id(&self) -> &'static str {
         self.app_id
     }

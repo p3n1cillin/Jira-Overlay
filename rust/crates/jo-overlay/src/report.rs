@@ -207,15 +207,29 @@ pub fn median(values: &mut [u64]) -> Option<u64> {
 /// The id (`customfield_10030`) of the field named `name`, from Jira's
 /// field list (search takes ids, not names).
 pub fn field_id(jira: &jo_jira::Jira, name: &str) -> Option<String> {
+    field_ids(jira, &[name.to_owned()])?.into_iter().next()
+}
+
+/// The ids of the fields named `names` that exist (one request; `None`
+/// when the field list could not be read).
+pub fn field_ids(jira: &jo_jira::Jira, names: &[String]) -> Option<Vec<String>> {
     let r = jira.send(Method::Get, "/rest/api/3/field", &[], None, Duration::from_secs(15), Retry::Once).ok()?;
     if !r.ok() {
         return None;
     }
     let fields = r.json()?;
-    fields.as_array()?.iter().find_map(|f| {
-        let matches = f.get("name")?.as_str()?.trim().eq_ignore_ascii_case(name.trim());
-        matches.then(|| f.get("id")?.as_str().map(str::to_owned)).flatten()
-    })
+    let fields = fields.as_array()?;
+    Some(
+        names
+            .iter()
+            .filter_map(|name| {
+                fields.iter().find_map(|f| {
+                    let matches = f.get("name")?.as_str()?.trim().eq_ignore_ascii_case(name.trim());
+                    matches.then(|| f.get("id")?.as_str().map(str::to_owned)).flatten()
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Count every person (completed, and breached when SLA is on), collect

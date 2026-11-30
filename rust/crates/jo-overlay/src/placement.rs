@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use crate::platform::WorkArea;
 use crate::util;
 
-pub const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 /// Distance from a corner within which a drag snaps to it.
 pub const SNAP_MARGIN: f32 = 60.0;
 /// Inset of a snapped window from the work-area edge.

@@ -126,10 +126,6 @@ impl Cache {
     pub fn get(&self, queue_id: &str) -> Option<Option<&[Issue]>> {
         self.entries.get(queue_id).map(|(_, issues)| issues.as_deref())
     }
-
-    pub fn loading(&self, queue_id: &str) -> bool {
-        self.in_flight.contains(queue_id)
-    }
 }
 
 #[cfg(test)]
@@ -183,7 +179,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(cache.begin("2", t0));
         assert!(!cache.begin("2", t0), "already in flight");
-        assert!(cache.loading("2") && cache.get("2").is_none());
+        assert!(cache.get("2").is_none(), "loading: nothing to show yet");
         cache.finish("2", Some(vec![Issue::new("SD-1", None, "Q")]), t0);
         assert_eq!(cache.get("2").unwrap().unwrap().len(), 1);
         assert!(!cache.begin("2", t0 + Duration::from_secs(59)), "fresh for 60 s");
