@@ -4,6 +4,11 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
+## [2026.11.30.1]
+
+- The tray icon is just the count (no badge), in the taskbar's colours, centred exactly.
+- The SLA trend tooltip fits inside the overlay ("152 tickets" was cut off).
+
 ## [2026.11.30]
 
 First native (Rust) build released to an IT update share; the GitHub release stays on the Python 2026.11.24 build until IT decides otherwise.
