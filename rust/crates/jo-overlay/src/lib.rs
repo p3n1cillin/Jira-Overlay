@@ -198,7 +198,7 @@ fn start_background(root: &Path, app: &OverlayApp<'_>) {
         let _ = std::thread::Builder::new().name("show-waiter".into()).spawn(move || {
             while event.wait(None) {
                 // A manual-reset event: clear it, or the wait never blocks again.
-                platform::reset_event(jo_core::ipc::SHOW_EVENT);
+                let _ = event.reset();
                 if tx.send(UiEvent::Show).is_err() {
                     break;
                 }

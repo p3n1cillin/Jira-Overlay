@@ -275,19 +275,6 @@ pub fn set_mapped(raw: isize, mapped: bool) {
     }
 }
 
-/// Clear a named manual-reset event (opened by name for just that).
-pub fn reset_event(name: &str) {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, ResetEvent};
-    // SAFETY: plain Win32 calls; the handle is closed before returning.
-    unsafe {
-        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name)) {
-            let _ = ResetEvent(h);
-            let _ = CloseHandle(h);
-        }
-    }
-}
-
 /// Whether the window is showing (mapped), whatever its opacity.
 pub fn is_window_visible(raw: isize) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
@@ -392,16 +379,6 @@ mod tests {
         let path = system_binary("notepad.exe");
         assert!(path.is_absolute(), "{path:?}");
         assert!(path.to_string_lossy().to_lowercase().ends_with("notepad.exe"));
-    }
-
-    #[test]
-    fn a_handled_show_event_is_cleared() {
-        let name = format!("JiraOverlayTestShow{}", std::process::id());
-        let event = jo_core::ipc::event(&name).unwrap();
-        event.set().unwrap();
-        assert!(event.wait(Some(std::time::Duration::ZERO)), "signalled");
-        reset_event(&name);
-        assert!(!event.wait(Some(std::time::Duration::ZERO)), "cleared: the waiter blocks again");
     }
 
     #[test]

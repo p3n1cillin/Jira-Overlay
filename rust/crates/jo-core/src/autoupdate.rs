@@ -979,7 +979,30 @@ impl Schedule {
     }
 
     pub fn set_interval(&mut self, check_every: Duration) {
+        if check_every != self.check_every
+            && let Some(due) = self.next_check
+        {
+            // Move the pending check to the new interval's pace.
+            self.next_check = Some(due.checked_sub(self.check_every).map_or(due, |last| last + check_every));
+        }
         self.check_every = check_every;
+    }
+
+    /// Check at the next [`Schedule::poll`] ("Check for updates").
+    pub fn check_now(&mut self, now: Instant) {
+        if !self.checking {
+            self.next_check = Some(now);
+        }
+    }
+
+    /// A check is running on a worker.
+    pub fn checking(&self) -> bool {
+        self.checking
+    }
+
+    /// When the next check is due (`None` while one runs).
+    pub fn next_check(&self) -> Option<Instant> {
+        self.next_check
     }
 
     /// Call from a UI timer (e.g. every 30 s) with [`idle_time`].
