@@ -101,12 +101,27 @@ def digests():
     return {n: hashlib.sha256((ROOT / n).read_bytes()).hexdigest() for n in PERSONAL}
 
 
+def diagnostics():
+    """Lifecycle records, fault/stderr logs and error logs of the test install
+    (fake data only), so a CI failure says which component did what."""
+    folder = ROOT / ".app-lifecycle"
+    names = sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+    print(f"----- {folder}: {names}")
+    for path in [*(folder / n for n in names), ROOT / "jira_overlay_error.log", ROOT / "triage_learner.log"]:
+        if path.is_file() and path.stat().st_size < 64 * 1024:
+            print(f"----- {path.name}")
+            print(path.read_text(encoding="utf-8", errors="replace")[-4000:])
+    for mutex in updates.MUTEXES:
+        print(f"----- running {mutex}: {updates.component_running(mutex)}")
+
+
 def wait_for(predicate, timeout, what):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
             return
         time.sleep(0.5)
+    diagnostics()
     raise SystemExit(f"FAIL  timed out waiting for {what}")
 
 
