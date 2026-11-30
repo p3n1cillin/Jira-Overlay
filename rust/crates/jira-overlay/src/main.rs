@@ -49,6 +49,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 root = Some(PathBuf::from(args.get(i).ok_or("--root needs a folder")?));
             }
             "--resume" => resume = true,
+            // Windows startup entry; behaves like a manual launch.
+            "--startup" => {}
             "--guardian" => role = Some(Role::Guardian),
             "--overlay" => role = Some(Role::Overlay),
             "--learner" => role = Some(Role::Learner),
@@ -206,6 +208,7 @@ mod tests {
     fn roles_and_flags() {
         assert_eq!(args(&[]).unwrap(), Args { role: Role::Launcher { resume: false }, root: None });
         assert_eq!(args(&["--resume"]).unwrap().role, Role::Launcher { resume: true });
+        assert_eq!(args(&["--startup"]).unwrap().role, Role::Launcher { resume: false });
         assert_eq!(args(&["--guardian"]).unwrap().role, Role::Guardian);
         let a = args(&["--learner", "--root", r"C:\copy"]).unwrap();
         assert_eq!((a.role, a.root), (Role::Learner, Some(PathBuf::from(r"C:\copy"))));

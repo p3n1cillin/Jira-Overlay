@@ -17,8 +17,9 @@ pub const REGISTRY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run"
 /// Python-era launch scripts this installation may own.
 const LEGACY_SCRIPTS: [&str; 3] = ["jira_overlay.pyw", "triage_learner.pyw", "launch_installed.pyw"];
 
-static QUOTED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\s*"([^"\r\n]+)"(?:\s+"([^"\r\n]+)")?\s*$"#).expect("valid regex"));
+static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*"([^"\r\n]+)"(?:\s+"([^"\r\n]+)")?(?:\s+--startup)?\s*$"#).expect("valid regex")
+});
 
 /// The values this code reads and writes.
 pub trait Registry {
@@ -54,9 +55,13 @@ impl Registry for RunKey {
     }
 }
 
-/// The launch command for this executable: `"<exe>"`.
+/// The launch command for this executable: `"<exe>" --startup`.
+///
+/// The argument matters: Windows ran the Python build's two-part command at
+/// sign-in but silently skipped a bare `"<exe>"` value, so the native
+/// command keeps the same quoted-path-plus-argument shape.
 pub fn command(exe: &Path) -> String {
-    format!("\"{}\"", exe.display())
+    format!("\"{}\" --startup", exe.display())
 }
 
 /// Quoted paths in a Run value, resolved to real files (short/long aliases
@@ -167,6 +172,21 @@ mod tests {
         set_enabled(root, &exe, false, &mut reg).unwrap();
         assert!(!reg.values.contains_key(PRIMARY));
         assert!(reg.values.contains_key("Other"), "never touches other apps");
+    }
+
+    #[test]
+    fn startup_command_has_an_argument_and_upgrades_the_bare_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("JiraOverlay.exe");
+        fs::write(&exe, b"").unwrap();
+        assert_eq!(command(&exe), format!("\"{}\" --startup", exe.display()));
+        let mut reg = Fake::default();
+        reg.values.insert(PRIMARY.into(), format!("\"{}\"", exe.display()));
+        assert!(enabled(&exe, &reg), "the earlier bare form still counts as enabled");
+        assert!(owned(&reg.values[PRIMARY].clone(), dir.path(), &exe));
+        set_enabled(dir.path(), &exe, true, &mut reg).unwrap();
+        assert_eq!(reg.values[PRIMARY], command(&exe), "re-saving upgrades it to the startup form");
+        assert!(enabled(&exe, &reg));
     }
 
     #[test]
