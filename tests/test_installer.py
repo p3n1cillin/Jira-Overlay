@@ -55,6 +55,8 @@ with tempfile.TemporaryDirectory(prefix="jira-native-unit-") as directory:
     check("two models cannot be silently merged",run("migrate",old,new).returncode!=0)
     profile,drive = run("validate",Path.home()),run("validate",Path(root.anchor))
     check("drive and profile roots are rejected before any directory traversal",profile.returncode!=0 and drive.returncode!=0 and "dedicated application folder" in profile.stderr and "dedicated application folder" in drive.stderr)
+    outside=run("validate",Path(root.anchor)/"JiraOverlayOutsideProfile")
+    check("installations outside the per-user LOCALAPPDATA are refused",outside.returncode!=0 and "per-user" in outside.stderr,outside.stderr)
     unrelated=root/"Unrelated"
     unrelated.mkdir()
     (unrelated/"keep.txt").write_text("private")

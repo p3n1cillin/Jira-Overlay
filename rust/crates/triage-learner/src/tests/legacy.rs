@@ -43,18 +43,18 @@ fn legacy_config_keys_and_labels() {
     let dir = tempfile::tempdir().unwrap();
     let w = watcher(
         dir.path(),
-        json!({"resolvedStatus": "Closed", "resolvedLabel": "Fixed here", "movedLabels": {"PPS": "Proclaim bug"},
-               "movedLabel": "Escalated to {project}", "moveTargetProjects": ["PPS", "bad key!", "DEV"],
-               "triageStatuses": "With DEV"}),
+        json!({"resolvedStatus": "Closed", "resolvedLabel": "Fixed here", "movedLabels": {"ABC": "Acme bug"},
+               "movedLabel": "Escalated to {project}", "moveTargetProjects": ["ABC", "bad key!", "DEV"],
+               "triageStatuses": "With DEV", "legacyMovedLabelPrefix": "Acme bug"}),
         None,
         &FakeJira::new(),
     );
     assert_eq!(w.resolved, BTreeSet::from(["Closed".to_owned()]), "singular resolvedStatus");
     assert_eq!(w.dests, ["With DEV"], "a bare string is one status");
-    assert_eq!(w.labels.move_targets, ["PPS", "DEV"]);
-    assert_eq!(w.all_dests(), ["With DEV", "Fixed here", "Proclaim bug", "Escalated to DEV"]);
-    assert_eq!(w.canonical_dest("Proclaim bug (moved to DEV)"), "Escalated to DEV");
-    assert_eq!(w.canonical_dest("Proclaim bug (moved to PPS)"), "Proclaim bug");
+    assert_eq!(w.labels.move_targets, ["ABC", "DEV"]);
+    assert_eq!(w.all_dests(), ["With DEV", "Fixed here", "Acme bug", "Escalated to DEV"]);
+    assert_eq!(w.canonical_dest("Acme bug (moved to DEV)"), "Escalated to DEV");
+    assert_eq!(w.canonical_dest("Acme bug (moved to ABC)"), "Acme bug");
     assert_eq!(w.learner.plan_for("Fixed here"), "resolve in HD — no handoff");
     assert_eq!(w.learner.plan_for("Escalated to DEV"), "move the ticket to the DEV project");
 }
@@ -64,31 +64,58 @@ fn legacy_rows_load_and_canonicalise() {
     let dir = tempfile::tempdir().unwrap();
     let mut w = watcher(
         dir.path(),
-        json!({"moveTargetProjects": ["PPS"], "triageStatuses": ["With DEV"]}),
+        json!({"moveTargetProjects": ["ABC"], "triageStatuses": ["With DEV"]}),
         None,
         &FakeJira::new(),
     );
+    assert_eq!(w.labels.legacy_moved_prefix, None, "nothing legacy seen yet");
     // Old history rows: reqType, no featureOrigin, no key.
     let rows: Vec<Value> = (0..12)
         .map(|i| {
-            json!({"when": format!("2026-09-{:02} 10:00", i + 1), "dest": "Proclaim bug (moved to PPS)",
+            json!({"when": format!("2026-09-{:02} 10:00", i + 1), "dest": "Acme bug (moved to ABC)",
                    "summary": format!("crash {i}"), "reqType": "Report a bug"})
         })
         .collect();
     w.rebuild_model(&rows);
-    assert!(w.learner.model.req_types["Proclaim bug (moved to PPS)"].contains_key("Report a bug"));
+    assert!(w.learner.model.req_types["Acme bug (moved to ABC)"].contains_key("Report a bug"));
+    assert_eq!(w.labels.legacy_moved_prefix.as_deref(), Some("Acme bug"), "found in this install's history");
     // Legacy labels in the log are reported under today's names.
-    w.log(obj(json!({"event": "routed", "key": "HD-1", "dest": "Proclaim bug (moved to PPS)",
-                     "predicted": "Proclaim bug (moved to PPS)", "predictionCorrect": true, "review": false})))
+    w.log(obj(json!({"event": "routed", "key": "HD-1", "dest": "Acme bug (moved to ABC)",
+                     "predicted": "Acme bug (moved to ABC)", "predictionCorrect": true, "review": false})))
         .unwrap();
-    w.state.insert("confusion".into(), json!({"Proclaim bug (moved to PPS) → Moved to PPS": 2}));
+    w.state.insert("confusion".into(), json!({"Acme bug (moved to ABC) → Moved to ABC": 2}));
     w.write_report().unwrap();
     let report = std::fs::read_to_string(dir.path().join("TRIAGE_REPORT.md")).unwrap();
-    assert!(report.contains("| Moved to PPS | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) |"), "{report}");
-    assert!(report.contains("- Moved to PPS: 100% (2/2)"), "{report}");
+    assert!(report.contains("| Moved to ABC | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) |"), "{report}");
+    assert!(report.contains("- Moved to ABC: 100% (2/2)"), "{report}");
     assert!(
-        report.contains("- `HD-1` **Moved to PPS** by ? (clones: none) — I said **Proclaim bug (moved to PPS)** ✅")
+        report.contains(r"- `HD-1` **Moved to ABC** by ? (clones: none) — I said **Acme bug \(moved to ABC\)** ✅"),
+        "{report}"
     );
+
+    // The saved state carries it into the next start, without any config.
+    w.save_state(true).unwrap();
+    let state = read_json(&dir.path().join("triage_state.json"));
+    let again = watcher(dir.path(), json!({"moveTargetProjects": ["ABC"]}), Some(state.clone()), &FakeJira::new());
+    assert_eq!(again.canonical_dest("Acme bug (moved to ABC)"), "Moved to ABC");
+    // An empty config key switches the mapping off.
+    let off = watcher(
+        dir.path(),
+        json!({"moveTargetProjects": ["ABC"], "legacyMovedLabelPrefix": ""}),
+        Some(state),
+        &FakeJira::new(),
+    );
+    assert_eq!(off.canonical_dest("Acme bug (moved to ABC)"), "Acme bug (moved to ABC)");
+}
+
+#[test]
+fn desks_that_never_had_legacy_labels_map_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = json!({"model": {"seen": {"With DEV": 3, "Escalated (moved to XYZ)": 2}},
+                       "confusion": {"With DEV → Moved to ABC": 1}});
+    let w = watcher(dir.path(), json!({"moveTargetProjects": ["ABC"]}), Some(state), &FakeJira::new());
+    assert_eq!(w.labels.legacy_moved_prefix, None);
+    assert_eq!(w.canonical_dest("Escalated (moved to ABC)"), "Escalated (moved to ABC)");
 }
 
 #[test]

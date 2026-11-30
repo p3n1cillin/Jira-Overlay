@@ -85,7 +85,11 @@ fn install_panic_hook(root: PathBuf, record: &'static str) {
     std::panic::set_hook(Box::new(move |info| {
         let location = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
         jo_core::errlog::append_block(&lifecycle::fault_log(&root, record), &format!("panic at {location}"), 1 << 20);
-        previous(info);
+        // The default hook prints the panic message, which can quote ticket
+        // text, to stderr (the guardian's stderr log): debug builds only.
+        if cfg!(debug_assertions) {
+            previous(info);
+        }
     }));
 }
 
@@ -134,7 +138,9 @@ fn run_learner(root: &Path) -> Result<(), Failure> {
             return Ok(());
         };
         if let Err(text) = triage_learner::run(root, session) {
-            jo_core::errlog::append_line(&root.join("triage_learner.log"), &text);
+            let log = root.join("triage_learner.log");
+            jo_core::errlog::rotate(&log, 1 << 20, "old");
+            jo_core::errlog::append_line(&log, &text);
             message("Triage Learner — cannot start", &text);
         }
         Ok(())
@@ -148,7 +154,19 @@ fn code(result: Result<(), Failure>) -> ExitCode {
     }
 }
 
+/// Load DLLs only from System32: nothing planted beside the executable, in
+/// the working folder or on PATH is ever loaded at run time. (Static
+/// imports are covered by the `/DEPENDENTLOADFLAG` link flag.)
+fn harden_dll_search() {
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+    // SAFETY: plain Win32 call with a valid flag.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
 fn main() -> ExitCode {
+    harden_dll_search();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse(&argv) {
         Ok(a) => a,
@@ -161,6 +179,18 @@ fn main() -> ExitCode {
     let root_override = args.root.is_some();
     let root = args.root.unwrap_or_else(|| exe.parent().map(Path::to_path_buf).unwrap_or_default());
     let root = jo_core::atomic::canonical(&root).unwrap_or(root);
+
+    // The IT security hold stops every role before anything is written. It
+    // counts beside the executable as well as in the data folder, so
+    // `--root` cannot step around it.
+    let exe_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    if security_hold(&root) || security_hold(&exe_dir) {
+        if matches!(args.role, Role::UpdateNow | Role::Eval(_) | Role::Review(_)) {
+            attach_console();
+            eprintln!("The Jira Overlay security hold is in place; nothing was run.");
+        }
+        return ExitCode::from(1);
+    }
 
     match args.role {
         Role::Launcher { resume } => match guardian::launch(&root, &exe, resume, root_override) {

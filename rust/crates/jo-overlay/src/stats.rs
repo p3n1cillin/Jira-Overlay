@@ -32,8 +32,11 @@ pub fn today() -> NaiveDate {
 }
 
 /// JQL behind the "Completed today" figure and its Jira link. A custom
-/// filter is appended in parentheses, so an `OR` inside it cannot escape the
-/// project/date scope (deliberate change from the Python build).
+/// filter is appended in parentheses (deliberate change from the Python
+/// build) so a well-formed `OR` in it stays inside the project/date scope.
+/// The parentheses are not a boundary: an unbalanced filter such as
+/// `x) OR (y` closes them and widens the query. The filter is the user's own
+/// setting, the query is read-only and Jira applies their permissions.
 pub fn completed_today_jql(cfg: &Config, today: NaiveDate) -> String {
     let pk = config::get_str(cfg, "projectKey", "");
     let window = working_day_window(today, weekends_off(cfg)).0;
@@ -292,7 +295,7 @@ pub fn nearest_breach(body: &serde_json::Value, field_ids: &[String], now_ms: i6
         .filter_map(|c| c.get("remainingTime")?.get("millis")?.as_i64())
         .filter(|ms| *ms >= 0)
         .min()
-        .map(|ms| now_ms + ms)
+        .map(|ms| now_ms.saturating_add(ms))
 }
 
 /// `"5d 94% · 20d 95%"` (a window with nothing completed shows "—").

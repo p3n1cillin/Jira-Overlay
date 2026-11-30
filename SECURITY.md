@@ -42,8 +42,9 @@ share that the organisation's IT runs, and only when **both** are true:
 - an update source is configured: `updateSource` in `jira_config.json`, or the
   install-time preset `/UPDATESOURCE="\\server\share\folder"` (stored in
   `update_source.txt`; an empty `updateSource` overrides it and turns it off);
-- the installed build ships `update-signing.pub`, the Ed25519 public key(s) the
-  installation trusts, staged by `build_installer_rust.py --update-key`.
+- the installed build trusts an Ed25519 public key: `build_installer_rust.py
+  --update-key` compiles the key(s) into `JiraOverlay.exe` (a copy of
+  `update-signing.pub` is installed beside it for reference).
 
 Without either, behaviour is unchanged (GitHub notify-only). Nothing is
 hard-coded: the source, the keys and the schedule come from the deployment.
@@ -53,8 +54,10 @@ How IT publishes and presets the source is in
 ### Threat model
 
 The share is **not** trusted: assume anyone who can write to it may replace
-any file. The trust anchor is the public key file in the installation folder,
-which only an installer build (or a signed update) can change. Each release is
+any file. The trust anchor is the key compiled into the executable, which only
+an installer build (or a signed update) can change. Automatic updates act only
+for the folder the running executable is installed in: never for `--root`, and
+never for a copy of the executable placed beside a different key file. Each release is
 `latest.json` (product, version, installer name, size, SHA-256, published
 time), `latest.json.sig` (an Ed25519 signature over the manifest's exact bytes)
 and `JiraOverlay-<version>-Setup.exe`.
@@ -64,15 +67,15 @@ and `JiraOverlay-<version>-Setup.exe`.
 | Replace or modify the installer | Size and SHA-256 come from the signed manifest; a mismatch is never staged (`JIRA-U311`). The staged copy is hashed again immediately before setup starts, under a handle that denies writes, renames and deletes (`JIRA-U320`). |
 | Forge or edit the manifest, or remove the signature | Strict Ed25519 verification (`verify_strict`) over the exact bytes, before the JSON is even parsed (`JIRA-U303`). |
 | Replay an older signed release (downgrade) | Only a version strictly newer than the running build is accepted; setup also refuses downgrades. |
-| Withhold updates (freeze) or delete files | Signing cannot prevent this; it only delays updates. A release withdrawn from the share is not installed later from the local stage. Watch `app_update_status.json`. |
+| Withhold updates (freeze) or delete files | Signing cannot prevent this; it only delays updates. Deleting `latest.json` from a reachable share withdraws the release: PCs discard a staged copy instead of installing it. Watch `app_update_status.json`. |
 | Path or name tricks | The installer must be the bare name `JiraOverlay-<version>-Setup.exe` for the signed version; the source must be an absolute UNC or drive path; staging folders refuse links/junctions. |
-| Resource exhaustion | Manifest ≤ 16 KB, signature ≤ 1 KB, key file ≤ 4 KB, installer ≤ 150 MB; failures back off for 6 hours. |
+| Resource exhaustion or a release that keeps failing | Manifest ≤ 16 KB, signature ≤ 1 KB, key file ≤ 4 KB, installer ≤ 150 MB. A failed version backs off for 6 hours and is not retried automatically after 3 failed installs; a start-up install whose setup never appears is abandoned after 30 s and the apps start normally. |
 | Stolen signing key | Anyone holding it and able to write to the share can run code on every client. Hence the key custody and ACL rules below. |
-| Local attacker who can write the installation folder | Out of scope: they could replace `JiraOverlay.exe` directly. The security hold file still blocks staging and installing. |
+| Local attacker who can write the installation folder | Out of scope: they could replace `JiraOverlay.exe` directly. Setup installs only inside `%LOCALAPPDATA%`, which other accounts cannot read or change. The staged installer must be a plain file (links are refused). The security hold file still blocks staging and installing. |
 
 ### Defender-relevant behaviour
 
-The earlier Python auto-updater was flagged (incident 7831) for a PowerShell
+The earlier Python auto-updater was flagged by Defender for a PowerShell
 monitor with an execution-policy override, scheduled-task registration and a
 silent installer launched from a script chain. The share updater avoids all of
 these:

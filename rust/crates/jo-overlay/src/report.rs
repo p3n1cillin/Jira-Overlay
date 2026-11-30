@@ -116,9 +116,14 @@ pub fn period(range: &str, from: &str, to: &str, today: NaiveDate) -> Option<(Na
     Some(if start <= end { (start, end) } else { (end, start) })
 }
 
-/// Neutralise a value a spreadsheet would read as a formula ("CSV injection").
+/// Neutralise a text value a spreadsheet would read as a formula ("CSV
+/// injection"): one starting with a tab or carriage return, or whose first
+/// non-whitespace character is `=`, `+`, `-` or `@`, gets a leading `'`.
+/// Only for text from Jira or the user (names); numeric columns are written
+/// from integers and never pass through here.
 pub fn csv_safe(value: &str) -> String {
-    if value.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{value}") } else { value.to_owned() }
+    let risky = value.starts_with(['\t', '\r']) || value.trim_start().starts_with(['=', '+', '-', '@']);
+    if risky { format!("'{value}") } else { value.to_owned() }
 }
 
 /// The base JQL. `basis` names a field, so only the two the UI offers are
@@ -323,7 +328,7 @@ pub fn count_all(
         results.push((p.name.clone(), completed));
         person_stats.push(PersonStats { sla, median_ms });
     }
-    let total = results.iter().filter_map(|(_, c)| *c).sum();
+    let total = results.iter().filter_map(|(_, c)| *c).fold(0, u64::saturating_add);
     let last = 3 * people.len();
     Some(Outcome {
         seq,
@@ -357,7 +362,7 @@ pub fn coverage_status(outcome: &Outcome) -> (String, bool) {
         Some(completed) if completed > 0 => {
             // Separate queries moments apart can make the parts exceed the
             // whole: never claim more than 100%.
-            let share = (100 * outcome.total / completed).min(100);
+            let share = (outcome.total.saturating_mul(100) / completed).min(100);
             let mut text = format!("{} of {completed} completed ({share}%)", outcome.total);
             if let Some(unassigned) = outcome.unassigned.filter(|u| *u > 0) {
                 text.push_str(&format!(" · {unassigned} had no assignee"));
@@ -400,7 +405,11 @@ pub fn ranking(results: &[(String, Option<u64>)], stats: &[PersonStats], total: 
             place: i + 1,
             name: name.clone(),
             count: count.map_or_else(|| "—".to_owned(), |c| c.to_string()),
-            share: (100 * count.unwrap_or(0)).checked_div(total).map_or_else(String::new, |p| format!("{p}%")),
+            share: count
+                .unwrap_or(0)
+                .saturating_mul(100)
+                .checked_div(total)
+                .map_or_else(String::new, |p| format!("{p}%")),
             bar: count.unwrap_or(0) as f32 / best as f32,
             sla: st.sla.map_or_else(String::new, |p| format!("SLA {p}%")),
             median: st.median_ms.map_or_else(String::new, duration_text),
@@ -408,8 +417,10 @@ pub fn ranking(results: &[(String, Option<u64>)], stats: &[PersonStats], total: 
         .collect()
 }
 
+/// Quoted when it holds a separator (`,`, or the `;` and tab that some
+/// locales split on), a quote or a line break.
 fn csv_field(value: &str) -> String {
-    if value.contains([',', '"', '\r', '\n']) {
+    if value.contains([',', ';', '\t', '"', '\r', '\n']) {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
         value.to_owned()
@@ -763,9 +774,19 @@ mod tests {
             let safe = csv_safe(name);
             assert!(safe.starts_with('\'') && &safe[1..] == name, "{name:?}");
         }
-        for name in ["Sam Carter", "O'Brien", ""] {
+        for name in [" =1+1", "\u{a0}@SUM(1)", "  -2", "\r=1", "\n=1"] {
+            assert_eq!(csv_safe(name), format!("'{name}"), "{name:?}: leading whitespace doesn't hide a formula");
+        }
+        for name in ["Sam Carter", "O'Brien", "", "Sam;=1+1", "Ann-Marie", "5"] {
             assert_eq!(csv_safe(name), name);
         }
+        assert_eq!(csv_field("Sam;=1+1"), "\"Sam;=1+1\"", "a ; separator is quoted");
+        assert_eq!(csv_field("a\tb"), "\"a\tb\"", "so is a tab");
+        assert_eq!(csv_field("-5"), "-5", "numbers are left alone");
+        let d = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let text = csv_text(&[("Sam;=1+1".into(), Some(2)), ("\t=cmd".into(), Some(1))], &[], d, d, "resolved");
+        assert!(text.contains("\r\n\"Sam;=1+1\",2,"), "{text}");
+        assert!(text.contains("\r\n\"'\t=cmd\",1,"), "{text}");
         let d = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
         let stats = [
             PersonStats { sla: Some(50), median_ms: Some(5_400_000) },
@@ -806,6 +827,16 @@ mod tests {
         assert_eq!(median(&mut [4, 1, 3, 2]), Some(2), "mean of the middle two, rounded down");
         assert_eq!(median(&mut [u64::MAX, u64::MAX]), Some(u64::MAX), "no overflow");
         assert_eq!(median(&mut []), None);
+    }
+
+    #[test]
+    fn hostile_counts_never_overflow() {
+        let rows = ranking(&[("A".into(), Some(u64::MAX)), ("B".into(), Some(1))], &[], u64::MAX);
+        assert_eq!(rows[0].share, "1%");
+        let mut huge = outcome(Some(u64::MAX), Some(0));
+        huge.total = u64::MAX;
+        assert!(coverage_status(&huge).0.contains(" completed ("), "no overflow");
+        assert!(coverage_status(&Outcome { completed: Some(1), ..huge }).0.contains("(100%)"));
     }
 
     #[test]

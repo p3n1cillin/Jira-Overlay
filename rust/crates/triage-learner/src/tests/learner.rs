@@ -638,3 +638,50 @@ fn route_safety_forces_review_without_evidence() {
     assert_eq!(shown["K-1"]["review"], json!(false), "stored prediction untouched");
     assert_eq!(published["K-1"]["label"], json!("With DATA · 91%"));
 }
+
+#[test]
+fn jira_text_in_the_report_is_inert_markdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = watcher(dir.path(), json!({"triageStatuses": ["With [DEV](https://evil)"]}), None, &FakeJira::new());
+    let row = json!({"event": "routed", "key": "SD-1`<img src=x>", "dest": "With [DEV](https://evil)",
+                     "by": "<b>Eve</b> | *bold*", "clones": ["SD-2](https://evil)"],
+                     "predicted": "![](https://x/y.png)", "predictionCorrect": false,
+                     "summary": "Hi ![](https://x/y.png)\n# Heading\u{202E} [a](https://evil) _x_ &lt;"});
+    let plan = json!({"event": "would_have_done", "prediction": true, "key": "SD-3", "plan": "[a](https://evil)",
+                      "confidence": "9<script>", "summary": "- [ ] - not a list"});
+    fs::write(dir.path().join("triage_log.jsonl"), format!("{row}\n{plan}\n")).unwrap();
+    w.write_report().unwrap();
+    let report = fs::read_to_string(dir.path().join("TRIAGE_REPORT.md")).unwrap();
+    // Escaped text still contains its letters, so only unescaped forms are checked for.
+    for live in ["![](", "[a](", "](https", "<b>", "\n# Heading", "*bold*", "_x_", "\u{202E}", "`<img"] {
+        assert!(!report.contains(live), "{live:?} survived:\n{report}");
+    }
+    assert!(report.contains(r"Hi \!\[\]\(https://x/y.png\) \# Heading \[a\]\(https://evil\) \_x\_ \&lt;"), "{report}");
+    assert!(report.contains(r"I said **\!\[\]\(https://x/y.png\)** ❌"), "{report}");
+    assert!(
+        report.contains(r"- `SD-1'<img src=x>` **With \[DEV\]\(https://evil\)** by \<b\>Eve\</b\> \| \*bold\*"),
+        "a backtick can't end the key's code span: {report}"
+    );
+    assert!(report.contains(r"would have done: **\[a\]\(https://evil\)** (9\<script\>% confident)"), "{report}");
+    assert!(report.contains(concat!("\n  ", r"\- \[ \] - not a list")), "a leading list marker is escaped: {report}");
+    assert!(report.contains(r"| With \[DEV\]\(https://evil\) |"), "table cells too: {report}");
+}
+
+#[test]
+fn a_runaway_search_stops_at_the_ceiling_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeJira::new();
+    let many: Vec<Value> = (0..crate::watcher::SEARCH_CEILING + 5).map(|i| json!({"key": format!("HD-{i}")})).collect();
+    fake.on_search(move |_| many.clone());
+    let w = watcher(dir.path(), json!({}), None, &fake);
+    assert_eq!(w.search_window("project = HD").len(), crate::watcher::SEARCH_CEILING);
+    let log = fs::read_to_string(dir.path().join("triage_learner.log")).unwrap();
+    assert!(log.contains("search stopped at the 20000-issue ceiling"), "{log}");
+    // An ordinary result is untouched and logs nothing.
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeJira::new();
+    fake.on_search(|_| (0..250).map(|i| json!({"key": format!("HD-{i}")})).collect());
+    let w = watcher(dir.path(), json!({}), None, &fake);
+    assert_eq!(w.search_window("project = HD").len(), 250);
+    assert!(!dir.path().join("triage_learner.log").exists());
+}

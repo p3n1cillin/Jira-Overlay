@@ -161,9 +161,8 @@ impl UpdateUi {
             return;
         }
         let detail = previous.get("detail").and_then(Value::as_str).unwrap_or("Update failed").to_owned();
-        if let Some(version) = previous.get("version").and_then(Value::as_str) {
-            let _ = updates::record_update(root, version, "failed", &detail, true);
-        }
+        // Keep the share updater's fields: they carry its failure back-off.
+        let _ = updates::mark_notified(root);
         self.failed(&detail, false, root, platform);
     }
 }
@@ -432,6 +431,7 @@ Open Settings to update"
     }
     #[test]
     fn share_updates_check_then_install_only_when_away() {
+        jo_core::autoupdate::allow_any_root_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let (root, share) = (dir.path().join("app"), dir.path().join("share"));
         std::fs::create_dir(&root).unwrap();

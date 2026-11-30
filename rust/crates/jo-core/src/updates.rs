@@ -270,6 +270,22 @@ pub fn record_update_with(
         .map_err(|e| UpdateError(e.to_string()))
 }
 
+/// Mark the recorded update as reported to the user, keeping every other
+/// field (the share updater's `channel`, `code`, `updatedAt` and failure
+/// count drive its back-off).
+pub fn mark_notified(root: &Path) -> Result<(), UpdateError> {
+    let mut state = update_state(root);
+    if state.is_empty() {
+        return Ok(());
+    }
+    state.insert("notified".into(), Value::Bool(true));
+    let root = canonical(root).map_err(|e| UpdateError(e.to_string()))?;
+    let path = inside_file(&root, UPDATE_STATE).map_err(|e| UpdateError(e.to_string()))?;
+    let data = to_json_line(&Value::Object(state)).map_err(|e| UpdateError(e.to_string()))?;
+    write_atomic(&path, data.as_bytes(), WriteOptions { prefix: Some(".update-"), sync: true, ..Default::default() })
+        .map_err(|e| UpdateError(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

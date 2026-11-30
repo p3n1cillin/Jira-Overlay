@@ -76,14 +76,20 @@ pub struct Line {
     pub tone: Tone,
 }
 
+/// Cards draw one line each, so every text that may hold Jira data is
+/// made a single safe line here (see [`crate::util::display_text`]).
 impl Line {
     pub fn ticket(key: &str, summary: Option<&str>) -> Self {
-        let text = summary.filter(|s| !s.trim().is_empty()).unwrap_or("(no summary)");
-        Self { key: Some(key.to_owned()), text: text.trim().to_owned(), tone: Tone::Plain }
+        let text = summary.map(crate::util::display_text).filter(|s| !s.is_empty());
+        Self {
+            key: Some(crate::util::display_text(key)),
+            text: text.unwrap_or_else(|| "(no summary)".to_owned()),
+            tone: Tone::Plain,
+        }
     }
 
     pub fn text(text: impl Into<String>, tone: Tone) -> Self {
-        Self { key: None, text: text.into(), tone }
+        Self { key: None, text: crate::util::display_text(&text.into()), tone }
     }
 
     /// The line as one string (screen readers, tests).
@@ -114,7 +120,8 @@ pub struct Notice {
 impl Notice {
     pub fn new(kind: Kind, title: impl Into<String>, mut lines: Vec<Line>, target: Target, dedupe: String) -> Self {
         lines.truncate(MAX_LINES);
-        Self { kind, title: title.into(), lines, target, dedupe, at: Utc::now() }
+        let title = crate::util::display_text(&title.into());
+        Self { kind, title, lines, target, dedupe, at: Utc::now() }
     }
 
     /// Title and lines as text (screen readers, tests).
@@ -332,6 +339,16 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn card_text_from_jira_is_one_safe_line() {
+        let line = Line::ticket("SD-1\u{200B}", Some("Reset\u{202E}gpj.exe\npassword\t now"));
+        assert_eq!((line.key.as_deref(), line.text.as_str()), (Some("SD-1"), "Resetgpj.exe password now"));
+        assert_eq!(Line::ticket("SD-2", Some("\u{2066}\u{2069} ")).text, "(no summary)");
+        assert_eq!(Line::text("Ana\u{0}: hi\r\nthere", Tone::Dim).text, "Ana: hi there");
+        let n = Notice::new(Kind::Mention, "Eve\u{202E}\n mentioned you", vec![], Target::Mine, "m".into());
+        assert_eq!(n.title, "Eve mentioned you");
     }
 
     #[test]

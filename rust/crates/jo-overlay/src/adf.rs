@@ -42,6 +42,11 @@ pub fn render(doc: &Value) -> Vec<Block> {
         Value::Object(_) => blocks(doc, 0, &mut out),
         _ => {}
     }
+    // Jira text is drawn verbatim: no bidi overrides, zero-width or other
+    // control characters, whatever the document holds.
+    for b in &mut out {
+        b.text = crate::util::display_block(&b.text);
+    }
     out.retain(|b| b.kind == BlockKind::Rule || !b.text.trim().is_empty());
     if out.len() > MAX_BLOCKS {
         out.truncate(MAX_BLOCKS);
@@ -98,7 +103,7 @@ fn blocks(node: &Value, indent: u8, out: &mut Vec<Block>) {
             for item in children(node) {
                 let bullet = if ordered {
                     let b = format!("{n}.");
-                    n += 1;
+                    n = n.saturating_add(1); // `order` is Jira's number
                     b
                 } else if kind(item) == "taskItem" {
                     let done = attr(item, "state").and_then(Value::as_str) == Some("DONE");
@@ -261,7 +266,8 @@ pub fn to_text(blocks: &[Block]) -> String {
 /// A one-line preview of a document (notification cards).
 pub fn first_line(doc: &Value, max_chars: usize) -> String {
     let text = render(doc).into_iter().map(|b| b.text).find(|t| !t.trim().is_empty()).unwrap_or_default();
-    let line = text.lines().next().unwrap_or("").trim();
+    let line = crate::util::display_text(text.lines().next().unwrap_or(""));
+    let line = line.as_str();
     if line.chars().count() > max_chars {
         format!("{}…", crate::util::take_chars(line, max_chars).trim_end())
     } else {
@@ -358,5 +364,25 @@ mod tests {
         assert_eq!(first_line(&doc, 11), "Hello there…");
         assert_eq!(first_line(&doc, 100), "Hello there, this is long");
         assert_eq!(first_line(&Value::Null, 10), "");
+    }
+
+    #[test]
+    fn hostile_list_numbers_and_hidden_characters() {
+        let item = |t: &str| json!({"type": "listItem", "content": [para(vec![text(t)])]});
+        let doc = json!({"type": "doc", "content": [
+            {"type": "orderedList", "attrs": {"order": u64::MAX}, "content": [item("a"), item("b")]}]});
+        let blocks = render(&doc);
+        let max = format!("{}.", u64::MAX);
+        assert_eq!(
+            blocks.iter().map(|b| b.bullet.as_deref().unwrap()).collect::<Vec<_>>(),
+            [max.as_str(), max.as_str()],
+            "the number saturates instead of overflowing"
+        );
+        let doc = json!({"type": "doc", "content": [
+            para(vec![text("Pay\u{202E}fdp.exe\u{200B}"), json!({"type": "hardBreak"}), text("next\u{0}\tline")]),
+            para(vec![text("\u{2066}\u{2069}")])]});
+        assert_eq!(to_text(&render(&doc)), "Payfdp.exe\nnext line", "an invisible-only block is dropped");
+        let doc = json!({"type": "doc", "content": [para(vec![text("\u{202E}Hi\tthere"), json!({"type": "hardBreak"}), text("x")])]});
+        assert_eq!(first_line(&doc, 90), "Hi there");
     }
 }

@@ -39,9 +39,12 @@ impl Issue {
         let text = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
         let key = text(value.get("issueKey")).or_else(|| text(value.get("key"))).unwrap_or_default();
         let fields = value.get("fields");
-        let summary = fields.and_then(|f| f.get("summary")).and_then(Value::as_str).map(str::to_owned);
+        // Shown on one line: no control, bidi or zero-width characters.
+        let summary = fields.and_then(|f| f.get("summary")).and_then(Value::as_str).map(util::display_text);
         let created = text(fields.and_then(|f| f.get("created")));
-        let assignee = text(fields.and_then(|f| f.get("assignee")).and_then(|a| a.get("displayName")));
+        let assignee = text(fields.and_then(|f| f.get("assignee")).and_then(|a| a.get("displayName")))
+            .map(|a| util::display_text(&a))
+            .filter(|a| !a.is_empty());
         Self { key, summary, queue: queue.to_owned(), created, assignee }
     }
 }

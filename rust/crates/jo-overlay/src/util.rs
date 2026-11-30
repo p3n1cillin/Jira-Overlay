@@ -174,6 +174,100 @@ pub fn basename(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or("")
 }
 
+/// Unicode format characters (category Cf): bidi embeddings, overrides and
+/// isolates, zero-width spaces and joiners, the BOM, invisible operators,
+/// interlinear annotation marks and tag characters. Text from Jira is drawn
+/// verbatim, so these could reorder or hide what a ticket appears to say.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// A line or paragraph break of any kind.
+fn is_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Single-line Jira text (a summary, a name, a status) made safe to draw:
+/// control and format characters removed, line breaks and tabs turned into
+/// spaces, runs of whitespace collapsed, the ends trimmed.
+pub fn display_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    for c in text.chars() {
+        let c = if is_break(c) || c == '\t' { ' ' } else { c };
+        if c.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if c.is_control() || is_format_char(c) {
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Multi-line Jira text (description and comment bodies): every kind of
+/// line break becomes `\n`, tabs become spaces, other control and format
+/// characters are removed. Indentation is kept.
+pub fn display_block(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push('\n');
+            }
+            c if is_break(c) => out.push('\n'),
+            '\t' => out.push(' '),
+            c if c.is_control() || is_format_char(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// An issue key fit for a REST path (`ABC-123`), upper-cased; `None` for
+/// anything else, which is then never sent to Jira.
+pub fn issue_key(text: &str) -> Option<String> {
+    let key = text.trim().to_ascii_uppercase();
+    let (project, number) = key.split_once('-')?;
+    let mut lead = project.chars();
+    let valid = lead.next().is_some_and(|c| c.is_ascii_uppercase())
+        && lead.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit());
+    valid.then_some(key)
+}
+
 /// Append one block to `jira_overlay_error.log` (5 MiB, one `.old` generation).
 pub fn log_error(root: &Path, detail: &str) {
     jo_core::errlog::append_block(&root.join(ERROR_LOG), detail, ERROR_LOG_MAX);
@@ -235,6 +329,39 @@ mod tests {
         let cut = elide("Alert queue not found: Escalations, Night shift", 90.0, measure);
         assert!(cut.ends_with('…') && measure(&cut) <= 90.0, "{cut}");
         assert_eq!(elide("abc", 1.0, measure), "");
+    }
+
+    #[test]
+    fn display_text_is_one_safe_line() {
+        assert_eq!(display_text("  VPN\r\ndown\tagain  "), "VPN down again");
+        assert_eq!(display_text("a \u{2028}\u{2029} b"), "a b");
+        assert_eq!(display_text("evil\u{202E}fdp.exe"), "evilfdp.exe", "bidi override");
+        assert_eq!(display_text("\u{2066}x\u{2069}\u{200B}y\u{FEFF}\u{200D}z"), "xyz", "isolates and zero-width");
+        assert_eq!(display_text("bell\u{7}\u{0}\u{1B}[31m"), "bell[31m", "C0 controls");
+        assert_eq!(display_text("\u{85}\u{9F}x"), "x", "C1 controls");
+        assert_eq!(display_text("tag\u{E0041}\u{E007F}"), "tag");
+        assert_eq!(display_text("Café — 東京 😄"), "Café — 東京 😄", "ordinary text is untouched");
+        assert_eq!(display_text("\u{200B}\n\t"), "");
+        assert_eq!(display_text("a\u{200B} \u{200B}b"), "a b", "whitespace around removed chars collapses");
+    }
+
+    #[test]
+    fn display_block_keeps_lines_only() {
+        assert_eq!(display_block("one\r\ntwo\rthree\u{2028}four"), "one\ntwo\nthree\nfour");
+        assert_eq!(display_block("  code\tx\u{202E}y\u{0}\n\n"), "  code xy\n\n");
+        assert_eq!(display_block("😄 ok"), "😄 ok");
+    }
+
+    #[test]
+    fn issue_keys_are_validated() {
+        assert_eq!(issue_key("SD-12").as_deref(), Some("SD-12"));
+        assert_eq!(issue_key(" sd-12 ").as_deref(), Some("SD-12"), "typed keys are upper-cased");
+        assert_eq!(issue_key("A1_B-7").as_deref(), Some("A1_B-7"));
+        for bad in
+            ["", "SD", "SD-", "-12", "1SD-2", "_SD-2", "SD-12a", "SD-1-2", "../x", "SD-1/comment", "SD 1", "ŚD-1"]
+        {
+            assert_eq!(issue_key(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

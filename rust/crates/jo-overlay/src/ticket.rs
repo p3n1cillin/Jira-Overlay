@@ -59,9 +59,10 @@ impl Status {
     }
 }
 
-/// A non-empty string value.
+/// A non-empty string value, as one line safe to draw (see
+/// [`crate::util::display_text`]).
 pub fn text(v: Option<&Value>) -> Option<String> {
-    v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+    v.and_then(Value::as_str).map(crate::util::display_text).filter(|s| !s.is_empty())
 }
 
 /// A user's display name.
@@ -175,7 +176,7 @@ pub fn parse_slas(body: &Value, now_ms: i64) -> Option<Vec<Sla>> {
                 Some(c) => {
                     let breach_at = c.get("breachTime").and_then(|b| b.get("epochMillis")).and_then(Value::as_i64);
                     let left = millis(c, "remainingTime");
-                    let at = breach_at.or(left.map(|l| now_ms + l));
+                    let at = breach_at.or(left.map(|l| now_ms.saturating_add(l)));
                     if flag(c, "breached") == Some(true) {
                         SlaState::Overdue { breach_at_ms: at }
                     } else if flag(c, "paused") == Some(true) || flag(c, "withinCalendarHours") == Some(false) {
@@ -212,12 +213,16 @@ pub fn sla_text(state: &SlaState, now_ms: i64, warn_minutes: i64) -> (String, Sl
     let left = |ms: i64| crate::clock::left_text(Duration::from_millis(u64::try_from(ms).unwrap_or(0)));
     match state {
         SlaState::Running { breach_at_ms } if *breach_at_ms > now_ms => {
-            let ms = breach_at_ms - now_ms;
-            let tone = if warn_minutes > 0 && ms < warn_minutes * 60_000 { SlaTone::Warn } else { SlaTone::Plain };
+            let ms = breach_at_ms.saturating_sub(now_ms);
+            let tone = if warn_minutes > 0 && ms < warn_minutes.saturating_mul(60_000) {
+                SlaTone::Warn
+            } else {
+                SlaTone::Plain
+            };
             (format!("{} left", left(ms)), tone)
         }
         SlaState::Running { breach_at_ms } | SlaState::Overdue { breach_at_ms: Some(breach_at_ms) } => {
-            let over = now_ms - breach_at_ms;
+            let over = now_ms.saturating_sub(*breach_at_ms);
             if over < 60_000 {
                 ("Breached".into(), SlaTone::Alert)
             } else {
@@ -326,6 +331,8 @@ pub enum Problem {
     Offline,
     Failed(u16),
     Unreadable,
+    /// Not an issue key (`ABC-123`); nothing was sent to Jira.
+    BadKey,
 }
 
 impl Problem {
@@ -336,6 +343,7 @@ impl Problem {
             Self::Offline => "Couldn't reach Jira — try again in a moment".into(),
             Self::Failed(code) => format!("Jira answered HTTP {code}"),
             Self::Unreadable => "Jira's answer couldn't be read".into(),
+            Self::BadKey => "That isn't a ticket key".into(),
         }
     }
 }
@@ -354,8 +362,10 @@ fn get(jira: &Jira, path: &str, query: &[(&str, String)]) -> Result<Value, Probl
 
 /// Fetch one ticket: the issue (required), then its comments, SLAs and
 /// request type (each optional). GETs only.
+/// A key that isn't `ABC-123` is refused before any request.
 pub fn fetch(jira: &Jira, key: &str, now_ms: i64) -> Result<Detail, Problem> {
-    let k = path_segment(key);
+    let key = crate::util::issue_key(key).ok_or(Problem::BadKey)?;
+    let k = path_segment(&key);
     let issue = get(jira, &format!("/rest/api/3/issue/{k}"), &[("fields", FIELDS.to_owned())])?;
     let mut detail = Detail::from_issue(&issue).ok_or(Problem::Unreadable)?;
     let query = [("orderBy", "-created".to_owned()), ("maxResults", COMMENTS.to_string())];
@@ -548,8 +558,12 @@ mod tests {
         assert_eq!(fetch(&jira, "SD-404", 0), Err(Problem::NotFound));
         assert_eq!(fetch(&jira, "SD-403", 0), Err(Problem::NoAccess));
         assert_eq!(fetch(&jira, "SD-1", 0), Err(Problem::Offline));
-        assert!(fetch(&jira, "../x", 0).is_err(), "keys are path-encoded");
-        assert!(fake.requests().iter().any(|r| r.url.ends_with("/issue/..%2Fx")));
+        let before = fake.requests().len();
+        for bad in ["../x", "SD-1/comment", "SD-1?x=1", "", "SD-1 OR 1=1"] {
+            assert_eq!(fetch(&jira, bad, 0), Err(Problem::BadKey), "{bad:?}");
+        }
+        assert_eq!(fake.requests().len(), before, "a bad key is never sent");
+        assert!(fetch(&jira, "sd-7", 0).is_ok(), "a typed key is upper-cased");
         assert!(Problem::NotFound.message().contains("can't see it"));
 
         // With JSM: request type and SLAs.
@@ -569,6 +583,39 @@ mod tests {
         assert_eq!(d.request_type.as_deref(), Some("Get IT help"));
         assert_eq!(d.slas.unwrap()[0].state, SlaState::Met);
         assert_eq!(d.comments, None, "comments that failed to load are left out");
+    }
+
+    #[test]
+    fn hostile_numbers_never_overflow() {
+        let body = json!({"values": [
+            {"name": "A", "ongoingCycle": {"remainingTime": {"millis": i64::MAX}}},
+            {"name": "B", "ongoingCycle": {"breached": true, "breachTime": {"epochMillis": i64::MIN}}},
+            {"name": "C", "ongoingCycle": {"remainingTime": {"millis": i64::MIN}}}
+        ]});
+        let slas = parse_slas(&body, 1_000).unwrap();
+        assert_eq!(slas[0].state, SlaState::Running { breach_at_ms: i64::MAX });
+        assert!(sla_text(&slas[0].state, 1_000, i64::MAX).0.ends_with("left"));
+        assert!(sla_text(&slas[1].state, i64::MAX, 30).0.starts_with("Breached"));
+        assert!(sla_text(&slas[2].state, i64::MAX, i64::MIN).0.starts_with("Breached"));
+        assert!(sla_text(&SlaState::Running { breach_at_ms: i64::MAX }, i64::MIN, i64::MAX).0.ends_with("left"));
+        let d = Detail::from_issue(
+            &json!({"key": "SD-1", "fields": {"attachment": [{"filename": "a", "size": u64::MAX}]}}),
+        )
+        .unwrap();
+        assert!(size_text(d.attachments[0].size.unwrap()).ends_with("MB"));
+    }
+
+    #[test]
+    fn display_fields_are_single_safe_lines() {
+        let d = Detail::from_issue(&json!({"key": "SD-1", "fields": {
+            "summary": "Pay\u{202E}exe.pdf\ninvoice", "reporter": {"displayName": "Ana\u{200B}\tLima"},
+            "status": {"name": "\u{2066}Open\u{2069}"}, "description": "line one\u{202E}\nline two"}}))
+        .unwrap();
+        assert_eq!(d.summary, "Payexe.pdf invoice");
+        assert_eq!(d.reporter.as_deref(), Some("Ana Lima"));
+        assert_eq!(d.status.unwrap().name, "Open");
+        assert_eq!(adf::to_text(&d.description), "line one\nline two");
+        assert_eq!(text(Some(&json!("\u{200B} \u{202E}"))), None, "nothing visible is nothing");
     }
 
     #[test]

@@ -59,6 +59,81 @@ fn shown(v: Option<&Value>, default: &str) -> String {
     v.map(py_str).unwrap_or_else(|| default.to_owned())
 }
 
+/// Unicode format characters (category Cf): bidi controls, zero-width
+/// characters, the BOM, tag characters and the like.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// One line of text: control and format characters dropped, line breaks
+/// and tabs as spaces, whitespace runs collapsed, ends trimmed.
+fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            space = !out.is_empty();
+        } else if !c.is_control() && !is_format_char(c) {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Text from Jira (summaries, names, statuses, request types) or the log,
+/// made inert for `TRIAGE_REPORT.md`: one line, every character Markdown or
+/// inline HTML could act on backslash-escaped (links, images, emphasis,
+/// headings, table cells, autolinks in angle brackets, entities), and a
+/// leading list or heading marker escaped too.
+pub(crate) fn md_text(text: &str) -> String {
+    let line = one_line(text);
+    let mut out = String::with_capacity(line.len() + 8);
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    for (i, c) in line.chars().enumerate() {
+        let leading = i == 0 && matches!(c, '-' | '+' | '=');
+        let ordered = i == digits && digits > 0 && c == '.';
+        if leading || ordered || "\\`*_{}[]()#!|<>~&".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Text for inside a single-backtick code span: one line, with any
+/// backtick (which would end the span) replaced by an apostrophe.
+pub(crate) fn md_code(text: &str) -> String {
+    let line = one_line(text).replace('`', "'");
+    if line.is_empty() { "?".to_owned() } else { line }
+}
+
 impl Watcher {
     /// Rewrite the report and status file. Every cycle, whatever Jira did.
     pub fn write_report(&mut self) -> Result<(), String> {
@@ -92,7 +167,7 @@ impl Watcher {
             .find(|v| triage_engine::text::truthy(v))
             .map(py_str);
         if let Some(problem) = &problem {
-            lines.extend(["## Learner needs attention".into(), String::new(), problem.clone(), String::new()]);
+            lines.extend(["## Learner needs attention".into(), String::new(), md_text(problem), String::new()]);
         }
         if !refusals.is_empty() {
             let codes = refusals.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
@@ -146,16 +221,25 @@ impl Watcher {
                 "- **Last self-tune:** {last_tune} · tuning schema v{}",
                 shown(self.state.get("tuningSchemaVersion"), "0")
             ),
-            format!("- **Outcomes tracked:** {} ({})", all_dests.len(), all_dests.join(", ")),
+            format!(
+                "- **Outcomes tracked:** {} ({})",
+                all_dests.len(),
+                all_dests.iter().map(|d| md_text(d)).collect::<Vec<_>>().join(", ")
+            ),
             String::new(),
-            format!("## Learned triage map for `{}`", self.project),
+            format!("## Learned triage map for `{}`", md_code(&self.project)),
             String::new(),
             "| Outcome | What the team does | Observed examples |".into(),
             "|---|---|---|".into(),
         ]);
         for dest in &all_dests {
             let seen = seen_counts.get(dest).copied().unwrap_or(0.0);
-            lines.push(format!("| {dest} | {} | {} |", self.learner.plan_for(dest), int_or_float(seen)));
+            lines.push(format!(
+                "| {} | {} | {} |",
+                md_text(dest),
+                md_text(&self.learner.plan_for(dest)),
+                int_or_float(seen)
+            ));
         }
 
         let labels = self.labels.clone();
@@ -187,7 +271,7 @@ impl Watcher {
             };
             lines.push(format!("- **Last {days} days:** {accuracy}; intake prediction coverage {coverage}"));
             for (segment, [n, ok]) in &recent.segments {
-                lines.push(format!("  - {segment}: {ok}/{n} ({})", pct(*ok as f64 / *n as f64, 1)));
+                lines.push(format!("  - {}: {ok}/{n} ({})", md_text(segment), pct(*ok as f64 / *n as f64, 1)));
             }
         }
         let recent = &windows[1].1;
@@ -221,7 +305,9 @@ impl Watcher {
             for w in &warnings {
                 lines.push(format!(
                     "- Warning — {}: {} dropped {:.1} percentage points.",
-                    w.kind, w.label, w.drop_points
+                    md_text(w.kind),
+                    md_text(&w.label),
+                    w.drop_points
                 ));
             }
         }
@@ -240,7 +326,7 @@ impl Watcher {
                     if an > 0 { format!("{aok}/{an} ({})", pct(aok as f64 / an as f64, 1)) } else { "—".into() };
                 let precision =
                     if sn > 0 { format!("{sok}/{sn} ({})", pct(sok as f64 / sn as f64, 1)) } else { "—".into() };
-                lines.push(format!("| {dest} | {recall} | {precision} |"));
+                lines.push(format!("| {} | {recall} | {precision} |", md_text(dest)));
             }
         }
         let mut missing: Vec<(&String, &u64)> =
@@ -255,13 +341,13 @@ impl Watcher {
             ]);
             missing.sort();
             for (reason, n) in missing {
-                lines.push(format!("- {}: {n}", reason.replace('_', " ")));
+                lines.push(format!("- {}: {n}", md_text(&reason.replace('_', " "))));
             }
             let mut days: Vec<(&String, u64, u64)> =
                 recent.daily_coverage.iter().filter(|(_, [n, s])| n > s).map(|(d, [n, s])| (d, n - s, *n)).collect();
             days.sort_by_key(|r| std::cmp::Reverse(r.1));
             for (day, missing, total) in days.into_iter().take(3) {
-                lines.push(format!("- {day}: {missing}/{total} routing events had no prediction"));
+                lines.push(format!("- {}: {missing}/{total} routing events had no prediction", md_text(day)));
             }
         }
         lines.extend([String::new(), format!("## Prediction accuracy: {acc}")]);
@@ -288,7 +374,9 @@ impl Watcher {
             sources.sort();
             let bits: Vec<String> = sources
                 .into_iter()
-                .map(|(source, [total, right])| format!("{source} {}% ({right}/{total})", floor_pct(*right, *total)))
+                .map(|(source, [total, right])| {
+                    format!("{} {}% ({right}/{total})", md_text(source), floor_pct(*right, *total))
+                })
                 .collect();
             lines.push(format!("- **Novel vs recurring:** {}", bits.join("; ")));
         }
@@ -309,7 +397,8 @@ impl Watcher {
             for dest in &all_dests {
                 let get = |t: &crate::support::Counts| t.get(dest).copied().unwrap_or([0, 0]);
                 lines.push(format!(
-                    "| {dest} | {} | {} | {} |",
+                    "| {} | {} | {} | {} |",
+                    md_text(dest),
                     cell(get(&live.by_actual)),
                     cell(get(&live.by_predicted)),
                     cell(get(&live.confident_by_predicted))
@@ -320,7 +409,7 @@ impl Watcher {
         if let Some(segments) = live.segments.as_ref().filter(|s| !s.is_empty()) {
             lines.extend([String::new(), "### Accuracy by observed request type".into(), String::new()]);
             for (name, [total, right]) in segments {
-                lines.push(format!("- {name}: {right}/{total} ({})", pct(*right as f64 / *total as f64, 1)));
+                lines.push(format!("- {}: {right}/{total} ({})", md_text(name), pct(*right as f64 / *total as f64, 1)));
             }
         }
         lines.extend([
@@ -338,7 +427,11 @@ impl Watcher {
         if !guarded.is_empty() {
             lines.extend([String::new(), "### Routes currently forced to human review".into(), String::new()]);
             for (dest, policy) in guarded {
-                lines.push(format!("- **{dest}:** {}", shown(policy.get("reason"), "needs more evidence")));
+                lines.push(format!(
+                    "- **{}:** {}",
+                    md_text(dest),
+                    md_text(&shown(policy.get("reason"), "needs more evidence"))
+                ));
             }
         }
 
@@ -350,8 +443,9 @@ impl Watcher {
                 let row = daily[day.as_str()].as_array();
                 let (dn, dc) = (int(row.and_then(|r| r.first())), int(row.and_then(|r| r.get(1))));
                 if dn != 0 {
-                    let bar = "█".repeat(py_round_int(10.0 * dc as f64 / dn as f64).max(0) as usize);
-                    lines.push(format!("- {day}: {:>3}% ({dc}/{dn})  {bar}", (100 * dc).div_euclid(dn)));
+                    let bar = "█".repeat(py_round_int(10.0 * dc as f64 / dn as f64).clamp(0, 10) as usize);
+                    let share = dc.saturating_mul(100).checked_div_euclid(dn).unwrap_or(0);
+                    lines.push(format!("- {}: {share:>3}% ({dc}/{dn})  {bar}", md_text(day)));
                 }
             }
         }
@@ -368,8 +462,8 @@ impl Watcher {
                 if !drift.is_empty() && drift.get("date").cloned() == last_date {
                     lines.push(format!(
                         "- ⚠ **Drift since last night's tune ({}):** {}",
-                        shown(drift.get("date"), "None"),
-                        shown(drift.get("detail"), "None")
+                        md_text(&shown(drift.get("date"), "None")),
+                        md_text(&shown(drift.get("detail"), "None"))
                     ));
                 }
             }
@@ -378,10 +472,10 @@ impl Watcher {
                     Value::Object(m) => dict_repr(m),
                     other => py_repr(other),
                 };
-                lines.push(format!("- **Current auto-tuned config:** `{text}`"));
+                lines.push(format!("- **Current auto-tuned config:** `{}`", md_code(&text)));
             }
             for t in history.iter().skip(history.len().saturating_sub(5)) {
-                let date = shown(t.get("date"), "None");
+                let date = md_text(&shown(t.get("date"), "None"));
                 let prefix_text = if truthy(t.get("holdoutN")) {
                     format!("- {date}: recent holdout ")
                 } else {
@@ -443,23 +537,24 @@ impl Watcher {
                 let Some((p_dest, actual)) = split(pair) else { continue };
                 let count = int(Some(count));
                 let row = per.entry(actual.clone()).or_insert([0, 0]);
-                row[0] += count;
+                row[0] = row[0].saturating_add(count);
                 if p_dest == actual {
-                    row[1] += count;
+                    row[1] = row[1].saturating_add(count);
                 }
             }
             lines.push(String::new());
             for dest in &all_dests {
                 if let Some([total, right]) = per.get(dest) {
-                    let share = if *total != 0 { (100 * right).div_euclid(*total) } else { 0 };
-                    lines.push(format!("- {dest}: {share}% ({right}/{total})"));
+                    let share = right.saturating_mul(100).checked_div_euclid(*total).unwrap_or(0);
+                    lines.push(format!("- {}: {share}% ({right}/{total})", md_text(dest)));
                 }
             }
             let mut wrong: indexmap::IndexMap<String, i64> = indexmap::IndexMap::new();
             for (pair, count) in confusion {
                 let Some((p_dest, actual)) = split(pair) else { continue };
                 if p_dest != actual {
-                    *wrong.entry(format!("{p_dest} → {actual}")).or_insert(0) += int(Some(count));
+                    let n = wrong.entry(format!("{p_dest} → {actual}")).or_insert(0);
+                    *n = n.saturating_add(int(Some(count)));
                 }
             }
             let mut wrong: Vec<(String, i64)> = wrong.into_iter().collect();
@@ -467,14 +562,14 @@ impl Watcher {
             if !wrong.is_empty() {
                 lines.extend([String::new(), "## Mistakes learned from (said → team chose)".into(), String::new()]);
                 for (pair, n) in wrong.iter().take(10) {
-                    lines.push(format!("- {pair} — {n}×"));
+                    lines.push(format!("- {} — {n}×", md_text(pair)));
                 }
             }
         }
 
         lines.extend([String::new(), "## Signals per destination".into(), String::new()]);
         for dest in &all_dests {
-            let kws = self.learner.top_keywords(dest, 12).join(", ");
+            let kws = self.learner.top_keywords(dest, 12).iter().map(|k| md_text(k)).collect::<Vec<_>>().join(", ");
             let kws = if kws.is_empty() { "—".to_owned() } else { kws };
             let mut rts: Vec<(&String, f64)> = self
                 .learner
@@ -484,10 +579,10 @@ impl Watcher {
                 .map(|t| t.iter().map(|(k, v)| (k, *v)).collect())
                 .unwrap_or_default();
             rts.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let top: Vec<String> = rts.iter().take(4).map(|(k, v)| format!("{k} ({v:.0})")).collect();
+            let top: Vec<String> = rts.iter().take(4).map(|(k, v)| format!("{} ({v:.0})", md_text(k))).collect();
             let top = if top.is_empty() { "—".to_owned() } else { top.join(", ") };
             lines.extend([
-                format!("### {dest}"),
+                format!("### {}", md_text(dest)),
                 format!("- **Top keywords:** {kws}"),
                 format!("- **Request types:** {top}"),
                 String::new(),
@@ -507,7 +602,9 @@ impl Watcher {
                     }
                     let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(raw) else { continue };
                     let event = rec.get("event").and_then(Value::as_str);
-                    let summary = prefix(&shown(rec.get("summary"), ""), 90);
+                    // Every field of a log row may hold Jira text: escaped.
+                    let summary = md_text(&prefix(&shown(rec.get("summary"), ""), 90));
+                    let key = md_code(&shown(rec.get("key"), ""));
                     if event == Some("routed") {
                         let mark = match rec.get("predictionCorrect") {
                             Some(v) if triage_engine::text::truthy(v) => "✅",
@@ -515,29 +612,29 @@ impl Watcher {
                             _ => "•",
                         };
                         let pred = match rec.get("predicted") {
-                            Some(p) if triage_engine::text::truthy(p) => format!(" — I said **{}** {mark}", py_str(p)),
+                            Some(p) if triage_engine::text::truthy(p) => {
+                                format!(" — I said **{}** {mark}", md_text(&py_str(p)))
+                            }
                             _ => String::new(),
                         };
-                        let actual = labels.canonical_dest(&shown(rec.get("dest"), "unknown"));
+                        let actual = md_text(&labels.canonical_dest(&shown(rec.get("dest"), "unknown")));
                         let clones = match rec.get("clones") {
                             Some(Value::Array(c)) if !c.is_empty() => {
-                                c.iter().map(py_str).collect::<Vec<_>>().join(", ")
+                                c.iter().map(|k| md_text(&py_str(k))).collect::<Vec<_>>().join(", ")
                             }
                             _ => String::new(),
                         };
                         let clones = if clones.is_empty() { "none".to_owned() } else { clones };
                         lines.push(format!(
-                            "- `{}` **{actual}** by {} (clones: {clones}){pred}  \n  {summary}",
-                            shown(rec.get("key"), ""),
-                            shown(rec.get("by"), "?")
+                            "- `{key}` **{actual}** by {} (clones: {clones}){pred}  \n  {summary}",
+                            md_text(&shown(rec.get("by"), "?"))
                         ));
                         count += 1;
                     } else if event == Some("would_have_done") && truthy(rec.get("prediction")) {
                         lines.push(format!(
-                            "- `{}` would have done: **{}** ({}% confident)  \n  {summary}",
-                            shown(rec.get("key"), ""),
-                            shown(rec.get("plan"), ""),
-                            shown(rec.get("confidence"), "0")
+                            "- `{key}` would have done: **{}** ({}% confident)  \n  {summary}",
+                            md_text(&shown(rec.get("plan"), "")),
+                            md_text(&shown(rec.get("confidence"), "0"))
                         ));
                         count += 1;
                     }

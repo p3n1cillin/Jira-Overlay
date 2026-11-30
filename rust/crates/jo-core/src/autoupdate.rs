@@ -29,6 +29,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use std::os::windows::fs::MetadataExt;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
@@ -85,6 +89,35 @@ const APPLY_GRACE: f64 = 2.0 * 60.0;
 const PAIR_RETRY: Duration = Duration::from_secs(2);
 /// Inno Setup's `SetupMutex`.
 const SETUP_MUTEX: &str = "Local\\JiraOverlaySetup";
+
+/// Automatic attempts at one version before the PC stops retrying it (a
+/// newer release, "Install now" or `--update-now` still install).
+const MAX_ATTEMPTS: u64 = 3;
+/// How long the launcher waits for a start-up install's setup to appear.
+const SETUP_APPEARS: Duration = Duration::from_secs(30);
+
+/// Trusted keys compiled into the executable by `build_installer_rust.py
+/// --update-key` (the public key file's text). When present they are the
+/// only trust anchor: a key file beside a copied executable is ignored.
+const EMBEDDED_KEYS: Option<&str> = option_env!("JIRA_UPDATE_KEYS");
+
+static ANY_ROOT: AtomicBool = AtomicBool::new(false);
+
+/// Tests only: treat any folder as this executable's own installation.
+#[doc(hidden)]
+pub fn allow_any_root_for_tests() {
+    ANY_ROOT.store(true, Ordering::Relaxed);
+}
+
+/// `root` is the folder this executable is installed in. Automatic updates
+/// never act for another folder (`--root`, or a copy of the executable).
+fn own_install(root: &Path) -> bool {
+    if ANY_ROOT.load(Ordering::Relaxed) {
+        return true;
+    }
+    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    matches!((canonical(root), exe_dir.map(|d| canonical(&d))), (Ok(a), Some(Ok(b))) if a == b)
+}
 
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -224,8 +257,12 @@ impl TrustedKeys {
         Ok(Self(keys))
     }
 
-    /// The installation's key file; `Ok(None)` when there is none.
+    /// The keys compiled into this build, else the installation's key file;
+    /// `Ok(None)` when there are none.
     pub fn load(root: &Path) -> Result<Option<Self>, AutoUpdateError> {
+        if let Some(text) = EMBEDDED_KEYS.filter(|t| !t.trim().is_empty()) {
+            return Self::parse(text).map(Some);
+        }
         if fs::symlink_metadata(root.join(KEY_FILE)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             return Ok(None);
         }
@@ -418,7 +455,7 @@ pub struct Settings {
 /// a Git/source checkout or a portable folder): stay notify-only. `Err`: a
 /// source is configured but it or the key file is unusable.
 pub fn settings(root: &Path, cfg: &Config) -> Result<Option<Settings>, AutoUpdateError> {
-    if updates::source_checkout(root) || !updates::native_install(root) {
+    if updates::source_checkout(root) || !updates::native_install(root) || !own_install(root) {
         return Ok(None);
     }
     let Some(source) = source_setting(root, cfg)? else { return Ok(None) };
@@ -492,14 +529,32 @@ pub fn check_interval(cfg: &Config) -> Duration {
 // Status records
 
 fn record(root: &Path, version: &str, phase: &str, detail: &str, code: &str, notified: bool) {
-    let extra = fields! {"channel": CHANNEL, "code": code, "updatedAt": lifecycle::now_epoch()};
+    record_counted(root, version, phase, detail, code, notified, 0);
+}
+
+fn record_counted(root: &Path, version: &str, phase: &str, detail: &str, code: &str, notified: bool, failures: u64) {
+    let mut extra = fields! {"channel": CHANNEL, "code": code, "updatedAt": lifecycle::now_epoch()};
+    if failures > 0 {
+        extra.insert("failures".into(), json!(failures));
+    }
     let _ = updates::record_update_with(root, version, phase, detail, notified, extra);
+}
+
+/// Failed automatic attempts recorded for `version` so far.
+fn failures_of(root: &Path, version: &str) -> u64 {
+    let state = updates::update_state(root);
+    if state_text(&state, "channel") != Some(CHANNEL) || state_text(&state, "version") != Some(version) {
+        return 0;
+    }
+    // `failed` records carry the count; an `applying` record keeps it.
+    state.get("failures").and_then(Value::as_u64).unwrap_or(0)
 }
 
 fn record_error(root: &Path, version: Option<&str>, error: &AutoUpdateError, notified: bool) {
     if error.recorded() {
         let version = version.filter(|v| version_key(v).is_ok()).unwrap_or(VERSION);
-        record(root, version, "failed", &error.to_string(), error.code, notified);
+        let failures = failures_of(root, version) + 1;
+        record_counted(root, version, "failed", &error.to_string(), error.code, notified, failures);
     }
 }
 
@@ -536,6 +591,7 @@ fn applying(root: &Path) -> bool {
 /// release published after a failed one is not held back by the back-off.
 fn paused_for(root: &Path, now: f64, version: &str) -> bool {
     applying(root)
+        || failures_of(root, version) >= MAX_ATTEMPTS
         || failed_recently(root, now).is_some_and(|failed| match (version_key(version), version_key(&failed)) {
             (Ok(offered), Ok(failed)) => offered <= failed,
             _ => true,
@@ -565,7 +621,7 @@ fn reconcile_at(root: &Path, now: f64, setup: bool) {
         } else if !setup && (now - at > APPLY_GRACE || now < at) {
             let log = root.join(FOLDER).join(format!("install-{version}.log"));
             let error = fail(code::INSTALL, format!("Setup did not install {version}; see {}", log.display()));
-            record(root, version, "failed", &error.to_string(), error.code, false);
+            record_error(root, Some(version), &error, false);
         }
     }
     if let Ok(dir) = staged_dir(root, false) {
@@ -681,8 +737,18 @@ fn discard_staged(root: &Path) {
 /// the file unchangeable while it is held.
 fn verify_staged(staged: &Staged) -> Result<File, AutoUpdateError> {
     let unreadable = |e: io::Error| fail(code::STAGED, format!("Cannot read the staged installer ({e})"));
-    let mut file =
-        OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&staged.path).map_err(unreadable)?;
+    // Open the link itself, never what it points to: a staged installer is
+    // always a plain file.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&staged.path)
+        .map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || !meta.is_file() {
+        return Err(fail(code::STAGED, "The staged installer is not a plain file; it was discarded"));
+    }
     let (size, digest) = digest_copy(&mut file, staged.size, io::sink()).map_err(unreadable)?;
     if size != staged.size || digest != staged.sha256 {
         return Err(fail(code::STAGED, "The staged installer no longer matches its signed manifest; it was discarded"));
@@ -805,6 +871,12 @@ fn apply_with(
     if security_hold(root) {
         return Err(fail(code::REFUSED, HOLD));
     }
+    // The user or IT may have switched automatic installation off since the
+    // update was staged.
+    let cfg = read_object(&root.join(config::FILE_NAME));
+    if !matches!(settings(root, &cfg), Ok(Some(_))) {
+        return Err(fail(code::REFUSED, "Automatic installation is no longer configured"));
+    }
     if !newer(&staged.version) {
         return Err(fail(code::REFUSED, format!("{} is not newer than the installed {VERSION}", staged.version)));
     }
@@ -831,7 +903,9 @@ fn apply_with(
     };
     let updates = updates_dir(&root, false).map_err(|e| fail(code::STAGED, format!("No update folder ({e})")))?;
     let log = updates.join(format!("install-{}.log", staged.version));
-    record(&root, &staged.version, "applying", &format!("Setup started silently; log: {}", log.display()), "", true);
+    let detail = format!("Setup started silently; log: {}", log.display());
+    let failures = failures_of(&root, &staged.version);
+    record_counted(&root, &staged.version, "applying", &detail, "", true, failures);
     let mut command = installer_command(&staged.path, &root, &log);
     command.current_dir(&updates);
     if let Err(e) = spawn(&mut command) {
@@ -845,6 +919,13 @@ fn apply_with(
 
 // ---------------------------------------------------------------------------
 // Entry points
+
+/// The source folder is reachable but publishes nothing: IT withdrew the
+/// release (deleted `latest.json`). A staged copy is then discarded; only an
+/// unreachable folder (offline) keeps it.
+fn withdrawn(source: &Path) -> bool {
+    source.is_dir() && fs::symlink_metadata(source.join(MANIFEST)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
 
 /// One background pass (start-up, then every [`Settings::check_every`]):
 /// settle the last install, check the source and stage a verified newer
@@ -865,6 +946,10 @@ pub fn run_cycle(root: &Path, cfg: &Config) -> Result<Option<Staged>, AutoUpdate
         Ok(Some(offer)) if paused_for(root, now, offer.version()) => Ok(None),
         Ok(Some(offer)) => stage(&offer, root).map(Some),
         Ok(None) => {
+            discard_staged(root);
+            Ok(None)
+        }
+        Err(e) if e.code == code::SOURCE && withdrawn(&settings.source) => {
             discard_staged(root);
             Ok(None)
         }
@@ -896,6 +981,10 @@ pub fn install_now(root: &Path, cfg: &Config) -> Result<Option<String>, AutoUpda
             discard_staged(root);
             return Ok(None);
         }
+        Err(e) if e.code == code::SOURCE && withdrawn(&settings.source) => {
+            discard_staged(root);
+            return Ok(None);
+        }
         Err(e) if e.code == code::SOURCE => find_staged(root).ok_or(e)?,
         Err(e) => {
             record_error(root, None, &e, true);
@@ -916,7 +1005,20 @@ pub fn apply_at_startup(root: &Path) -> Option<String> {
     }
     let running = |name: &str| ipc::component_running(name).unwrap_or(true);
     let busy = running(ipc::GUARD_MUTEX) || Role::ALL.iter().any(|role| running(role.mutex()));
-    startup_apply(root, busy, |command| command.spawn().map(drop))
+    let version = startup_apply(root, busy, |command| command.spawn().map(drop))?;
+    // Setup relaunches the apps once it has run. If it never gets going
+    // (blocked, or killed before it started), start them normally instead of
+    // leaving them closed for the whole sign-in.
+    let started = Instant::now();
+    while started.elapsed() < SETUP_APPEARS {
+        if ipc::component_running(SETUP_MUTEX).unwrap_or(false) {
+            return Some(version);
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let error = fail(code::LAUNCH, format!("Setup for {version} did not start"));
+    record_error(root, Some(&version), &error, false);
+    None
 }
 
 fn startup_apply(root: &Path, busy: bool, spawn: impl FnOnce(&mut Command) -> io::Result<()>) -> Option<String> {
@@ -1053,6 +1155,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            allow_any_root_for_tests();
             let dir = tempfile::tempdir().unwrap();
             let root = canonical(dir.path()).unwrap().join("app");
             let share = canonical(dir.path()).unwrap().join("share");
@@ -1084,6 +1187,11 @@ mod tests {
 
         fn cfg(&self) -> Config {
             fields! {"updateSource": self.share.to_string_lossy()}
+        }
+
+        /// Save [`Fixture::cfg`] as the installation's config.
+        fn configure(&self) {
+            fs::write(self.root.join(config::FILE_NAME), serde_json::to_vec(&self.cfg()).unwrap()).unwrap();
         }
 
         fn state(&self) -> serde_json::Map<String, Value> {
@@ -1272,6 +1380,9 @@ mod tests {
         let f = Fixture::new();
         f.publish(NEW, b"installer v1", &f.key);
         let staged = stage(&f.check().unwrap().unwrap(), &f.root).unwrap();
+        let never = |_: &mut Command| -> io::Result<()> { panic!("not configured: setup must not start") };
+        assert_eq!(apply_with(&staged, &f.root, never).unwrap_err().code, code::REFUSED);
+        f.configure();
         let mut seen = None;
         apply_with(&staged, &f.root, |command| {
             // While setup starts, nobody can rewrite or rename the verified file.
@@ -1314,6 +1425,7 @@ mod tests {
     #[test]
     fn apply_discards_a_staged_installer_that_changed() {
         let f = Fixture::new();
+        f.configure();
         f.publish(NEW, b"installer v1", &f.key);
         let staged = stage(&f.check().unwrap().unwrap(), &f.root).unwrap();
         fs::write(&staged.path, b"installer v2").unwrap();
@@ -1403,9 +1515,7 @@ mod tests {
 
     #[test]
     fn source_paths() {
-        for good in
-            [r"\\DC01\IT$\Scripts\Tools\Jira Overlay", r"\\server\share", r"I:\Scripts\Tools\Jira Overlay", r"C:\"]
-        {
+        for good in [r"\\server\share\Tools\Jira Overlay", r"\\server\share", r"X:\Tools\Jira Overlay", r"C:\"] {
             assert!(parse_source(good).is_some(), "{good}");
         }
         for bad in [
@@ -1446,6 +1556,35 @@ mod tests {
         assert_eq!(run_cycle(&f.root, &f.cfg()).unwrap_err().code, code::SIGNATURE);
         assert_eq!(f.state()["code"], code::SIGNATURE);
         assert_eq!(run_cycle(&f.root, &f.cfg()).unwrap(), None, "backing off");
+    }
+
+    #[test]
+    fn deleting_the_release_withdraws_a_staged_copy() {
+        let f = Fixture::new();
+        f.publish(NEW, b"installer v1", &f.key);
+        let staged = run_cycle(&f.root, &f.cfg()).unwrap().unwrap();
+        fs::remove_file(f.share.join(MANIFEST)).unwrap();
+        assert_eq!(run_cycle(&f.root, &f.cfg()).unwrap(), None);
+        assert!(!staged.path.exists(), "a release IT deleted from the share is not installed later");
+        assert_eq!(install_now(&f.root, &f.cfg()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_version_that_keeps_failing_is_not_retried_for_ever() {
+        let f = Fixture::new();
+        f.publish(NEW, b"installer v1", &f.key);
+        let later = lifecycle::now_epoch() + FAILURE_BACKOFF.as_secs_f64() + 1.0;
+        for attempt in 1..=MAX_ATTEMPTS {
+            assert!(!paused_for(&f.root, later, NEW), "attempt {attempt} is allowed after the back-off");
+            record_counted(&f.root, NEW, "applying", "", "", true, failures_of(&f.root, NEW));
+            record_error(&f.root, Some(NEW), &fail(code::INSTALL, "x"), false);
+            assert_eq!(failures_of(&f.root, NEW), attempt);
+        }
+        assert!(paused_for(&f.root, later, NEW), "stopped after {MAX_ATTEMPTS} failed installs");
+        assert!(!paused_for(&f.root, later, "2099.02.01"), "a newer release still installs");
+        updates::mark_notified(&f.root).unwrap();
+        assert_eq!(failures_of(&f.root, NEW), MAX_ATTEMPTS, "reporting the failure keeps the count");
+        assert_eq!(f.state()["notified"], true);
     }
 
     #[test]

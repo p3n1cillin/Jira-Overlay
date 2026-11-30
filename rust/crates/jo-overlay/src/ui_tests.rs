@@ -710,7 +710,7 @@ fn footer_buttons_have_comfortable_hit_targets() {
 fn learner_accuracy_grid_never_wraps_its_numbers() {
     let dir = tempfile::tempdir().unwrap();
     let now = chrono::Local::now().naive_local().format("%Y-%m-%dT%H:%M:%S").to_string();
-    let long = "Product bug — platform services and integrations (PPS)";
+    let long = "Product bug — platform services and integrations (ABC)";
     fs::write(
         dir.path().join("triage_status.json"),
         json!({"healthy": true, "updatedAt": now,

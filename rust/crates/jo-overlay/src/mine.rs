@@ -60,8 +60,10 @@ fn project_scope(cfg: &Config) -> Option<String> {
     jql::safe_project_key(pk).then(|| format!("project = {pk}"))
 }
 
-/// The team filter (completed-today's), in parentheses so its `OR`s stay
-/// inside.
+/// The team filter (completed-today's), in parentheses so a well-formed
+/// `OR` in it stays inside. That is not a boundary: an unbalanced filter can
+/// close the parentheses and widen the search. The filter is the user's own
+/// setting and Jira still applies their permissions; this is read-only.
 fn with_team_filter(cfg: &Config, base: String) -> String {
     match config::get_str(cfg, "completedTodayFilter", "").trim() {
         "" => base,
@@ -128,7 +130,8 @@ impl MineTicket {
     pub fn remaining(&self, now_ms: i64, warn_minutes: i64) -> Option<(String, SlaTone)> {
         let at = self.breach_at()?;
         if at <= now_ms {
-            let over = crate::clock::left_text(Duration::from_millis(u64::try_from(now_ms - at).unwrap_or(0)));
+            let over =
+                crate::clock::left_text(Duration::from_millis(u64::try_from(now_ms.saturating_sub(at)).unwrap_or(0)));
             return Some((if over == "<1m" { "due now".into() } else { format!("{over} over") }, SlaTone::Alert));
         }
         let (text, tone) = ticket::sla_text(&SlaState::Running { breach_at_ms: at }, now_ms, warn_minutes);
@@ -142,8 +145,11 @@ fn clock(field: &str, v: &Value, now_ms: i64) -> Option<Clock> {
     let flag = |c: &Value, k: &str| c.get(k).and_then(Value::as_bool);
     if let Some(c) = v.get("ongoingCycle").filter(|c| c.is_object()) {
         let left = c.get("remainingTime").and_then(|r| r.get("millis")).and_then(Value::as_i64);
-        let at =
-            c.get("breachTime").and_then(|b| b.get("epochMillis")).and_then(Value::as_i64).or(left.map(|l| now_ms + l));
+        let at = c
+            .get("breachTime")
+            .and_then(|b| b.get("epochMillis"))
+            .and_then(Value::as_i64)
+            .or(left.map(|l| now_ms.saturating_add(l)));
         let start = c.get("startTime").and_then(|s| s.get("epochMillis")).and_then(Value::as_i64);
         let state = if flag(c, "breached") == Some(true) {
             SlaState::Overdue { breach_at_ms: at }
@@ -330,17 +336,17 @@ pub fn at_risk_notices(
     if prefs.minutes <= 0 {
         return Vec::new();
     }
-    let limit = prefs.minutes * 60_000;
+    let limit = prefs.minutes.saturating_mul(60_000);
     let mut new: Vec<(&MineTicket, i64)> = Vec::new();
     for t in tickets {
         for c in &t.clocks {
             if let SlaState::Running { breach_at_ms } = c.state
                 && breach_at_ms > now_ms
-                && breach_at_ms - now_ms < limit
+                && breach_at_ms.saturating_sub(now_ms) < limit
                 && seen.insert("risk", &format!("{}:{}", t.key, c.cycle))
                 && !new.iter().any(|(n, _)| n.key == t.key)
             {
-                new.push((t, breach_at_ms - now_ms));
+                new.push((t, breach_at_ms.saturating_sub(now_ms)));
             }
         }
     }
@@ -569,13 +575,15 @@ impl MinePoller {
             );
         }
         if !first && (prefs.replies || prefs.mentions) {
-            let since = self.last_poll_ms.unwrap_or(now_ms) - 120_000;
+            let since = self.last_poll_ms.unwrap_or(now_ms).saturating_sub(120_000);
             let mut changed: Vec<&(String, String, bool, Option<String>, String)> =
                 checks.iter().filter(|(key, .., updated)| self.previous.get(key) != Some(updated)).collect();
             changed.sort_by(|a, b| b.4.cmp(&a.4));
             for (key, summary, mine, reporter, _) in changed.into_iter().take(COMMENT_CHECKS) {
+                // Only a real issue key ever goes into the path.
+                let Some(valid) = crate::util::issue_key(key) else { continue };
                 let query = [("orderBy", "-created".to_owned()), ("maxResults", ticket::COMMENTS.to_string())];
-                let path = format!("/rest/api/3/issue/{}/comment", jql::path_segment(key));
+                let path = format!("/rest/api/3/issue/{}/comment", jql::path_segment(&valid));
                 let Ok(r) = self.jira.send(Method::Get, &path, &query, None, Duration::from_secs(10), Retry::Once)
                 else {
                     continue;
@@ -928,6 +936,42 @@ mod tests {
         assert_eq!(fake.requests().len(), before);
         again.view.store(true, Ordering::SeqCst);
         assert!(again.poll(NOW + 300_000).unwrap().list.is_some(), "the Mine view still gets its list");
+    }
+
+    #[test]
+    fn hostile_numbers_never_overflow() {
+        let body = json!({"issues": [
+            {"key": "SD-1", "fields": {"cf_1": {"ongoingCycle": {"remainingTime": {"millis": i64::MAX}}}}},
+            {"key": "SD-2", "fields": {"cf_1": {"ongoingCycle": {"breachTime": {"epochMillis": i64::MIN}}}}},
+            {"key": "SD-3", "fields": {"cf_1": {"ongoingCycle": {"remainingTime": {"millis": i64::MIN}}}}}
+        ]});
+        let tickets = parse_tickets(&body, &["cf_1".into()], NOW).unwrap();
+        assert_eq!(tickets[0].breach_at(), Some(i64::MAX));
+        assert!(tickets[0].remaining(NOW, i64::MAX).is_some());
+        assert!(tickets[1].remaining(i64::MAX, 30).unwrap().0.ends_with("over"));
+        assert!(tickets[2].remaining(NOW, 30).unwrap().0.ends_with("over"));
+        let mut seen = Seen::default();
+        let p = Prefs { minutes: i64::MAX, ..all_on() };
+        let n = at_risk_notices(&tickets, &p, i64::MIN, &mut seen, false);
+        assert_eq!(n.len(), 1, "saturating arithmetic, no overflow: {n:?}");
+    }
+
+    #[test]
+    fn comment_reads_only_use_real_issue_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::new(
+            dir.path(),
+            cfg(json!({"domain": "e.atlassian.net", "projectKey": "SD", "slaEnabled": false})),
+        ));
+        let assigned = Arc::new(Mutex::new(vec![issue("SD-1", "a"), issue("../../myself", "a")]));
+        let fake = desk(assigned.clone(), Arc::new(Mutex::new(json!({"comments": []}))));
+        let mut poller = MinePoller::new(shared, &fake.make(), Arc::default());
+        poller.poll(NOW).unwrap();
+        *assigned.lock().unwrap() = vec![issue("SD-1", "b"), issue("../../myself", "b")];
+        poller.poll(NOW + 60_000).unwrap();
+        let reads: Vec<String> =
+            fake.requests().iter().filter(|r| r.url.contains("/issue/")).map(|r| r.url.clone()).collect();
+        assert_eq!(reads, ["https://e.atlassian.net/rest/api/3/issue/SD-1/comment"]);
     }
 
     #[test]

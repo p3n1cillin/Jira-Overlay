@@ -174,9 +174,18 @@ pub fn outcome_statuses(
     (picked, rest)
 }
 
-/// How versions before configurable move labels named a ticket moved into
-/// another project: `Proclaim bug (moved to <KEY>)`.
-const LEGACY_MOVED_PREFIX: &str = "Proclaim bug (moved to ";
+/// Legacy migration. Builds from before move labels were configurable
+/// recorded a ticket moved into another project as `<fixed text> (moved to
+/// <KEY>)`, where the fixed text was hard-coded for one desk. Labels of that
+/// shape in an install's history are reported under today's moved-to label.
+/// The fixed text is never assumed: it comes from the optional
+/// `legacyMovedLabelPrefix` config key (empty switches the mapping off), or,
+/// without that key, from labels of exactly this shape already in the
+/// learner's own state (see [`Labels::detect_legacy_prefix`]). A desk that
+/// never ran such a build has neither, and nothing is mapped.
+pub const LEGACY_MOVED_INFIX: &str = " (moved to ";
+/// The config key naming the legacy label's fixed text.
+pub const LEGACY_MOVED_PREFIX_KEY: &str = "legacyMovedLabelPrefix";
 
 /// Outcome labels and the legacy-label mapping.
 #[derive(Clone, Debug, Default)]
@@ -185,6 +194,8 @@ pub struct Labels {
     pub moved_label_fmt: String,
     pub moved_label_overrides: Map<String, Value>,
     pub move_targets: Vec<String>,
+    /// The fixed text of legacy moved-to labels; `None`: no legacy mapping.
+    pub legacy_moved_prefix: Option<String>,
 }
 
 impl Labels {
@@ -196,18 +207,39 @@ impl Labels {
         }
     }
 
-    /// Map labels written by older versions to today's outcome names.
+    /// The move target a legacy label `<prefix> (moved to <KEY>)` names,
+    /// with its prefix; `None` for anything else.
+    fn legacy_parts<'a>(&self, dest: &'a str) -> Option<(&'a str, &'a str)> {
+        let (prefix, rest) = dest.rsplit_once(LEGACY_MOVED_INFIX)?;
+        let key = rest.strip_suffix(')')?;
+        (!prefix.trim().is_empty() && self.move_targets.iter().any(|p| p == key)).then_some((prefix, key))
+    }
+
+    /// Map labels written by older versions to today's outcome names. Off
+    /// unless a legacy prefix is known (see [`LEGACY_MOVED_INFIX`]).
     pub fn canonical_dest(&self, dest: &str) -> String {
-        // Only `<LEGACY_MOVED_PREFIX><project key>)` can be a legacy label.
-        if let Some(key) = dest.strip_prefix(LEGACY_MOVED_PREFIX).and_then(|rest| rest.strip_suffix(')')) {
-            for project_key in self.move_targets.iter().filter(|p| *p == key) {
-                let current = self.moved_label(project_key);
-                if current != dest {
-                    return current;
-                }
+        let Some(legacy) = self.legacy_moved_prefix.as_deref() else { return dest.to_owned() };
+        if let Some((prefix, key)) = self.legacy_parts(dest)
+            && prefix == legacy
+        {
+            let current = self.moved_label(key);
+            if current != dest {
+                return current;
             }
         }
         dest.to_owned()
+    }
+
+    /// The legacy prefix in use where the config doesn't say: the fixed text
+    /// of the first `<text> (moved to <KEY>)` label among `dests` (outcome
+    /// names from the learner's own state) whose KEY is a move target and
+    /// which is not one of today's outcome names.
+    pub fn detect_legacy_prefix<'a>(&self, dests: impl IntoIterator<Item = &'a str>) -> Option<String> {
+        let current: Vec<String> = self.move_targets.iter().map(|p| self.moved_label(p)).collect();
+        dests
+            .into_iter()
+            .filter(|d| *d != self.resolved_label && !current.iter().any(|c| c == d))
+            .find_map(|d| self.legacy_parts(d).map(|(prefix, _)| prefix.to_owned()))
     }
 
     /// Every outcome the report accounts for, deduplicated.
@@ -238,10 +270,10 @@ mod tests {
         assert!(as_name_list(Some(&json!(7))).is_empty());
         assert!(as_name_list(Some(&json!("   "))).is_empty());
         assert_eq!(
-            as_label_map(Some(&json!({"PPS": "Proclaim bug"}))),
-            json!({"PPS": "Proclaim bug"}).as_object().unwrap().clone()
+            as_label_map(Some(&json!({"ABC": "Product bug"}))),
+            json!({"ABC": "Product bug"}).as_object().unwrap().clone()
         );
-        assert!(as_label_map(Some(&json!(["PPS"]))).is_empty() && as_label_map(Some(&Value::Null)).is_empty());
+        assert!(as_label_map(Some(&json!(["ABC"]))).is_empty() && as_label_map(Some(&Value::Null)).is_empty());
         assert!(json_objects(Some(&Value::Null)).is_empty() && json_objects(Some(&json!("junk"))).is_empty());
         assert_eq!(json_objects(Some(&json!([{"a": 1}, "junk", null, 5]))).len(), 1);
     }
@@ -251,15 +283,43 @@ mod tests {
         let labels = Labels {
             resolved_label: "Passed to Networks".into(),
             moved_label_fmt: "Moved to {project}".into(),
-            moved_label_overrides: json!({"PPS": "Proclaim bug"}).as_object().unwrap().clone(),
+            moved_label_overrides: json!({"ABC": "Acme bug"}).as_object().unwrap().clone(),
             move_targets: vec!["BUGS".into()],
+            legacy_moved_prefix: Some("Acme bug".into()),
         };
         assert_eq!(labels.moved_label("BUGS"), "Moved to BUGS");
-        assert_eq!(labels.moved_label("PPS"), "Proclaim bug");
-        assert_eq!(labels.canonical_dest("Proclaim bug (moved to BUGS)"), "Moved to BUGS");
+        assert_eq!(labels.moved_label("ABC"), "Acme bug");
+        assert_eq!(labels.canonical_dest("Acme bug (moved to BUGS)"), "Moved to BUGS");
+        assert_eq!(labels.canonical_dest("Other bug (moved to BUGS)"), "Other bug (moved to BUGS)", "another prefix");
+        assert_eq!(labels.canonical_dest("Acme bug (moved to NOPE)"), "Acme bug (moved to NOPE)", "not a target");
         assert_eq!(labels.canonical_dest("Other"), "Other");
+        // Without a legacy prefix nothing is mapped, whatever the label.
+        let plain = Labels { legacy_moved_prefix: None, ..labels.clone() };
+        assert_eq!(plain.canonical_dest("Acme bug (moved to BUGS)"), "Acme bug (moved to BUGS)");
         // A colliding resolved label doesn't duplicate the outcome list.
         let collider = Labels { move_targets: vec![], ..labels };
         assert_eq!(collider.all_dests(&["Passed to Networks".into()]), ["Passed to Networks"]);
+    }
+
+    #[test]
+    fn the_legacy_prefix_is_only_found_where_it_was_used() {
+        let labels = Labels {
+            resolved_label: "Resolved in HD".into(),
+            moved_label_fmt: "Moved to {project}".into(),
+            move_targets: vec!["ABC".into()],
+            ..Labels::default()
+        };
+        let found = labels.detect_legacy_prefix(["With DEV", "Acme bug (moved to ABC)", "Zed (moved to ABC)"]);
+        assert_eq!(found.as_deref(), Some("Acme bug"), "the first legacy-shaped label");
+        for never in [
+            vec!["With DEV", "Moved to ABC", "Resolved in HD"],
+            vec!["Escalated (moved to XYZ)"],
+            vec!["(moved to ABC)", " (moved to ABC)"],
+        ] {
+            assert_eq!(labels.detect_legacy_prefix(never.clone()), None, "{never:?}");
+        }
+        // Today's own label, should it have this shape, is never legacy.
+        let shaped = Labels { moved_label_fmt: "Ticket (moved to {project})".into(), ..labels };
+        assert_eq!(shaped.detect_legacy_prefix(["Ticket (moved to ABC)"]), None);
     }
 }
