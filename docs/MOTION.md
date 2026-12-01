@@ -185,10 +185,12 @@ A longer OpenGL run (420 seconds, 1,383 changes, PC locked throughout) ended cor
 | 3 | OpenGL, the build that crashed | Finished, 6,117 changes |
 | 3 | Direct3D 12, the same build as in group 1 | Finished, 5,997 changes |
 | 3 | OpenGL, the diagnostic build | Finished, 6,109 changes |
+| 4 | OpenGL, three copies of release 2026.12.01 | All finished, 9,171-9,182 changes each |
+| 4 | Direct3D 12, the same build as in group 1 | Finished, 6,013 changes |
 
-**Treat the crash as open.** One of six 30-minute OpenGL runs crashed, and nothing was changed between them, so the later runs do not show that it is fixed. It is not known where it crashed, why, or whether this work introduced it: the last release was not put through this test. Windows kept no record of the crash. The crash may not have been reported because of how that run was started, but this was not confirmed. Groups 2 and 3 asked for Windows' normal crash reporting. Group 3 tried to repeat group 1, but with that change and a third copy.
+**Treat the crash as open.** One of this version's six 30-minute OpenGL runs crashed, and nothing was changed between them, so the later runs do not show that it is fixed. It is not known where it crashed, why, or whether this work introduced it. Release 2026.12.01 did not crash in three runs (group 4), but that does not show that the crash is new: at one crash in six runs, three runs would all finish about 58% of the time. The release was also tested differently. It ran a separate program with the same kinds of change in the same order and the same planned gaps, but made about half as many changes again in the same time; why was not checked. Windows kept no record of the crash. The crash may not have been reported because of how that run was started, but this was not confirmed. Groups 2, 3 and 4 asked for Windows' normal crash reporting. Group 3 tried to repeat group 1, but with that change and a third copy.
 
-Every run that finished ended correctly: in the right place, fully shown, with nothing moving, no cards left and 7 frames in 6 seconds of quiet. In group 3, window (USER) and graphics (GDI) objects went up and down without building up, with peaks of 35 and 44 for OpenGL and 20 and 16 for Direct3D 12. In group 1, OpenGL's private memory went from 41.1 to 42.8 MB in the 15 minutes before its last sample. Direct3D 12's went from 311.0 to 327.8 MB and was still rising at the end: 0.86 MB a minute in the first five minutes, then 0.38-0.67.
+Every run that finished ended correctly: in the right place, fully shown, with nothing moving, no cards left and 7 frames in 6 seconds of quiet. In group 3, window (USER) and graphics (GDI) objects went up and down without building up, with peaks of 35 and 44 for OpenGL and 20 and 16 for Direct3D 12. The release's peaks in group 4 were 27 and 36. In group 1, OpenGL's private memory went from 41.1 to 42.8 MB in the 15 minutes before its last sample. Direct3D 12's went from 311.0 to 327.8 MB and was still rising at the end: 0.86 MB a minute in the first five minutes, then 0.38-0.67.
 
 ### A crash in release 2026.12.01
 
@@ -333,7 +335,7 @@ On a clean PC (GitHub's Windows runner, commit `f4290f8`) the full installer tes
 ## Not verified
 
 * Item by item, by eye. The app's owner used 2026.12.01.3 and said everything looks good. That is an overall check, so the labels in the inventory above are unchanged. Settings never changed size while visible on OpenGL (bottom-left corner, two runs) or Direct3D 12 (one run in each corner), including when reversed part way. The largest opacity step was 77-95 of 255. With this build, OpenGL was run only in the bottom-left corner.
-* Stability with OpenGL: one of six 30-minute stress tests crashed, and the cause is not known. Nor is the cause of a crash in release 2026.12.01, which this version may share. Both are described above.
+* Stability with OpenGL: one of this version's six 30-minute stress tests crashed, and the cause is not known. Nor is the cause of a crash in release 2026.12.01, which this version may share. Both are described above.
 * Keyboard focus, with this version of `motion_check`: the part that checked it was removed. Anything recorded about it came from earlier runs and cannot be repeated with this tool.
 * With measurements: a real drag and throw, and most of what the inventory marks *Built* or *Tests*.
 * 120 Hz and other refresh rates (this display runs at 60 Hz).
