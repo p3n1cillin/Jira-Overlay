@@ -144,8 +144,7 @@ What is known about the late frames: in one run, six in a row (22-34 ms) each fo
 | Work per overlay frame, median | 1.05-1.74 ms | 0.18-0.26 ms |
 | The same, slowest 5% | 6.5-8.1 ms | 4.2-4.6 ms |
 
-The second column leaves out the cards' own frames: each was drawn 3 or 4 times in all. On both renderers, cards at rest were drawn 0 times in 1.5 s, all of them followed a theme change, and a card raised while the overlay was hidden was shown, fully opaque and drawn 4 times, with the overlay still hidden. Nobody has looked at these cards by eye yet.
-
+The second column leaves out the cards' own frames: each was drawn 3 or 4 times in all. On both renderers, cards at rest were drawn 0 times in 1.5 s, all of them followed a theme change, and a card raised while the overlay was hidden was shown, fully opaque and drawn 4 times, with the overlay still hidden. 
 Measured since on an **unlocked** PC (bottom-left corner unless stated, Balanced, the first 0.6 s of three cards arriving):
 
 | Run | Between frames: median / slowest 5% / worst | Work per overlay frame, median |
@@ -194,7 +193,22 @@ Direct3D 12 is used only where OpenGL 2.0 is missing. Its memory rose throughout
 
 Size: the program is 22,819,840 bytes, against 22,584,832 in release 2026.12.01 (+1.0%). The installer is 8.1 MB.
 
-### Idle use, installed
+### Idle use, compared with the last release
+
+The same temporary test program was built from `v2026.12.01` and from this version. Each showed the same four made-up queues on OpenGL, with default settings and no network or polling. Each run had 23 s to settle, then processor time was measured for 54 s. Frames were counted separately, over 60 s. The overlay was showing at the end of every run in the table, with the PC unlocked and no other copy of the tests running at each check.
+
+| Run | Processor time in 54 s | Frames in 60 s | Private memory |
+|---|---|---|---|
+| This version, first | 47 ms | 67 | 33.9 MB |
+| Release 2026.12.01, first | 47 ms | 68 | 33.5 MB |
+| This version, second | 31 ms | 68 | 34.0 MB |
+| Release 2026.12.01, second | **1,156 ms** | **137** | 33.8 MB |
+
+The first three are nearly the same. The last is not: something may have disturbed it (the pointer over the overlay would do it), but that was not checked. These runs show no sign that idle use got worse, and do not show that it got better. The program asks for no frames of its own except one when the frame count starts and one when it ends, the same in both. Processor time is counted in steps of about 16 ms, so small differences mean nothing.
+
+Two earlier runs are left out, because the PC was locked or unlocked during them and the stress tests were running. One of them, with this version, ended with the overlay not fully shown, at about the time the PC was unlocked. Nothing in the code hides the overlay when the PC is locked or unlocked, and the cause was not found.
+
+### Idle use, installed (earlier)
 
 **Not a fair comparison.** The PC was unlocked at the start of the second reading and locked by the end of it, at an unknown moment, and Windows draws less while locked. The app had also only just started. These figures show no sign of a regression, and do not show an improvement.
 
@@ -293,21 +307,23 @@ Over the same 99 s the guardian used 12.7 ms per 10 s and the learner 9.5 ms.
 
 ## Not verified
 
-* By eye: cards that draw by themselves and the Settings fade curves. Both have been measured on an unlocked screen. Settings in the bottom-left corner never changed size while visible in two OpenGL runs and one Direct3D 12 run, including when reversed part way. The same was true of one Direct3D 12 run in each of the other three corners. The largest opacity step was 77-95 of 255. With this build, OpenGL was run only in the bottom-left corner.
-* A 30-minute stress test. One with the new cards was stopped at about 11 minutes, when Microsoft Defender flagged `motion_check` (see below), so it has no result.
+* Item by item, by eye. The app's owner used 2026.12.01.3 and said everything looks good. That is an overall check, so the labels in the inventory above are unchanged. Settings never changed size while visible on OpenGL (bottom-left corner, two runs) or Direct3D 12 (one run in each corner), including when reversed part way. The largest opacity step was 77-95 of 255. With this build, OpenGL was run only in the bottom-left corner.
+* A 30-minute stress test. One with the new cards was stopped at about 11 minutes, when Microsoft Defender flagged `motion_check` (see below). Another, on both renderers together, was stopped after 405 s because the PC was unlocked. Neither has a result.
 * Keyboard focus, with this version of `motion_check`: the part that checked it was removed. Anything recorded about it came from earlier runs and cannot be repeated with this tool.
-* A real drag and throw, and most of what the inventory marks *Built* or *Tests*.
+* With measurements: a real drag and throw, and most of what the inventory marks *Built* or *Tests*.
 * 120 Hz and other refresh rates (this display runs at 60 Hz).
 * Windows 10.
 * Remote Desktop, battery saver and contrast themes turned on in Windows itself. Their rules are tested; nobody's PC settings were changed.
 * Two monitors with different scaling, disconnecting one, and changing the scaling while running. Positions are unit-tested.
 * A PC without a graphics card. CI starts the app on one, but does not measure its movement.
 * Slow hardware, other than the 100-400 ms gaps seen when this PC was busy or locked.
-* Sessions longer than the 7-minute OpenGL stress test, and battery use.
-* Recordings before and after: none were made. `motion_check` records positions and opacity instead, which cannot capture what else is on the screen.
+* Sessions longer than the 7-minute OpenGL stress test.
+* Battery use: the test PC is a desktop with no battery.
+* The cause of the Direct3D 12 memory growth above. The code before this work grew by a similar amount.
+* Smoothness, from the before-and-after recordings. Three were made of 2026.12.01 and this version side by side (All and Mine, changing counts, the theme, hiding and showing). They are not in the repository. They are built from the overlay's own drawing of made-up data, with its position and opacity, and never from the screen. They cannot show late frames, or text shaking as Windows moves a window, and saving each frame affects the timing.
 * Screen readers, in use. Accessible names are covered by the interface tests.
 * An unexpected shutdown part way through a movement. Movement state is never saved, so there is nothing to recover.
-* The motion playground starts, responds and closes cleanly with no errors. Nobody has looked at it or used its controls yet.
+* The motion playground's controls, one by one. It starts, responds and closes cleanly with no errors.
 
 ## Checking it yourself
 
