@@ -74,7 +74,7 @@ def run_setup(installer, *extra, launch=False):
             f"/LOG={log}", *extra]
     result = subprocess.run(args, timeout=600)
     if result.returncode != 0:
-        print(log.read_text(encoding="utf-8", errors="replace")[-6000:])
+        print(log.read_text(encoding="utf-8-sig", errors="replace")[-6000:])
     return result.returncode
 
 
@@ -150,7 +150,7 @@ def update_status():
 
 def update_now():
     return subprocess.run([str(ROOT / "JiraOverlay.exe"), "--update-now"], timeout=300, capture_output=True,
-                          text=True)
+                          encoding="utf-8", errors="replace")
 
 
 def staged_installers():
@@ -310,6 +310,8 @@ def main(native, python, newer=None, tool=None, key=None):
 
 
 if __name__ == "__main__":
+    # Logs can hold characters the runner's cp1252 output cannot encode.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("native", type=Path)
     parser.add_argument("python", type=Path)
