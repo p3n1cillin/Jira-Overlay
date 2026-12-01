@@ -2050,7 +2050,10 @@ fn hidden_tickets_cannot_be_clicked_but_the_switch_can() {
 #[test]
 fn a_theme_change_never_stalls_however_close_its_frames_are() {
     use eframe::egui::{Context, RawInput};
-    let mut f = fixture(wiring_config());
+    // Not the PC's own theme: from light, a change to light is no change.
+    let mut cfg = wiring_config();
+    cfg["theme"] = json!("Dark");
+    let mut f = fixture(cfg);
     let ctx = Context::default();
     let app = f.app();
     app.st.visible = true;
