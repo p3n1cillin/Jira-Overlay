@@ -4,6 +4,39 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
+## [2026.12.01.3]
+
+Smoother movement throughout, on one shared motion system. How it works, what was measured and what was not: [docs/MOTION.md](docs/MOTION.md).
+
+### Added
+- *Motion and effects* in Settings: Disabled, Minimal, Balanced (the default) or Premium, with an animation speed and a switch for shadows. Windows' animation setting always wins, and Remote Desktop and battery saver keep effects light.
+- Windows contrast themes: the overlay uses the theme's own colours.
+- Queue counts, completed today and the SLA figure roll to their new value. Only the digits that changed move, and only real values are ever shown.
+- Let go of the overlay near a corner and it glides in at the speed you were moving it. You can catch it on the way. Corners pull gently when it is close.
+
+### Changed
+- Switching between All and Mine, and other changes of size: the old text fades out, the panel resizes, then the new text fades in. Text no longer jumps while the window changes size. Long lists reach their full height in one step.
+- The overlay comes in from its own screen edge and goes back to it.
+- The alert, preview, search and quick-view pop-ups, and the snooze menu, now fade out when closed. Keyboard focus goes back to the window you were using at once, and clicks pass through a pop-up that is closing.
+- Light and dark themes blend into each other. Queue rows, Mine tickets and team-report rows glide to new places. Buttons, ticks, focus rings, drop-down arrows and the refresh icon respond smoothly, and loading content fades into place.
+
+### Settings between versions
+- Settings have always carried over when you upgrade. Now, pressing Save also stores the newer settings you left at their defaults (theme, motion, hotkeys, smart alerts and so on), so a later version with other defaults cannot change them. Values already stored, edits made by hand and choices only a newer version knows are left alone unless you change them. Tested from this version to an older one and back.
+- After Save, the queue rows stay on screen until new ones arrive. They used to disappear until Jira answered.
+
+### Fixed
+- Closing Settings no longer resizes the window while it can be seen. It fades out, changes size while invisible, and fades back in, as opening does. Both can be reversed part way.
+- The overlay could pop in instead of fading in, because most of the fade was over before its window was on screen.
+- With several windows open (a burst of notification cards), OpenGL waited for the display once for each window. Frames now wait once in all. A card that has settled is redrawn only when its own content changes, not in every frame of the overlay. Some frames may still be late while card windows are being created.
+- Notification cards moved at a speed that depended on the frame rate, and closing one as it arrived changed its speed abruptly.
+
+### Developer tools
+- `installer/smoke_test_native.py --upgrade-installed` safely tests installing a build over the copy a PC really uses: an upgrade, a repair, and refusing an older build. It backs up the app's data first and checks that it is identical after every install. (The installer could already do all this; the test could not be run on a PC with the app installed.)
+- `motion_check` and `motion_playground` (see [docs/MOTION.md](docs/MOTION.md)). Neither is part of the app. Defender flagged an early build of `motion_check`. It no longer checks whether the PC is idle or takes the keyboard, and both tools now say what they are in their file properties.
+
+### Known issue
+- With Direct3D 12, used only where OpenGL 2.0 is missing, memory rises during long bursts of notification cards. In one side-by-side test, the code from before this work grew by about as much (7.2 MB, against 8.0 MB in four minutes). The cause has not been found.
+
 ## [2026.12.01]
 
 First native release. Jira Overlay is now a single native Windows program (`JiraOverlay.exe`, written in Rust) instead of Python scripts with a private Python runtime. The installer is well under half the size (8.0 MB instead of 20.6 MB). Upgrading keeps everything: credentials, settings, queues, the learner's models, history and reports. The learner makes exactly the same predictions from the same data (checked decision-for-decision against the Python build).

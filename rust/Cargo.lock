@@ -2357,6 +2357,7 @@ dependencies = [
  "wgpu",
  "windows",
  "winreg",
+ "winresource",
 ]
 
 [[package]]

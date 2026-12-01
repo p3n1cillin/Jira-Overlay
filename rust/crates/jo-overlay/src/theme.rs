@@ -135,28 +135,146 @@ pub mod c {
         // Per thread: the UI thread paints, and parallel tests never see
         // each other's choice.
         static LIGHT_ON: Cell<bool> = const { Cell::new(false) };
-        static MOTION: Cell<bool> = const { Cell::new(true) };
+        static NOW: Cell<Palette> = const { Cell::new(DARK) };
+        static CONTRAST: Cell<Option<Palette>> = const { Cell::new(None) };
     }
 
-    /// Whether to animate (Windows "Animation effects").
-    pub fn set_motion(on: bool) {
-        MOTION.with(|m| m.set(on));
-    }
-
+    /// Whether to animate (see `profile::Effects`).
     pub fn motion() -> bool {
-        MOTION.with(Cell::get)
+        crate::profile::current().motion
+    }
+
+    /// Switch all motion off, or back to the default profile.
+    #[cfg(test)]
+    pub fn set_motion(on: bool) {
+        use crate::profile::{self, Effects};
+        profile::apply(if on { Effects::default() } else { Effects::none() });
     }
 
     pub fn set_light(light: bool) {
         LIGHT_ON.with(|l| l.set(light));
+        NOW.with(|now| now.set(if light { LIGHT } else { DARK }));
+    }
+
+    impl Palette {
+        /// Every role `t` of the way (0..=1) to `to`.
+        pub fn mix(&self, to: &Self, t: f32) -> Self {
+            use crate::motion::Animate;
+            macro_rules! mix {
+                ($($role:ident),*) => { Self { $($role: self.$role.mix(to.$role, t)),* } };
+            }
+            mix!(
+                bg,
+                bg_top,
+                bg_dark,
+                border,
+                divider,
+                input,
+                field,
+                surface,
+                control,
+                fg,
+                fg_bright,
+                fg_dim,
+                accent,
+                accent_hi,
+                accent_soft,
+                alert,
+                warn,
+                ok,
+                info,
+                hover,
+                chip,
+                badge,
+                flash,
+                done_hover,
+                shadow,
+                skeleton,
+                shimmer,
+                white
+            )
+        }
+    }
+
+    /// Paint between the palettes: 0 is dark, 1 is light (which is exactly
+    /// what [`set_light`] paints).
+    pub fn set_blend(light: f32) {
+        let light = light.clamp(0.0, 1.0);
+        LIGHT_ON.with(|l| l.set(light >= 0.5));
+        NOW.with(|now| {
+            now.set(match light {
+                0.0 => DARK,
+                1.0 => LIGHT,
+                t => DARK.mix(&LIGHT, t),
+            });
+        });
     }
 
     pub fn is_light() -> bool {
-        LIGHT_ON.with(Cell::get)
+        match CONTRAST.with(Cell::get) {
+            Some(p) => u16::from(p.bg.r()) + u16::from(p.bg.g()) + u16::from(p.bg.b()) > 3 * 127,
+            None => LIGHT_ON.with(Cell::get),
+        }
     }
 
-    pub fn palette() -> &'static Palette {
-        if is_light() { &LIGHT } else { &DARK }
+    pub fn palette() -> Palette {
+        CONTRAST.with(Cell::get).unwrap_or_else(|| NOW.with(Cell::get))
+    }
+
+    /// The colours a Windows contrast theme sets.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct System {
+        pub window: Color32,
+        pub text: Color32,
+        pub highlight: Color32,
+        pub highlight_text: Color32,
+    }
+
+    impl System {
+        /// Every role in the user's own contrast colours. Nothing is dimmed
+        /// or told apart by colour alone (warnings keep their icon and
+        /// words), every edge is drawn at full strength, and fills are only
+        /// tinted as far as the text on them stays readable.
+        pub fn palette(self) -> Palette {
+            use crate::motion::Animate;
+            let Self { window, text, highlight, highlight_text } = self;
+            let tint = window.mix(text, 0.18);
+            Palette {
+                bg: window,
+                bg_top: window,
+                bg_dark: window,
+                border: text,
+                divider: text,
+                input: window,
+                field: window,
+                surface: window,
+                control: text,
+                fg: text,
+                fg_bright: text,
+                fg_dim: text,
+                accent: highlight,
+                accent_hi: highlight,
+                accent_soft: tint,
+                alert: text,
+                warn: text,
+                ok: text,
+                info: highlight,
+                hover: tint,
+                chip: tint,
+                badge: tint,
+                flash: tint,
+                done_hover: tint,
+                shadow: Color32::TRANSPARENT,
+                skeleton: tint,
+                shimmer: tint,
+                white: highlight_text,
+            }
+        }
+    }
+
+    /// Paint with a contrast theme (`None`: the overlay's own palettes).
+    pub fn set_contrast(palette: Option<Palette>) {
+        CONTRAST.with(|c| c.set(palette));
     }
 
     pub fn bg() -> Color32 {
@@ -262,10 +380,10 @@ pub fn pt(size: f32) -> f32 {
     (size + TYPE_BUMP) * 96.0 / 72.0
 }
 
-/// An animation's duration in seconds, or zero when Windows' animation
-/// effects are off.
+/// A one-off duration at the current profile's pace (zero with motion off).
+/// Prefer a `profile::Token`.
 pub fn secs(duration: f32) -> f32 {
-    if c::motion() { duration } else { 0.0 }
+    duration * crate::profile::current().pace
 }
 
 /// Cubic ease-out (fast start, gentle landing).
@@ -475,6 +593,15 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// The shadow under a menu or pop-up (none when shadows are off).
+pub fn shadow(drop: i8, blur: u8) -> egui::Shadow {
+    if crate::profile::current().shadows {
+        egui::Shadow { offset: [0, drop], blur, spread: 0, color: c::shadow() }
+    } else {
+        egui::Shadow::NONE
+    }
+}
+
 /// Visuals matching the active palette, applied to every viewport.
 pub fn install_style(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
@@ -485,7 +612,7 @@ pub fn install_style(ctx: &egui::Context) {
         v.window_stroke = egui::Stroke::new(1.0, c::border());
         v.window_corner_radius = egui::CornerRadius::same(R_POPUP);
         v.menu_corner_radius = egui::CornerRadius::same(R_POPUP);
-        let shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: c::shadow() };
+        let shadow = shadow(6, 18);
         v.popup_shadow = shadow;
         v.window_shadow = shadow;
         v.extreme_bg_color = c::field();
@@ -581,6 +708,7 @@ pub fn wants_light(choice: &str, system: impl FnOnce() -> Option<bool>) -> bool 
 }
 
 /// Switch palette (this thread) and restyle `ctx`; true when it changed.
+#[cfg(test)]
 pub fn apply_palette(ctx: &egui::Context, light: bool) -> bool {
     if c::is_light() == light {
         return false;
@@ -590,13 +718,36 @@ pub fn apply_palette(ctx: &egui::Context, light: bool) -> bool {
     true
 }
 
-/// Follow Windows' animation-effects setting (this thread) and restyle
-/// `ctx`; true when it changed.
-pub fn apply_motion(ctx: &egui::Context, on: bool) -> bool {
-    if c::motion() == on {
+/// Paint `light` of the way (0..=1) from dark to light and restyle `ctx`;
+/// true when that changed anything.
+pub fn apply_blend(ctx: &egui::Context, light: f32) -> bool {
+    let before = c::palette();
+    c::set_blend(light);
+    if c::palette() == before {
         return false;
     }
-    c::set_motion(on);
+    install_style(ctx);
+    true
+}
+
+/// Paint with `system`'s colours (a Windows contrast theme is on), or the
+/// overlay's own (`None`), and restyle `ctx`; true when that changed
+/// anything. Never blended: half way between, text can be unreadable.
+pub fn apply_contrast(ctx: &egui::Context, system: Option<c::System>) -> bool {
+    let before = c::palette();
+    c::set_contrast(system.map(c::System::palette));
+    if c::palette() == before {
+        return false;
+    }
+    install_style(ctx);
+    true
+}
+
+/// Use `effects` (this thread) and restyle `ctx`; true when they changed.
+pub fn apply_effects(ctx: &egui::Context, effects: crate::profile::Effects) -> bool {
+    if !crate::profile::apply(effects) {
+        return false;
+    }
     install_style(ctx);
     true
 }
@@ -644,6 +795,68 @@ mod tests {
             assert!(contrast(p.white, p.accent) >= 2.5, "{name}: text on the accent");
         }
         assert!(luminance(c::LIGHT.bg) > luminance(c::LIGHT.fg) && luminance(c::DARK.bg) < luminance(c::DARK.fg));
+    }
+
+    #[test]
+    fn contrast_themes_are_the_users_own_colours_and_always_readable() {
+        let rgb = |hex: u32| Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+        // Windows 11's four contrast themes, and plain black and white.
+        let themes = [
+            ("Aquatic", 0x202020, 0xffffff, 0x8ee3f0, 0x263b50),
+            ("Desert", 0xfffaef, 0x3d3d3d, 0x903909, 0xfff5e3),
+            ("Dusk", 0x2d3236, 0xffffff, 0xabcfff, 0x212d3b),
+            ("Night sky", 0x000000, 0xffffff, 0xd6b4fd, 0x2b2b2b),
+            ("White", 0xffffff, 0x000000, 0x37006e, 0xffffff),
+        ];
+        let ctx = egui::Context::default();
+        for (name, window, text, highlight, highlight_text) in themes {
+            let system = c::System {
+                window: rgb(window),
+                text: rgb(text),
+                highlight: rgb(highlight),
+                highlight_text: rgb(highlight_text),
+            };
+            let p = system.palette();
+            assert_eq!((p.bg, p.fg, p.fg_dim, p.accent), (system.window, system.text, system.text, system.highlight));
+            for (role, colour) in [("text", p.fg), ("secondary", p.fg_dim), ("warning", p.warn), ("alert", p.alert)] {
+                for (on, fill) in [("background", p.bg), ("pop-up", p.surface), ("chip", p.chip), ("hover", p.hover)] {
+                    assert!(contrast(colour, fill) >= 4.5, "{name}: {role} on the {on}");
+                }
+            }
+            assert!(contrast(p.white, p.accent) >= 4.5, "{name}: text on the accent");
+            assert!(contrast(p.accent, p.bg) >= 4.5, "{name}: links");
+            assert!(contrast(p.border, p.bg) >= 4.5 && contrast(p.control, p.bg) >= 4.5, "{name}: edges");
+
+            assert!(apply_contrast(&ctx, Some(system)) && c::palette() == p, "{name}");
+            assert!(!apply_contrast(&ctx, Some(system)), "{name}: no change, no restyle");
+            assert_eq!(c::is_light(), luminance(system.window) > 0.5, "{name}");
+            c::set_blend(0.5);
+            assert_eq!(c::palette(), p, "{name}: a theme change never shows through");
+            c::set_light(false);
+        }
+        assert!(apply_contrast(&ctx, None) && c::palette() == c::DARK, "and back");
+    }
+
+    #[test]
+    fn a_theme_change_blends_every_role_and_ends_exactly_on_a_palette() {
+        for (t, want) in [(0.0, c::DARK), (1.0, c::LIGHT), (-1.0, c::DARK), (2.0, c::LIGHT)] {
+            c::set_blend(t);
+            assert_eq!(c::palette(), want, "{t}");
+        }
+        c::set_blend(0.5);
+        let (mid, d, l) = (c::palette(), c::DARK, c::LIGHT);
+        for (name, m, a, b) in [
+            ("bg", mid.bg, d.bg, l.bg),
+            ("fg", mid.fg, d.fg, l.fg),
+            ("accent", mid.accent, d.accent, l.accent),
+            ("surface", mid.surface, d.surface, l.surface),
+        ] {
+            let g = |c: Color32| i32::from(c.g());
+            assert!((g(m) - (g(a) + g(b)) / 2).abs() <= 1, "{name}: {m:?}");
+        }
+        assert_eq!(d.mix(&l, 1.0), l, "no role is left out");
+        c::set_light(false);
+        assert_eq!(c::palette(), c::DARK);
     }
 
     #[test]

@@ -7,15 +7,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Id, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportBuilder,
-    ViewportCommand, ViewportId, pos2, vec2,
+    self, Align2, Color32, CornerRadius, Id, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2,
+    vec2,
 };
 
 use crate::adf::{Block, BlockKind};
 use crate::app::{OverlayApp, UiEvent};
+use crate::motion;
 use crate::notify::relative_time;
 use crate::placement;
 use crate::platform::{self, WorkArea};
+use crate::popwin::Pop;
+use crate::profile::{Token, token};
+use crate::reveal::Painted;
 use crate::theme::{self, Icon, c};
 use crate::ticket::{self, Category, Detail, Problem, SlaTone};
 use crate::widgets::{self, Clickable};
@@ -35,30 +39,17 @@ const LABEL_W: f32 = 92.0;
 /// The open quick view.
 pub struct QuickView {
     pub key: String,
-    pub hwnd: Option<isize>,
     /// Keyboard focus is wanted (just opened).
     focus: bool,
-    since: Instant,
-    alpha: f32,
     /// Copied: `(what, when)` for a short "Copied" note.
     copied: Option<(&'static str, Instant)>,
-    icon: Option<(egui::TextureHandle, u32)>,
     /// The body's content height last frame (points).
     content_h: f32,
 }
 
 impl QuickView {
     pub fn new(key: &str) -> Self {
-        Self {
-            key: key.to_owned(),
-            hwnd: None,
-            focus: true,
-            since: Instant::now(),
-            alpha: 0.0,
-            copied: None,
-            icon: None,
-            content_h: QV_H,
-        }
+        Self { key: key.to_owned(), focus: true, copied: None, content_h: QV_H }
     }
 
     /// The window's height for its content (points).
@@ -173,74 +164,38 @@ impl OverlayApp<'_> {
         let url = self.ticket_url(&key);
         let detail = self.tickets.get(&key).cloned();
         let loading = self.tickets.loading(&key);
-        let ppp = self.ppp;
-        let id = ViewportId::from_hash_of("quick-view");
-        let can_create = self.can_create;
-        let Some(q) = self.quick.as_mut() else { return };
-        if q.hwnd.is_none() && !can_create {
+        let id = Pop::QuickView.id();
+        if !self.pops.exists(Pop::QuickView) && !self.can_create {
             return; // its window comes with the next frame (see `wake_hidden`)
         }
-        let mut builder = ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_decorations(false)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_resizable(false)
-            .with_visible(false)
-            .with_inner_size(size);
-        if q.hwnd.is_none() {
-            builder = builder.with_position(pos2(target.x as f32 / ppp, target.y as f32 / ppp));
-        }
-        if let Some(h) = q.hwnd {
-            // Kept where it belongs (its height follows the content).
-            if platform::window_rect(h) != Some((target.x, target.y, target.w, target.h)) {
-                platform::set_window_rect(h, target.x, target.y, target.w, target.h);
-            }
-            let t = if theme::c::motion() { q.since.elapsed().as_secs_f32() / 0.14 } else { 1.0 };
-            let alpha = theme::ease_out(t.min(1.0));
-            if (alpha - q.alpha).abs() > 0.004 {
-                platform::set_alpha(h, alpha);
-                q.alpha = alpha;
-            }
-            if t < 1.0 {
-                ctx.request_repaint();
-            }
-        }
+        let builder = self.pops.open(ctx, Pop::QuickView, target, anchor, self.ppp);
+        let hwnd = self.pops.hwnd(Pop::QuickView);
+        let mut picture = Painted::default();
+        let Some(q) = self.quick.as_mut() else { return };
         if std::mem::take(&mut q.focus) {
             ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
-            if let Some(h) = q.hwnd {
+            if let Some(h) = hwnd {
                 platform::focus(h);
             }
         }
         let copied = q.copied.filter(|(_, at)| at.elapsed().as_secs_f32() < 1.6).map(|(w, _)| w);
-        let mut icon_slot = q.icon.take();
+        // Kept by the app, so it outlives a closing panel's last picture.
+        let icon_slot = &mut self.panel_icon;
         let mut acts = Acts::default();
         ctx.show_viewport_immediate(id, builder, |ui, _| {
             let ctx = ui.ctx().clone();
-            let icon = crate::cards::icon_texture(&ctx, &mut icon_slot, (16.0 * ctx.pixels_per_point()).round() as u32);
+            let icon = crate::cards::icon_texture(&ctx, icon_slot, (16.0 * ctx.pixels_per_point()).round() as u32);
             panel(ui, &key, detail.as_ref(), loading, icon, warn, copied, &mut acts);
             if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
                 acts.close = true;
             }
+            picture = Painted::of(ui);
         });
-        q.icon = icon_slot;
         if (acts.content_h - q.content_h).abs() > 0.5 {
             q.content_h = acts.content_h;
             ctx.request_repaint();
         }
-        if q.hwnd.is_none()
-            && let Some(h) = platform::find_own_window(TITLE)
-        {
-            q.hwnd = Some(h);
-            q.since = Instant::now();
-            platform::round_corners(h, false);
-            platform::set_alpha(h, 0.0);
-            q.alpha = 0.0;
-            platform::set_window_rect(h, target.x, target.y, target.w, target.h);
-            platform::set_mapped(h, true);
-            platform::focus(h);
-            ctx.request_repaint();
-        }
+        self.pops.shown(ctx, Pop::QuickView, picture);
         if acts.copy_key {
             ctx.copy_text(key.clone());
             q.copied = Some(("key", Instant::now()));
@@ -322,6 +277,10 @@ fn panel(
     let out = egui::ScrollArea::vertical().id_salt("qv-body").auto_shrink([false, false]).show(&mut child, |ui| {
         ui.set_width(body.width() - 2.0 * PAD - 6.0);
         ui.add_space(10.0);
+        // Another ticket, or its answer: what is new fades in (a refresh of
+        // the same ticket does not).
+        let state = detail.map(|d| d.is_ok());
+        ui.multiply_opacity(widgets::arrival(ui.ctx(), Id::unique("qv-content"), (key, state)));
         match detail {
             None => skeleton(ui),
             Some(Err(problem)) => problem_note(ui, problem, acts),
@@ -330,10 +289,13 @@ fn panel(
         ui.add_space(12.0);
     });
     acts.content_h = out.content_size.y;
-    if loading && detail.is_some() {
+    let refreshing = if loading && detail.is_some() { 1.0 } else { 0.0 };
+    let refreshing =
+        motion::follow(ui.ctx(), Id::unique("qv-refreshing"), refreshing, token::REST_T, Token::Part.drive());
+    if refreshing > 0.0 {
         // A refresh: a hairline of shimmer under the header.
         let bar = Rect::from_min_size(pos2(head.left(), head.bottom() - 2.0), vec2(head.width(), 2.0));
-        widgets::skeleton_bar(ui.painter(), bar, widgets::shimmer_phase(ui.ctx()), 1.0);
+        widgets::skeleton_bar(ui.painter(), bar, widgets::shimmer_phase(ui.ctx()), refreshing);
     }
 
     // Footer.
@@ -365,9 +327,13 @@ fn panel(
         }
         x = rect.right() + 6.0;
     }
-    if let Some(what) = copied {
+    let note = copied.map(|what| format!("Copied {what}"));
+    if let Some((text, t)) = widgets::passing_note(ui.ctx(), Id::unique("qv-copied"), note.as_deref()) {
         let font = theme::regular(8.0);
-        ui.painter().text(pos2(foot.right() - PAD, y), Align2::RIGHT_CENTER, format!("Copied {what}"), font, c::ok());
+        let at = pos2(foot.right() - PAD, y);
+        let drawn = ui.painter().text(at, Align2::RIGHT_CENTER, text, font, theme::alpha(c::ok(), t));
+        let tick = pos2(drawn.left() - 10.0, y);
+        widgets::paint_check(ui.painter(), tick, 10.0, theme::alpha(c::ok(), t));
     }
 }
 

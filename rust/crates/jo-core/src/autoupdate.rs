@@ -1573,15 +1573,16 @@ mod tests {
     fn a_version_that_keeps_failing_is_not_retried_for_ever() {
         let f = Fixture::new();
         f.publish(NEW, b"installer v1", &f.key);
-        let later = lifecycle::now_epoch() + FAILURE_BACKOFF.as_secs_f64() + 1.0;
+        // From each check, not once: writing the records can take over a second.
+        let later = || lifecycle::now_epoch() + FAILURE_BACKOFF.as_secs_f64() + 1.0;
         for attempt in 1..=MAX_ATTEMPTS {
-            assert!(!paused_for(&f.root, later, NEW), "attempt {attempt} is allowed after the back-off");
+            assert!(!paused_for(&f.root, later(), NEW), "attempt {attempt} is allowed after the back-off");
             record_counted(&f.root, NEW, "applying", "", "", true, failures_of(&f.root, NEW));
             record_error(&f.root, Some(NEW), &fail(code::INSTALL, "x"), false);
             assert_eq!(failures_of(&f.root, NEW), attempt);
         }
-        assert!(paused_for(&f.root, later, NEW), "stopped after {MAX_ATTEMPTS} failed installs");
-        assert!(!paused_for(&f.root, later, "2099.02.01"), "a newer release still installs");
+        assert!(paused_for(&f.root, later(), NEW), "stopped after {MAX_ATTEMPTS} failed installs");
+        assert!(!paused_for(&f.root, later(), "2099.02.01"), "a newer release still installs");
         updates::mark_notified(&f.root).unwrap();
         assert_eq!(failures_of(&f.root, NEW), MAX_ATTEMPTS, "reporting the failure keeps the count");
         assert_eq!(f.state()["notified"], true);
