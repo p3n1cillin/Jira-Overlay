@@ -223,6 +223,10 @@ Over the same 99 s the guardian used 12.7 ms per 10 s and the learner 9.5 ms.
 
 `smoke_test_native.py --upgrade-installed` on this PC: 2026.12.01.1 installed over 2026.12.01, then over itself. Each time all 58 data files (100.5 MB) were identical, and the startup choice, update key and single uninstall entry were kept. Build 2026.12.01 was then refused (`JIRA-I101`) and nothing changed. The three apps were running 2026.12.01.1 afterwards. The same test then passed for 2026.12.01.2 over 2026.12.01.1 (which was refused afterwards as the older build), and the settings file was still identical once the new version was running. The full test (uninstall, fresh install, upgrade from Python, signed update) needs a clean account, so it runs in CI, and has not run on this build.
 
+Build 2026.12.01.3 (rebuilt after `crates/jo-overlay/build.rs` was added) passed the same test on this PC: installed over 2026.12.01.2, then over itself, with every data file identical each time. Build 2026.12.01.2 was then refused and nothing changed.
+
+On a clean PC (GitHub's Windows runner, commit `f4290f8`) the full installer test passed too, using test builds of the same code with a throwaway update key. It upgraded the published Python 2026.11.24 build with personal data byte-identical, then launched, stopped and relaunched the apps. It rejected a tampered installer, an unsigned manifest and one signed by an untrusted key, and accepted a properly signed update. Uninstalling kept personal data, and a fresh install left startup off. The only changes after that commit are to this file.
+
 ## Inventory
 
 * **Screen:** measured on the real screen with `motion_check` or the pixel capture.
