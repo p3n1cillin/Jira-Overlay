@@ -24,6 +24,7 @@ pub mod app_icon;
 pub mod cards;
 pub mod clock;
 pub mod finder;
+mod graphics;
 pub mod hotkey;
 pub mod learner;
 pub mod links;
@@ -140,9 +141,9 @@ pub fn run(root: &Path, session: &Session) -> Result<Exit, String> {
         ..Default::default()
     };
     let shell_exit = exit.clone();
-    eframe::run_native(
+    graphics::run(
         "Jira Overlay",
-        options,
+        &options,
         Box::new(move |cc| {
             let hwnd = platform::hwnd_of(cc);
             if let Some(h) = hwnd {
@@ -160,6 +161,7 @@ pub fn run(root: &Path, session: &Session) -> Result<Exit, String> {
             start_background(root, &app);
             Ok(Box::new(Shell { app, exit: shell_exit }))
         }),
+        |why| util::log_error(root, why),
     )
     .map_err(|e| format!("Could not open the overlay window: {e}"))?;
     drop(show_event);

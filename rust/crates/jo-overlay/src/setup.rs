@@ -236,15 +236,16 @@ pub fn run(root: &Path, platform: Arc<dyn Platform>, make: MakeTransport) -> Res
         ..Default::default()
     };
     let shared = result.clone();
-    eframe::run_native(
+    crate::graphics::run(
         "Jira Overlay — Setup",
-        options,
+        &options,
         Box::new(move |cc| {
             if let Some(h) = platform::hwnd_of(cc) {
                 platform::round_corners(h, false);
             }
             Ok(Box::new(SetupApp::new(&cc.egui_ctx, root, platform, make, shared)))
         }),
+        |why| crate::util::log_error(root, why),
     )
     .map_err(|e| format!("Could not open the setup window: {e}"))?;
     Ok(result.take())

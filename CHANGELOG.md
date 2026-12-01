@@ -4,9 +4,12 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
-## [2026.11.30.1]
+## [2026.12.01]
 
-First native release. Jira Overlay is now a single native Windows program (`JiraOverlay.exe`, written in Rust) instead of Python scripts with a private Python runtime. The installer is about a third of the size (6.8 MB instead of 20.6 MB). Upgrading keeps everything: credentials, settings, queues, the learner's models, history and reports. The learner makes exactly the same predictions from the same data (checked decision-for-decision against the Python build).
+First native release. Jira Overlay is now a single native Windows program (`JiraOverlay.exe`, written in Rust) instead of Python scripts with a private Python runtime. The installer is well under half the size (8.0 MB instead of 20.6 MB). Upgrading keeps everything: credentials, settings, queues, the learner's models, history and reports. The learner makes exactly the same predictions from the same data (checked decision-for-decision against the Python build).
+
+### Works without OpenGL 2.0
+- On PCs without OpenGL 2.0 (virtual machines, some remote sessions, the basic display driver), the overlay and Setup stopped at "cannot start". They now use Direct3D 12 there, in software if there is no graphics card. Other PCs still use OpenGL.
 
 ### Look and feel
 - The tray icon is just the count (no badge), in the taskbar's colours, centred exactly; red while alerting.
