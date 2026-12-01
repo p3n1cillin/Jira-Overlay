@@ -3,12 +3,13 @@
 use jo_core::config::{self, Config};
 use serde_json::{Value, json};
 
+use crate::profile::Choice;
 use crate::{hotkey, stats, theme, util};
 
 /// Settings this build added after `jo_core::config::OVERLAY_KEYS` was
 /// fixed. The shared save treats unknown keys as another tool's and keeps
 /// the copy on disk, so `Shared::save` writes these explicitly.
-pub const EXTRA_KEYS: [&str; 11] = [
+pub const EXTRA_KEYS: [&str; 14] = [
     "slaAtRiskMinutes",
     "slaAtRiskToast",
     "hotkey",
@@ -20,6 +21,9 @@ pub const EXTRA_KEYS: [&str; 11] = [
     "alertMentions",
     "alertMineAtRisk",
     "overlayView",
+    "motionProfile",
+    "motionSpeed",
+    "windowShadows",
 ];
 
 /// The smart alerts' switches: `(config key, Settings label)`, all on by
@@ -66,6 +70,9 @@ pub struct SettingsForm {
     pub search_hotkey: String,
     /// The smart alerts, in [`SMART_ALERTS`] order.
     pub smart: [bool; 4],
+    /// Motion and effects (see `profile`).
+    pub effects: Choice,
+    was_effects: Choice,
     was_width: i64,
     was_search_hotkey: String,
     was_smart: [bool; 4],
@@ -119,6 +126,8 @@ impl SettingsForm {
             compact_rows: config::is_true(cfg, "compactRows"),
             search_hotkey: hotkey::configured_search(cfg),
             smart: SMART_ALERTS.map(|(key, _)| config::truthy(cfg, key, true)),
+            effects: Choice::from_config(cfg),
+            was_effects: Choice::from_config(cfg),
             was_width: util::cfg_int(cfg, "overlayWidth", 260),
             was_search_hotkey: hotkey::configured_search(cfg),
             was_smart: SMART_ALERTS.map(|(key, _)| config::truthy(cfg, key, true)),
@@ -213,39 +222,36 @@ impl SettingsForm {
         for (key, value) in values {
             cfg.insert(key.into(), value);
         }
-        // Opt-ins/outs are only written once someone changes them.
-        if cfg.contains_key("weekendsOff") || self.weekends_off {
-            cfg.insert("weekendsOff".into(), Value::Bool(self.weekends_off));
-        }
-        if cfg.contains_key("checkForUpdates") || !self.check_updates {
-            cfg.insert("checkForUpdates".into(), Value::Bool(self.check_updates));
-        }
+        // These two are stored as they are shown, whether or not they are
+        // already in the file.
+        cfg.insert("weekendsOff".into(), Value::Bool(self.weekends_off));
+        cfg.insert("checkForUpdates".into(), Value::Bool(self.check_updates));
         if cfg.contains_key("autoInstallUpdates") {
             cfg.insert("autoInstallUpdates".into(), Value::Bool(false));
         }
-        // Newer settings are written only once changed, so an untouched
-        // save leaves a hand-edited or absent value exactly as it was.
-        if self.at_risk_minutes != self.was_at_risk_minutes {
-            cfg.insert("slaAtRiskMinutes".into(), json!(self.at_risk_minutes.max(0)));
-        }
-        if self.at_risk_toast != self.was_at_risk_toast {
-            cfg.insert("slaAtRiskToast".into(), Value::Bool(self.at_risk_toast));
-        }
-        if self.hotkey != self.was_hotkey {
-            cfg.insert("hotkey".into(), json!(self.hotkey));
-        }
-        if self.theme != self.was_theme {
-            cfg.insert("theme".into(), json!(self.theme));
-        }
-        if self.compact_rows != self.was_compact_rows {
-            cfg.insert("compactRows".into(), Value::Bool(self.compact_rows));
-        }
-        if self.search_hotkey != self.was_search_hotkey {
-            cfg.insert("searchHotkey".into(), json!(self.search_hotkey));
-        }
+        // Newer settings: stored once changed, or when the file has no value
+        // yet. Someone who saw "Balanced" and pressed Save keeps Balanced
+        // even if a later version has another default. A value already there
+        // and not changed here (edited by hand, or a choice only a newer
+        // version knows) stays exactly as it was.
+        let (now, was) = (self.effects, self.was_effects);
+        let mut newer = vec![
+            ("slaAtRiskMinutes", json!(self.at_risk_minutes.max(0)), self.at_risk_minutes != self.was_at_risk_minutes),
+            ("slaAtRiskToast", json!(self.at_risk_toast), self.at_risk_toast != self.was_at_risk_toast),
+            ("hotkey", json!(self.hotkey), self.hotkey != self.was_hotkey),
+            ("searchHotkey", json!(self.search_hotkey), self.search_hotkey != self.was_search_hotkey),
+            ("theme", json!(self.theme), self.theme != self.was_theme),
+            ("compactRows", json!(self.compact_rows), self.compact_rows != self.was_compact_rows),
+            ("motionProfile", json!(now.profile.name()), now.profile != was.profile),
+            ("motionSpeed", json!(now.speed), now.speed != was.speed),
+            ("windowShadows", json!(now.shadows), now.shadows != was.shadows),
+        ];
         for (i, (key, _)) in SMART_ALERTS.iter().enumerate() {
-            if self.smart[i] != self.was_smart[i] {
-                cfg.insert((*key).into(), Value::Bool(self.smart[i]));
+            newer.push((*key, json!(self.smart[i]), self.smart[i] != self.was_smart[i]));
+        }
+        for (key, value, changed) in newer {
+            if changed || !cfg.contains_key(key) {
+                cfg.insert(key.into(), value);
             }
         }
         self.sla_enabled != self.was_sla_enabled
@@ -257,6 +263,7 @@ impl SettingsForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::Profile;
 
     fn cfg(v: Value) -> Config {
         v.as_object().unwrap().clone()
@@ -286,25 +293,119 @@ mod tests {
     }
 
     #[test]
-    fn saving_unchanged_rewrites_nothing() {
+    fn saving_unchanged_alters_nothing_and_stores_what_was_shown() {
         let original = round_trip();
-        let form = SettingsForm::from_config(&original, names(&["Open", "Escalated", "Archive"]), false);
+        let queues = || names(&["Open", "Escalated", "Archive"]);
+        let form = SettingsForm::from_config(&original, queues(), false);
         let mut saved = original.clone();
         assert!(!form.apply(&mut saved), "no SLA change");
-        assert_eq!(saved, original, "saving Settings unchanged rewrites nothing");
-        assert_eq!(saved["autoInstallUpdates"], false);
+        for (key, value) in &original {
+            assert_eq!(saved.get(key), Some(value), "{key} is exactly as it was");
+        }
+        // Every newer setting that was on screen now has the value it
+        // showed, so another version's defaults cannot change it.
+        // (`overlayView` is the header's switch, not part of this form.)
+        for key in EXTRA_KEYS.iter().filter(|k| **k != "overlayView").chain(&["weekendsOff", "checkForUpdates"]) {
+            assert!(saved.contains_key(*key), "{key} is stored");
+        }
+        let shown = SettingsForm::from_config(&saved, queues(), false);
+        assert_eq!((shown.effects, shown.theme.as_str()), (form.effects, form.theme.as_str()));
+        assert_eq!(
+            (shown.hotkey.as_str(), shown.search_hotkey.as_str()),
+            (form.hotkey.as_str(), form.search_hotkey.as_str())
+        );
+        assert_eq!((shown.smart, shown.compact_rows), (form.smart, form.compact_rows));
+        assert_eq!((shown.at_risk_minutes, shown.at_risk_toast), (form.at_risk_minutes, form.at_risk_toast));
+        let once = saved.clone();
+        shown.apply(&mut saved);
+        assert_eq!(saved, once, "and saving again changes nothing at all");
+    }
+
+    /// Settings must come through any order of versions: up, down and up
+    /// again, whichever of them saves.
+    #[test]
+    fn choices_survive_an_older_version_saving_and_coming_back() {
+        for older_keeps_what_it_read in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(config::FILE_NAME);
+            let mut cfg = round_trip();
+            cfg.shift_remove("token");
+            let mut form = SettingsForm::from_config(&cfg, vec![], false);
+            form.effects = Choice { profile: Profile::Premium, speed: "Slower", shadows: false };
+            form.theme = "Light".into();
+            form.compact_rows = true;
+            form.search_hotkey = "Ctrl+Shift+F11".into();
+            form.smart = [false, true, false, true];
+            form.apply(&mut cfg);
+            // What a version after this one might have stored.
+            cfg.insert("settingFromTheFuture".into(), json!({"level": 3}));
+            config::save(&path, &cfg).unwrap();
+            let before = config::load(&path).unwrap();
+
+            // An older version changes something it knows and saves, either
+            // with everything it read or with only the keys it knows.
+            let mut older = before.clone();
+            if !older_keeps_what_it_read {
+                older.retain(|key, _| config::OVERLAY_KEYS.contains(&key.as_str()));
+            }
+            older.insert("refreshSeconds".into(), json!(120));
+            config::save(&path, &older).unwrap();
+
+            let after = config::load(&path).unwrap();
+            assert_eq!(after["refreshSeconds"], 120, "its own change is kept");
+            for (key, value) in before.iter().filter(|(key, _)| *key != "refreshSeconds") {
+                assert_eq!(after.get(key), Some(value), "{key} (older keeps all it read: {older_keeps_what_it_read})");
+            }
+            // Back on this version: shown, and saved again, just the same.
+            let mut again = after.clone();
+            let shown = SettingsForm::from_config(&after, vec![], false);
+            assert_eq!((shown.effects, shown.theme.as_str()), (form.effects, "Light"));
+            assert_eq!((shown.smart, shown.compact_rows), (form.smart, true));
+            assert_eq!(shown.search_hotkey, "Ctrl+Shift+F11");
+            shown.apply(&mut again);
+            assert_eq!(again, after);
+        }
     }
 
     #[test]
-    fn conditional_writes() {
+    fn a_choice_only_a_newer_version_knows_is_kept() {
+        let mut cfg = cfg(json!({"motionProfile": "Cinematic", "theme": "Sepia", "motionSpeed": "Warp"}));
+        let mut form = SettingsForm::from_config(&cfg, vec![], false);
+        assert_eq!((form.effects.profile, form.theme.as_str()), (Profile::Balanced, "System"), "shown as the default");
+        form.refresh = 120;
+        form.apply(&mut cfg);
+        assert_eq!((&cfg["motionProfile"], &cfg["theme"]), (&json!("Cinematic"), &json!("Sepia")), "but not lost");
+        assert_eq!(cfg["motionSpeed"], "Warp");
+    }
+
+    #[test]
+    fn motion_choices_already_stored_change_only_when_chosen() {
+        let original = cfg(json!({"motionProfile": "minimal", "motionSpeed": "Warp"}));
+        let mut form = SettingsForm::from_config(&original, vec![], false);
+        assert_eq!((form.effects.profile, form.effects.speed), (Profile::Minimal, "Normal"));
+        let mut saved = original.clone();
+        form.apply(&mut saved);
+        for key in ["motionProfile", "motionSpeed"] {
+            assert_eq!(saved.get(key), original.get(key), "{key} is left exactly as it was");
+        }
+        assert_eq!(saved["windowShadows"], true, "the one with no value yet is stored as shown");
+        form.effects = Choice { profile: Profile::Premium, speed: "Faster", shadows: false };
+        form.apply(&mut saved);
+        assert_eq!((&saved["motionProfile"], &saved["motionSpeed"]), (&json!("Premium"), &json!("Faster")));
+        assert_eq!(saved["windowShadows"], false);
+        assert_eq!(Choice::from_config(&saved), form.effects, "and reads back the same");
+        for key in ["motionProfile", "motionSpeed", "windowShadows"] {
+            assert!(EXTRA_KEYS.contains(&key), "{key} is saved");
+        }
+    }
+
+    #[test]
+    fn the_opt_ins_are_stored_as_shown() {
         let mut c = cfg(json!({}));
         let form = SettingsForm::from_config(&c, vec![], false);
         form.apply(&mut c);
-        assert!(
-            !c.contains_key("weekendsOff")
-                && !c.contains_key("checkForUpdates")
-                && !c.contains_key("autoInstallUpdates")
-        );
+        assert_eq!((&c["weekendsOff"], &c["checkForUpdates"]), (&json!(false), &json!(true)));
+        assert!(!c.contains_key("autoInstallUpdates"), "retired: never added");
         assert_eq!(c["trayBadgeQueue"], "", "an absent badge queue stays empty; the tray falls back at use");
 
         let mut form = SettingsForm::from_config(&c, vec![], false);
@@ -318,7 +419,7 @@ mod tests {
         form.weekends_off = false;
         form.check_updates = true;
         form.apply(&mut c);
-        assert_eq!(c["weekendsOff"], false, "written once present");
+        assert_eq!(c["weekendsOff"], false);
         assert_eq!(c["checkForUpdates"], true);
 
         let mut legacy = cfg(json!({"autoInstallUpdates": true}));
@@ -350,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn newer_settings_are_written_only_when_changed() {
+    fn newer_settings_are_stored_as_shown_and_hand_edits_are_kept() {
         let original = round_trip();
         let mut saved = original.clone();
         let form = SettingsForm::from_config(&original, vec![], false);
@@ -360,7 +461,8 @@ mod tests {
             "the defaults"
         );
         form.apply(&mut saved);
-        assert!(EXTRA_KEYS.iter().all(|k| !saved.contains_key(*k)), "an untouched save writes nothing new");
+        assert_eq!((&saved["slaAtRiskMinutes"], &saved["slaAtRiskToast"]), (&json!(30), &json!(true)));
+        assert_eq!((&saved["hotkey"], &saved["theme"]), (&json!("Ctrl+Alt+J"), &json!("System")));
 
         let mut form = SettingsForm::from_config(&saved, vec![], false);
         form.at_risk_minutes = 60;
@@ -380,7 +482,7 @@ mod tests {
         form.apply(&mut saved);
         assert_eq!(saved["searchHotkey"], "Ctrl+Shift+F11");
         assert_eq!(saved["alertReplies"], false);
-        assert!(!saved.contains_key("alertAssigned") && !saved.contains_key("alertMentions"), "only what changed");
+        assert_eq!((&saved["alertAssigned"], &saved["alertMentions"]), (&json!(true), &json!(true)));
         let form = SettingsForm::from_config(&saved, vec![], false);
         assert_eq!(form.smart, [true, false, true, true]);
 
@@ -391,8 +493,8 @@ mod tests {
         let form = SettingsForm::from_config(&odd, vec![], false);
         assert_eq!((form.at_risk_minutes, form.hotkey.as_str(), form.theme.as_str()), (7, "Off", "System"));
         assert!(!form.apply(&mut odd));
-        for key in EXTRA_KEYS {
-            assert_eq!(odd.get(key), before.get(key), "{key}");
+        for (key, value) in before.iter().filter(|(key, _)| EXTRA_KEYS.contains(&key.as_str())) {
+            assert_eq!(odd.get(key), Some(value), "{key}");
         }
     }
 

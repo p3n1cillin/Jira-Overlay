@@ -68,7 +68,7 @@ Upgrading from an earlier (Python-based) version installs over it in place and k
 
 Uninstall through **Windows Settings > Apps > Installed apps > Jira Overlay** or the Start menu's **Uninstall Jira Overlay** shortcut; both use one uninstaller. Personal settings and learner data are retained for reinstallation. The EXE is currently unsigned, so Windows or corporate application-control policies may show a publisher warning.
 
-See [installation, migration and uninstall](docs/INSTALLATION.md) for details, silent deployment and data retention. See [project structure and maintenance](docs/PROJECT_STRUCTURE.md) for the organised source layout and developer commands.
+See [installation, migration and uninstall](docs/INSTALLATION.md) for details, silent deployment and data retention. See [project structure and maintenance](docs/PROJECT_STRUCTURE.md) for the organised source layout and developer commands, and [motion and visual effects](docs/MOTION.md) for how the overlay moves, how that was measured, and its limits.
 
 ### Source/developer alternative
 

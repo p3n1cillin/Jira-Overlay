@@ -1,4 +1,5 @@
-"""End-to-end smoke test of the native (Rust) installer. CI runners only.
+"""End-to-end smoke test of the native (Rust) installer. The full test is for
+CI runners only; a PC in use has its own, safe mode (below).
 
     python installer/smoke_test_native.py <native Setup.exe> <published Python Setup.exe>
         [--update-to <newer native Setup.exe> --release-tool <jo-release.exe> --signing-key <update-signing.key>]
@@ -23,8 +24,20 @@
 5. Uninstalls (program files go, personal data and no Run value remain), then
    checks a fresh native install leaves startup off.
 
-Refuses to run where Jira Overlay is already installed: it would take over
-that installation's registration.
+The full test refuses to run where Jira Overlay is already installed: it
+uninstalls the app and takes over its registration.
+
+    python installer/smoke_test_native.py --upgrade-installed <newer Setup.exe>
+        --update-key <its update-signing.pub> [--older <older Setup.exe>]
+
+tests installing over the copy this PC really uses, and leaves it upgraded:
+the newer build over it, the same build again (a repair) and, with --older,
+that an older build is refused. It never uninstalls or force-closes
+anything. The apps are asked to save and close, their data is backed up
+(inside %LOCALAPPDATA%) and must be identical after every install, and the
+startup choice, update folder, update key and uninstall entry must be kept.
+The apps are always started again if they were running. The backup is
+deleted only when everything passed.
 """
 from __future__ import annotations
 
@@ -250,6 +263,106 @@ def uninstall():
              "uninstall to remove program files")
 
 
+# What belongs to the user in a real installation: settings, learner data,
+# reports, logs, update state and IT's own markers.
+USER_DATA = ("jira_config.json*", "jira_overlay_*", "triage_*", "TRIAGE_*", "update_source.txt",
+             "app_update_status.json", ".jira-overlay-security-hold*")
+HOLD = ".jira-overlay-security-hold"
+
+
+def user_files():
+    found = {p for pattern in USER_DATA for p in ROOT.glob(pattern) if p.name != "jira_config.example.json"}
+    files = {p for p in found if p.is_file()}
+    return files | {f for p in found if p.is_dir() for f in p.rglob("*") if f.is_file()}
+
+
+def user_digests():
+    return {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in user_files()}
+
+
+def key_lines(path):
+    """The keys in an update-signing.pub, whatever its comments and line endings."""
+    lines = path.read_text(encoding="utf-8-sig").splitlines() if path.is_file() else []
+    return [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+
+
+def launch_from_desktop():
+    """As a double-click: the apps must not belong to whatever ran this test."""
+    subprocess.run([str(Path(os.environ["WINDIR"]) / "explorer.exe"), str(ROOT / "JiraOverlay.exe")], timeout=60)
+
+
+def upgrade_installed(newer, key_file, older=None):
+    exe = ROOT / "JiraOverlay.exe"
+    entries = uninstall_entries()
+    # Everything that could go wrong is checked before anything is stopped.
+    check("Jira Overlay is installed here, once",
+          exe.is_file() and len(entries) == 1 and Path(entries[0]).resolve() == ROOT.resolve(), str(entries))
+    check("no security hold", not (ROOT / HOLD).exists())
+    match = re.fullmatch(r"JiraOverlay-([0-9.]+)-Setup\.exe", newer.name)
+    check("the installer says which version it is", newer.is_file() and match is not None, newer.name)
+    new, old = match.group(1), installed_version()
+    check("it is this version or a newer one", updates.version_key(new) >= updates.version_key(old), f"{old} -> {new}")
+    trusted = key_lines(ROOT / "update-signing.pub")
+    check("it was built with the update key this PC trusts, so automatic updates stay on",
+          key_lines(key_file) == trusted)
+    sums = newer.with_name(newer.name + ".sha256")
+    check("its checksum matches", sums.is_file()
+          and sums.read_text(encoding="utf-8").split()[0].lower() == hashlib.sha256(newer.read_bytes()).hexdigest())
+
+    startup, was_running = run_value(), updates.apps_running()
+    backup = Path(tempfile.mkdtemp(prefix="JiraOverlay-upgrade-test-", dir=os.environ["LOCALAPPDATA"]))
+    passed = False
+    try:
+        with updates.stop_apps(ROOT, timeout=120):
+            before = user_digests()
+            for path in user_files():
+                copy = backup / path.relative_to(ROOT)
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, copy)
+            copied = {str(p.relative_to(backup)): hashlib.sha256(p.read_bytes()).hexdigest()
+                      for p in backup.rglob("*") if p.is_file()}
+        check(f"apps closed by themselves; {len(before)} data files backed up", before and copied == before)
+
+        def install(setup):
+            # The apps are already closed. /DIR: this copy and no other.
+            return run_setup(setup, "/NOMIGRATE", f"/DIR={ROOT}")
+
+        def kept(what, version):
+            now = user_digests()
+            changed = sorted(n for n in before.keys() | now.keys() if before.get(n) != now.get(n))
+            check(f"{what}: every data file is identical", not changed, ", ".join(changed))
+            check(f"{what}: version {version}", installed_version() == version, installed_version())
+            check(f"{what}: the startup choice is kept", run_value() == startup, run_value())
+            check(f"{what}: the update key is kept", key_lines(ROOT / "update-signing.pub") == trusted)
+            check(f"{what}: still exactly one uninstall entry", len(uninstall_entries()) == 1)
+
+        check(f"{new} installs over {old}", install(newer) == 0)
+        kept("after the upgrade", new)
+        check(f"{new} installs over itself (a repair)", install(newer) == 0)
+        kept("after the repair", new)
+        if older:
+            program = hashlib.sha256(exe.read_bytes()).hexdigest()
+            check("an older build is refused", install(older) != 0, older.name)
+            kept("after the refusal", new)
+            check("after the refusal: the program is untouched",
+                  hashlib.sha256(exe.read_bytes()).hexdigest() == program)
+        launch_from_desktop()
+        wait_for(lambda: both_running() and record("overlay").get("version") == new
+                 and all(updates.component_running(m) for m in updates.MUTEXES),
+                 90, "the upgraded apps to start")
+        check(f"guardian, overlay and learner are running {new}", True)
+        passed = True
+    finally:
+        if was_running and not updates.apps_running() and not (ROOT / HOLD).exists():
+            launch_from_desktop()
+        if passed:
+            shutil.rmtree(backup)
+        else:
+            print(f"NOT PASSED. Your data is backed up in {backup}", flush=True)
+    check("the temporary backup is deleted", not backup.exists())
+    print("RESULT: ALL PASS")
+
+
 def main(native, python, newer=None, tool=None, key=None):
     check("no existing installation would be disturbed", not uninstall_entries() and not ROOT.exists())
 
@@ -313,12 +426,24 @@ if __name__ == "__main__":
     # Logs can hold characters the runner's cp1252 output cannot encode.
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("native", type=Path)
-    parser.add_argument("python", type=Path)
+    parser.add_argument("native", type=Path, nargs="?")
+    parser.add_argument("python", type=Path, nargs="?")
+    parser.add_argument("--upgrade-installed", type=Path, metavar="SETUP",
+                        help="safely test installing this build over the copy this PC uses, and keep it")
+    parser.add_argument("--update-key", type=Path, help="the update-signing.pub that build was made with")
+    parser.add_argument("--older", type=Path, help="with --upgrade-installed: an older build, which must be refused")
     parser.add_argument("--update-to", type=Path, help="a newer native build made with the same --update-key")
     parser.add_argument("--release-tool", type=Path, help="jo-release.exe")
     parser.add_argument("--signing-key", type=Path, help="the TEST update-signing.key")
     args = parser.parse_args()
+    if args.upgrade_installed:
+        if args.native or args.python or args.update_to or not args.update_key:
+            parser.error("--upgrade-installed needs --update-key, and takes only --older besides")
+        upgrade_installed(args.upgrade_installed.resolve(), args.update_key.resolve(),
+                          args.older and args.older.resolve())
+        raise SystemExit
+    if not (args.native and args.python):
+        parser.error("the native and the published Python Setup.exe are needed")
     if args.update_to and not (args.release_tool and args.signing_key):
         parser.error("--update-to needs --release-tool and --signing-key")
     main(args.native.resolve(), args.python.resolve(), args.update_to and args.update_to.resolve(),

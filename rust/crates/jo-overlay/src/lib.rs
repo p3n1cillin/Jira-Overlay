@@ -23,20 +23,26 @@ pub mod app;
 pub mod app_icon;
 pub mod cards;
 pub mod clock;
+pub mod counter;
 pub mod finder;
-mod graphics;
+pub mod glide;
+pub mod graphics;
 pub mod hotkey;
 pub mod learner;
 pub mod links;
 pub mod mine;
 pub mod model;
+pub mod motion;
 pub mod notify;
 pub mod placement;
 pub mod platform;
 pub mod poll;
+pub mod popwin;
 pub mod preview;
+pub mod profile;
 pub mod quickview;
 pub mod report;
+pub mod reveal;
 pub mod search;
 pub mod settings;
 pub mod setup;
@@ -51,7 +57,7 @@ pub mod view;
 pub mod widgets;
 pub mod windows;
 
-mod theme;
+pub mod theme;
 
 #[cfg(test)]
 mod testing;
@@ -80,6 +86,7 @@ struct Shell<'a> {
 
 impl eframe::App for Shell<'_> {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        graphics::pace();
         self.app.logic(ctx);
         self.exit.set(self.app.exit);
     }
@@ -90,8 +97,13 @@ impl eframe::App for Shell<'_> {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        theme::c::bg().to_normalized_gamma_f32()
+        clear_color()
     }
+}
+
+/// What a window shows before anything is painted on it: the background.
+pub fn clear_color() -> [f32; 4] {
+    theme::c::bg().to_normalized_gamma_f32()
 }
 
 /// Run the overlay until Quit, Reconfigure or an update stop request.
