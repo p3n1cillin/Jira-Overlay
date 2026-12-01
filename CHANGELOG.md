@@ -34,7 +34,9 @@ Smoother movement throughout, on one shared motion system. How it works, what wa
 - `installer/smoke_test_native.py --upgrade-installed` safely tests installing a build over the copy a PC really uses: an upgrade, a repair, and refusing an older build. It backs up the app's data first and checks that it is identical after every install. (The installer could already do all this; the test could not be run on a PC with the app installed.)
 - `motion_check` and `motion_playground` (see [docs/MOTION.md](docs/MOTION.md)). Neither is part of the app. Defender flagged an early build of `motion_check`. It no longer checks whether the PC is idle or takes the keyboard, and both tools now say what they are in their file properties.
 
-### Known issue
+### Known issues
+- With OpenGL, one of six 30-minute stress tests crashed (`0xC0000005`). The cause, and whether it is new, are not known. See [docs/MOTION.md](docs/MOTION.md).
+- Release 2026.12.01 stopped once in normal use when egui could not draw a pop-up window, and was restarted automatically. The cause is not known, and this version may be affected too.
 - With Direct3D 12, used only where OpenGL 2.0 is missing, memory rises during long bursts of notification cards. In one side-by-side test, the code from before this work grew by about as much (7.2 MB, against 8.0 MB in four minutes). The cause has not been found.
 
 ## [2026.12.01]

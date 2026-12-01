@@ -173,6 +173,27 @@ It may not be the whole explanation: one 116 ms gap followed only 1.3 ms of meas
 
 A longer OpenGL run (420 seconds, 1,383 changes, PC locked throughout) ended correctly too. Private memory went from 38.2 to 39.2 MB (0.13 MB a minute in the first half, -0.08 in the second) and handles from 334 to 328. A locked PC draws fewer frames, so this says nothing about smoothness.
 
+### 30-minute stress tests: one OpenGL crash, not explained
+
+`motion_check --soak 1800` on a PC that showed its lock screen at every check, so this says nothing about smoothness. Each group ran together. None of these runs had a Defender detection.
+
+| Group | Copy | Result |
+|---|---|---|
+| 1 | **OpenGL** | **Crashed after about 16 minutes** (`0xC0000005`, an access violation) |
+| 1 | Direct3D 12 | Finished, 6,025 changes |
+| 2 | OpenGL, three copies of a diagnostic build of the same code | All finished, 6,115-6,129 changes each |
+| 3 | OpenGL, the build that crashed | Finished, 6,117 changes |
+| 3 | Direct3D 12, the same build as in group 1 | Finished, 5,997 changes |
+| 3 | OpenGL, the diagnostic build | Finished, 6,109 changes |
+
+**Treat the crash as open.** One of six 30-minute OpenGL runs crashed, and nothing was changed between them, so the later runs do not show that it is fixed. It is not known where it crashed, why, or whether this work introduced it: the last release was not put through this test. Windows kept no record of the crash. The crash may not have been reported because of how that run was started, but this was not confirmed. Groups 2 and 3 asked for Windows' normal crash reporting. Group 3 tried to repeat group 1, but with that change and a third copy.
+
+Every run that finished ended correctly: in the right place, fully shown, with nothing moving, no cards left and 7 frames in 6 seconds of quiet. In group 3, window (USER) and graphics (GDI) objects went up and down without building up, with peaks of 35 and 44 for OpenGL and 20 and 16 for Direct3D 12. In group 1, OpenGL's private memory went from 41.1 to 42.8 MB in the 15 minutes before its last sample. Direct3D 12's went from 311.0 to 327.8 MB and was still rising at the end: 0.86 MB a minute in the first five minutes, then 0.38-0.67.
+
+### A crash in release 2026.12.01
+
+In normal use on the test PC, the installed 2026.12.01 overlay stopped with a panic in egui 0.37.0 (`context.rs:4714`). The guardian restarted it in about 6 seconds. egui panics there when `show_viewport_immediate` returns without having called the window's drawing code. With OpenGL, eframe returns early in that way if, for example, it cannot create the window. Which case it was is not known, because the app does not save egui's and eframe's own log messages. **This version also uses `show_viewport_immediate`, so it may be able to stop in the same way.** Nothing links this to the stress-test crash, or rules a link out.
+
 ### Direct3D 12 memory: not shown to be a regression; cause not found
 
 Direct3D 12 is used only where OpenGL 2.0 is missing. Its memory rose throughout the 150-second run above. What has been established since:
@@ -312,7 +333,7 @@ On a clean PC (GitHub's Windows runner, commit `f4290f8`) the full installer tes
 ## Not verified
 
 * Item by item, by eye. The app's owner used 2026.12.01.3 and said everything looks good. That is an overall check, so the labels in the inventory above are unchanged. Settings never changed size while visible on OpenGL (bottom-left corner, two runs) or Direct3D 12 (one run in each corner), including when reversed part way. The largest opacity step was 77-95 of 255. With this build, OpenGL was run only in the bottom-left corner.
-* A 30-minute stress test. One with the new cards was stopped at about 11 minutes, when Microsoft Defender flagged `motion_check` (see below). Another, on both renderers together, was stopped after 405 s because the PC was unlocked. Neither has a result.
+* Stability with OpenGL: one of six 30-minute stress tests crashed, and the cause is not known. Nor is the cause of a crash in release 2026.12.01, which this version may share. Both are described above.
 * Keyboard focus, with this version of `motion_check`: the part that checked it was removed. Anything recorded about it came from earlier runs and cannot be repeated with this tool.
 * With measurements: a real drag and throw, and most of what the inventory marks *Built* or *Tests*.
 * 120 Hz and other refresh rates (this display runs at 60 Hz).
@@ -321,7 +342,7 @@ On a clean PC (GitHub's Windows runner, commit `f4290f8`) the full installer tes
 * Two monitors with different scaling, disconnecting one, and changing the scaling while running. Positions are unit-tested.
 * A PC without a graphics card. CI starts the app on one, but does not measure its movement.
 * Slow hardware, other than the 100-400 ms gaps seen when this PC was busy or locked.
-* Sessions longer than the 7-minute OpenGL stress test.
+* Stress tests longer than 30 minutes, or of 30 minutes on an unlocked PC.
 * Battery use: the test PC is a desktop with no battery.
 * The cause of the Direct3D 12 memory growth above. The code before this work grew by a similar amount.
 * Smoothness, from the before-and-after recordings. Three were made of 2026.12.01 and this version side by side (All and Mine, changing counts, the theme, hiding and showing). They are not in the repository. They are built from the overlay's own drawing of made-up data, with its position and opacity, and never from the screen. They cannot show late frames, or text shaking as Windows moves a window, and saving each frame affects the timing.
