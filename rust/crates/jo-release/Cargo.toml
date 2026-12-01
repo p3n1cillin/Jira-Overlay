@@ -1,0 +1,21 @@
+[package]
+name = "jo-release"
+version = "0.1.0"
+description = "Release-side tool for signed share updates: keygen, publish, verify. Never shipped."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+chrono = "0.4.45"
+ed25519-dalek = "2.2.0"
+getrandom = "0.4.3"
+hex = "0.4.3"
+jo-core = { version = "0.1.0", path = "../jo-core" }
+sha2 = "0.11.2"
+tempfile = "3.27.0"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true

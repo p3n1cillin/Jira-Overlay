@@ -1,0 +1,81 @@
+name: Rust port
+on:
+  push:
+    paths: ['rust/**', 'installer/**', '.github/workflows/rust.yml']
+  pull_request:
+    paths: ['rust/**', 'installer/**', '.github/workflows/rust.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup show active-toolchain
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+  native-installer:
+    needs: check
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Install pinned Inno Setup compiler
+        shell: pwsh
+        run: |
+          $download = Join-Path $env:RUNNER_TEMP 'innosetup-6.6.1.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_6_1/innosetup-6.6.1.exe' -OutFile $download
+          if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne 'D243CE440C02705530699554FB9612B9B2BD7A2A90629CDB7F41E66F5FAEB91F') { throw 'Compiler SHA-256 mismatch' }
+          $folder = Join-Path $env:RUNNER_TEMP 'Jira-InnoCompiler'
+          $process = Start-Process -FilePath $download -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', ('/DIR="' + $folder + '"')) -WindowStyle Hidden -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw 'Compiler installation failed' }
+          "JIRA_ISCC=$folder\ISCC.exe" >> $env:GITHUB_ENV
+      - name: Build native installer
+        run: python installer/build_installer_rust.py --compiler "$env:JIRA_ISCC"
+      # The smoke test uses its own builds that trust a throwaway key; the
+      # uploaded artifact above carries no update key (notify-only).
+      - name: Build smoke-test installers with a throwaway update key
+        shell: pwsh
+        run: |
+          Push-Location rust
+          cargo build --release --locked -p jo-release
+          if ($LASTEXITCODE -ne 0) { throw 'jo-release build failed' }
+          Pop-Location
+          $keys = Join-Path $env:RUNNER_TEMP 'update-test-key'
+          rust/target/release/jo-release.exe keygen --out $keys
+          if ($LASTEXITCODE -ne 0) { throw 'keygen failed' }
+          python installer/build_installer_rust.py --compiler "$env:JIRA_ISCC" --output dist/smoke-old --update-key "$keys/update-signing.pub"
+          if ($LASTEXITCODE -ne 0) { throw 'older smoke build failed' }
+          python installer/build_installer_rust.py --compiler "$env:JIRA_ISCC" --output dist/smoke-new --update-key "$keys/update-signing.pub" --build-version next
+          if ($LASTEXITCODE -ne 0) { throw 'newer smoke build failed' }
+      - name: Download the published Python installer to upgrade from
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v2026.11.24 --repo $env:GITHUB_REPOSITORY --pattern 'JiraOverlay-2026.11.24-Setup.exe*' --dir python-release
+          $expected = (Get-Content python-release/JiraOverlay-2026.11.24-Setup.exe.sha256).Split(' ')[0]
+          if ((Get-FileHash python-release/JiraOverlay-2026.11.24-Setup.exe -Algorithm SHA256).Hash -ne $expected) { throw 'Python installer SHA-256 mismatch' }
+      - name: Smoke test (Python upgrade, launch, stop, relaunch, signed auto-update, uninstall, fresh install)
+        shell: pwsh
+        run: |
+          $native = Get-ChildItem dist/smoke-old/JiraOverlay-*-Setup.exe
+          $newer = Get-ChildItem dist/smoke-new/JiraOverlay-*-Setup.exe
+          $key = Join-Path $env:RUNNER_TEMP 'update-test-key/update-signing.key'
+          python installer/smoke_test_native.py $native.FullName python-release/JiraOverlay-2026.11.24-Setup.exe --update-to $newer.FullName --release-tool rust/target/release/jo-release.exe --signing-key $key
+          if ($LASTEXITCODE -ne 0) { throw 'smoke test failed' }
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: native-installer
+          path: |
+            dist/native/*-Setup.exe
+            dist/native/*-Setup.exe.sha256
