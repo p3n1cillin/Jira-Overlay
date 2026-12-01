@@ -31,7 +31,12 @@ WizardStyle=modern
 CloseApplications=no
 RestartApplications=no
 UninstallDisplayName=Jira Overlay
+#ifdef Native
+UninstallDisplayIcon={app}\JiraOverlay.exe
+SetupIconFile={#SourcePath}..\rust\crates\jira-overlay\assets\app.ico
+#else
 UninstallDisplayIcon={app}\runtime\pythonw.exe
+#endif
 VersionInfoVersion={#AppVersion}
 LicenseFile={#StageDir}\LICENSE
 DisableReadyPage=yes
@@ -43,19 +48,47 @@ UninstallLogging=yes
 Name: startup; Description: "Start Jira Overlay and the learner when I sign in (requires IT approval)"; Flags: unchecked
 Name: importlegacy; Description: "Import settings from a separate old ZIP folder (optional)"; Flags: unchecked; Check: CanImportLegacy
 
+#ifdef Native
+[InstallDelete]
+; Upgrading a Python installation in place: retire its private runtime and
+; code. Only program files are listed; settings, models, history, reports and
+; backups are never touched. app_release.py is reinstalled as a version marker.
+Type: filesandordirs; Name: "{app}\runtime"
+Type: filesandordirs; Name: "{app}\__pycache__"
+Type: files; Name: "{app}\*.pyw"
+Type: files; Name: "{app}\*.py"
+Type: files; Name: "{app}\launch.bat"
+Type: files; Name: "{app}\setup.bat"
+Type: files; Name: "{app}\setup.ps1"
+Type: files; Name: "{app}\update.bat"
+Type: files; Name: "{app}\requirements.txt"
+; Trusted update keys come only from the build being installed: a build
+; without update-signing.pub leaves automatic installation off (notify-only).
+Type: files; Name: "{app}\update-signing.pub"
+
+#endif
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "release-manifest.json"
 Source: "{#StageDir}\installer_helper.exe"; Flags: dontcopy
 
 [Icons]
+#ifdef Native
+; The AppUserModelID lets the native build show toasts as "Jira Overlay".
+Name: "{group}\Jira Overlay"; Filename: "{app}\JiraOverlay.exe"; WorkingDir: "{app}"; AppUserModelID: "JiraOverlay"; Check: MakeShortcuts
+#else
 Name: "{group}\Jira Overlay"; Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\launch_installed.pyw"""; WorkingDir: "{app}"; Check: MakeShortcuts
+#endif
 Name: "{group}\Uninstall Jira Overlay"; Filename: "{uninstallexe}"; Check: MakeShortcuts
 
 [INI]
 Filename: "{app}\.jira-overlay-install"; Section: "Install"; Key: "Application"; String: "JiraOverlay"
 
 [Run]
+#ifdef Native
+Filename: "{app}\JiraOverlay.exe"; WorkingDir: "{app}"; Description: "Launch Jira Overlay after IT approval"; Flags: nowait postinstall unchecked skipifsilent; Check: LaunchApplication
+#else
 Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\launch_installed.pyw"""; WorkingDir: "{app}"; Description: "Launch Jira Overlay after IT approval"; Flags: nowait postinstall unchecked skipifsilent; Check: LaunchApplication
+#endif
 
 [Code]
 var
@@ -67,6 +100,9 @@ var
   StartupSelectionRoot: String;
   RequestedStartup: Boolean;
   PreparedSource: String;
+#ifdef Native
+  AppsStopped, Relaunched: Boolean;
+#endif
 
 function ReadResult(var Value: String): Boolean;
 var Data: AnsiString;
@@ -88,6 +124,74 @@ begin Result := not HasFlag('NOSHORTCUTS'); end;
 
 function LaunchApplication: Boolean;
 begin Result := not HasFlag('NOLAUNCH') and not FileExists(ExpandConstant('{app}\.jira-overlay-security-hold')); end;
+
+#ifdef Native
+// /RELAUNCH (the app's signed share update): start the apps again after a
+// successful install. /NOLAUNCH and the security hold always win.
+function RelaunchApplication: Boolean;
+begin Result := HasFlag('RELAUNCH') and LaunchApplication; end;
+
+// /UPDATESOURCE="\\server\share\folder" or "X:\folder": the update source preset.
+function UpdateSourceValid(Value: String): Boolean;
+var I: Integer;
+begin
+  Result := Value = '';
+  if Result then exit;
+  if (Length(Value) > 1024) or (Pos('"', Value) > 0) or (Pos('/', Value) > 0) or (Pos('..', Value) > 0) then exit;
+  if Length(Value) < 3 then exit;
+  for I := 1 to Length(Value) do
+    if Ord(Value[I]) < 32 then exit;
+  // \\server\share (not \\?\ or \\.\ device paths) or X:\
+  if Copy(Value, 1, 2) = '\\' then
+    Result := (Copy(Value, 3, 1) <> '?') and (Copy(Value, 3, 1) <> '.')
+  else
+    Result := (Copy(Value, 2, 2) = ':\') and (Pos(Uppercase(Copy(Value, 1, 1)), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') > 0);
+end;
+
+// Setup run from a published update folder (latest.json and its signature
+// sit next to this installer) presets that folder, so a desk that installs
+// from its own share gets updates from there without any flag. Never the
+// app's own staging folder, and never over an existing preset.
+function PublishedFolder: String;
+var Src: String;
+begin
+  Result := '';
+  Src := RemoveBackslashUnlessRoot(ExpandConstant('{src}'));
+  if FileExists(ExpandConstant('{app}\update_source.txt')) then exit;
+  if Pos(Lowercase(AddBackslash(ExpandConstant('{app}'))), Lowercase(AddBackslash(Src))) = 1 then exit;
+  if not FileExists(Src + '\latest.json') or not FileExists(Src + '\latest.json.sig') then exit;
+  if UpdateSourceValid(Src) then Result := Src;
+end;
+
+procedure WriteUpdateSource;
+var Value: String;
+begin
+  Value := ExpandConstant('{param:UPDATESOURCE|}');
+  if Value = '' then Value := PublishedFolder;
+  if Value = '' then exit; // keep any earlier preset (silent updates pass none)
+  if not SaveStringToFile(ExpandConstant('{app}\update_source.txt'), UTF8Encode(Value) + #13#10, False) then
+    RaiseException('[JIRA-I140] Cannot write update_source.txt. Program files are installed. Run setup again.');
+end;
+
+procedure RelaunchAfterUpdate;
+var Code: Integer;
+begin
+  if Relaunched or not RelaunchApplication then exit;
+  if not FileExists(InstallRoot + '\JiraOverlay.exe') then exit;
+  Relaunched := True;
+  if not ExecAsOriginalUser(InstallRoot + '\JiraOverlay.exe', '--resume', InstallRoot,
+    SW_SHOWNORMAL, ewNoWait, Code) then
+    Log('Relaunch failed: ' + SysErrorMessage(Code));
+end;
+
+// A silent update that failed or was cancelled after Prepare closed the apps:
+// start the version that is still installed rather than leave them closed
+// until the next sign-in. The hold and /NOLAUNCH still win.
+procedure DeinitializeSetup;
+begin
+  if AppsStopped then RelaunchAfterUpdate;
+end;
+#endif
 
 function HasExistingLearner(Root: String): Boolean;
 begin
@@ -129,6 +233,9 @@ begin
     '" -ResultFile "' + ErrorFile + '" -Version "{#AppVersion}"';
   if Source <> '' then Args := Args + ' -Source "' + Source + '"';
   if Startup then Args := Args + ' -EnableStartup';
+#ifdef Native
+  if Action = 'Finish' then Args := Args + ' -Native';
+#endif
   Result := ExecAndLogOutput(Script,
     Args, '', SW_HIDE, ewWaitUntilTerminated, Code, @HelperLog) and (Code = 0);
   if not Result then begin
@@ -146,7 +253,8 @@ var RunValue: String;
 begin
   Result := RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'JiraOverlay', RunValue)
     and ((Pos(Lowercase(Root + '\jira_overlay.pyw'), Lowercase(RunValue)) > 0) or
-         (Pos(Lowercase(Root + '\launch_installed.pyw'), Lowercase(RunValue)) > 0));
+         (Pos(Lowercase(Root + '\launch_installed.pyw'), Lowercase(RunValue)) > 0) or
+         (Pos(Lowercase('"' + Root + '\JiraOverlay.exe"'), Lowercase(RunValue)) > 0));
 end;
 
 procedure InitializeWizard;
@@ -197,6 +305,12 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var Source, Detail: String;
 begin
   Result := '';
+#ifdef Native
+  if not UpdateSourceValid(ExpandConstant('{param:UPDATESOURCE|}')) then begin
+    Result := '[JIRA-I140] /UPDATESOURCE must be a UNC (\\server\share\folder) or drive (X:\folder) path. Nothing was changed.';
+    exit;
+  end;
+#endif
   InstallRoot := WizardDirValue;
   AlreadyInstalled := FileExists(InstallRoot + '\unins000.exe');
   RequestedStartup := WizardIsTaskSelected('startup');
@@ -213,6 +327,9 @@ begin
   PreparationPage.Show;
   ShowingPreparation := True;
   try
+#ifdef Native
+    AppsStopped := True;
+#endif
     if not RunHelper('Prepare', Source, Helper, False) then begin
       if not ReadResult(Detail) then Detail := 'Preparation failed. No application code was replaced.';
       Result := Detail;
@@ -232,7 +349,14 @@ begin
       if not ReadResult(Detail) then Detail := '[JIRA-I130] Startup registration failed.';
       RaiseException(Detail + ' Program files are installed. Run setup again to repair startup registration.');
     end;
+#ifdef Native
+    WriteUpdateSource;
+#endif
   end;
+#ifdef Native
+  // ssDone comes only after a successful install.
+  if CurStep = ssDone then RelaunchAfterUpdate;
+#endif
 end;
 
 function InitializeUninstall: Boolean;

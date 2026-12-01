@@ -4,6 +4,37 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
+## [2026.12.01]
+
+First native release. Jira Overlay is now a single native Windows program (`JiraOverlay.exe`, written in Rust) instead of Python scripts with a private Python runtime. The installer is well under half the size (8.0 MB instead of 20.6 MB). Upgrading keeps everything: credentials, settings, queues, the learner's models, history and reports. The learner makes exactly the same predictions from the same data (checked decision-for-decision against the Python build).
+
+### Works without OpenGL 2.0
+- On PCs without OpenGL 2.0 (virtual machines, some remote sessions, the basic display driver), the overlay and Setup stopped at "cannot start". They now use Direct3D 12 there, in software if there is no graphics card. Other PCs still use OpenGL.
+
+### Look and feel
+- The tray icon is just the count (no badge), in the taskbar's colours, centred exactly; red while alerting.
+- A tidier, compact overlay with a live clock and SLA countdowns, smoother Settings opening, and a cleaner refresh icon.
+- The SLA trend tooltip fits inside the overlay.
+
+### Signed automatic updates from an IT share (native build, opt-in)
+- The native build can install updates from a folder or file share the organisation controls. It is off unless the installed build carries a trusted Ed25519 public key (`update-signing.pub`, staged by `build_installer_rust.py --update-key` or `JIRA_UPDATE_PUBKEY`) and an update source is set (`updateSource` in `jira_config.json`, or setup's new `/UPDATESOURCE="..."` preset). Without both, behaviour is unchanged: GitHub checks stay notify-only.
+- An update is accepted only when `latest.json` carries a valid signature from a trusted key over its exact bytes, names a strictly newer version and a bare `JiraOverlay-<version>-Setup.exe`, and the installer's size (at most 150 MB) and SHA-256 match. Tampered, unsigned, wrongly signed, older or malformed releases are rejected with `JIRA-U3xx` codes and a 6-hour back-off.
+- The installer is staged in the app-owned `.app-updates\staged` folder (never `%TEMP%`), re-verified under a write-denying handle and started directly; no PowerShell, script host, scheduled task, service or policy change is involved. It installs when the user has been idle for 10 minutes with no alert showing, or at the next start before the apps open, or on `JiraOverlay.exe --update-now`.
+- Setup gains `/RELAUNCH` (start the apps as the same user after a successful install; never under the security hold or with `/NOLAUNCH`) and `/UPDATESOURCE` (`JIRA-I140` when invalid). Each install replaces `update-signing.pub` with the build's own key file.
+- New non-shipped `jo-release` tool: `keygen` (private key DACL restricted to the current user, never overwritten), `publish` (atomic, signature before manifest, read back with the public key) and `verify`.
+- The native smoke test covers relaunch, the source preset, rejection of a tampered installer and of unsigned or wrongly signed manifests, and a silent update of a running older build to a newer one that keeps personal data.
+- Settings shows the update folder, its status, *Check for updates* and *Install now*. While a folder is configured, GitHub notices are not shown: only releases published to that folder are offered.
+- A release that fails holds back only that version for 6 hours; a newer fixed release installs at once. A silent update that fails after closing the apps starts the installed version again.
+- Security audit (2026-11-30) fixes: trusted update keys are compiled into the executable and automatic updates act only for the executable's own installation folder; deleting `latest.json` withdraws a staged release; a version stops being retried after 3 failed installs; a start-up install whose setup never starts no longer keeps the apps closed; reporting a failure no longer resets its back-off; the staged installer must be a plain file; Jira redirects are refused (a redirected search POST could otherwise reach another path); config backups never keep a plain-text token and *Reconfigure credentials* removes `.bak`/`.bad` copies; the security hold stops every role, including the offline tools, and counts beside the executable too; DLLs load from System32 only and the C runtime is linked statically; setup installs only inside `%LOCALAPPDATA%`; a startup entry that starts this executable with other arguments is removed when startup is turned off.
+- Setup run from a published update folder (one holding `latest.json` and its signature) presets that folder when no preset exists, so any desk can install from its own share without flags.
+
+### Native build: notifications, quick view, search and Mine
+- Jira Overlay's own notification cards replace Windows toasts entirely (no PowerShell). Up to three stack beside the overlay, pause while hovered, honour snooze and Windows' busy/presentation/quiet-time states, and use the Windows notification sound when *Sound alert* is on.
+- Read-only ticket quick view: status, SLA countdowns, description, the last 10 comments (public/internal), links and attachments, with *Open in Jira*, *Copy key* and *Copy link*.
+- Quick search (Ctrl+Alt+K, configurable): a key or number opens the ticket, `jql:` runs JQL as typed, anything else searches the desk's text.
+- *Mine* view (your open tickets, nearest SLA breach first) and smart alerts: newly assigned, customer replies, mentions, and your tickets nearing breach. Each can be switched off.
+- The executable, installer and cards carry the new app icon; `JiraOverlay.exe` has version information.
+
 ## [2026.11.24]
 
 First stable release of the security-hardened build reviewed as 2026.10.22.1, plus the tray, SLA and installer fixes below.

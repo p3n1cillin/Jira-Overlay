@@ -35,10 +35,11 @@ Neither assumes anything about your Jira. Both work out your service desk, queue
 | Completed today | Count of tickets closed today with SLA compliance % |
 | Corner snapping | Drag near a corner to snap — on **any monitor**, respecting the taskbar. Double-click the header to snap to nearest corner |
 | Inline settings | Click the gear in the overlay header — expands with a smooth fade, no separate window |
-| System tray icon | Badge shows the count for whichever queue you choose; right-click for quick actions |
+| System tray icon | Shows the count for whichever queue you choose, in your taskbar's colours; right-click for quick actions |
 | Always-visible mode | Optional dashboard mode that keeps the overlay on screen permanently |
 | Multi-monitor aware | Clamps position to whichever monitor it's on; detects if it's been moved off-screen |
-| Self-contained installer | Includes Python, Tk, `requests`, `Pillow`, `pystray` and `tzdata`; source installs retain automatic dependency setup |
+| Native, self-contained | One small Windows program (`JiraOverlay.exe`, written in Rust); nothing else to install |
+| Quick view, search and "Mine" | Read-only ticket quick view, quick search (Ctrl+Alt+K), your own tickets sorted by SLA, and cards when something needs you |
 | Windows startup | Optional — toggle in Settings |
 | Fully configurable | Every filter, threshold, SLA field name, and queue is configurable per-user |
 | Single instance | A second launch quietly exits instead of double-polling and double-notifying |
@@ -53,7 +54,7 @@ Neither assumes anything about your Jira. Both work out your service desk, queue
 - **Windows 10 or 11**
 - A **Jira Service Management** account
 
-That's all. The recommended installer includes its own Python runtime and dependencies.
+That's all. The installer contains everything the app needs.
 
 ---
 
@@ -63,13 +64,15 @@ Download **JiraOverlay-<version>-Setup.exe** from [Releases](https://github.com/
 
 Older ZIP/clone users can select their previous application folder during setup to copy their settings and learner data. The original folder is retained. New users leave that field blank. Never share credentials or trained models between users.
 
+Upgrading from an earlier (Python-based) version installs over it in place and keeps credentials, settings and learner data.
+
 Uninstall through **Windows Settings > Apps > Installed apps > Jira Overlay** or the Start menu's **Uninstall Jira Overlay** shortcut; both use one uninstaller. Personal settings and learner data are retained for reinstallation. The EXE is currently unsigned, so Windows or corporate application-control policies may show a publisher warning.
 
 See [installation, migration and uninstall](docs/INSTALLATION.md) for details, silent deployment and data retention. See [project structure and maintenance](docs/PROJECT_STRUCTURE.md) for the organised source layout and developer commands.
 
 ### Source/developer alternative
 
-Developers can clone [the repository](https://github.com/p3n1cillin/Jira-Overlay), or extract the source ZIP into a stable local folder. Existing source launch commands remain supported.
+The native app is built from `rust/` (`cargo build --release -p jira-overlay`; installer: `python installer/build_installer_rust.py --compiler <ISCC.exe>`). The original Python scripts remain in the repository and still run from source for developers: clone [the repository](https://github.com/p3n1cillin/Jira-Overlay), or extract the source ZIP into a stable local folder.
 
 Double-click **`setup.bat`** for a source install.
 
@@ -88,24 +91,24 @@ Afterwards, start it with **`launch.bat`** — or just let it start with Windows
 
 ### Application updates
 
-Background checks are **notice-only**. Even if an older configuration enabled automatic installation, the application no longer downloads or executes updates in the background. In Settings, **Check for updates** reports availability and **Open update download** asks before opening the configured GitHub release page. Download and run the reviewed installer manually under your organisation's application-control policy. Git/source checkouts receive Git instructions and are never overwritten by the app.
+Updates from GitHub are **notice-only**: the app never downloads or runs anything from GitHub. In Settings, **Check for updates** reports availability and **Open update download** asks before opening the configured GitHub release page. Download and run the reviewed installer manually under your organisation's application-control policy. Git/source checkouts receive Git instructions and are never overwritten by the app. Organisations can opt the native build into installing **signed** updates from their own file share instead; see [Automatic updates from an IT share](docs/INSTALLATION.md#automatic-updates-from-an-it-share-optional).
 
-Version **2026.11.24** is the security-hardened release. It replaces the scheduled recovery task with a normal user-launched supervisor and temporary PowerShell installer scripts with a build-time compiled helper. New installs leave Windows startup and initial launch unchecked. Existing approved startup choices can be retained; an unchanged choice is not repeatedly rewritten. If an older app lacks graceful shutdown IPC, select Quit on both tray icons before upgrading.
+Version **2026.12.01** is the first native release on GitHub (see the [changelog](CHANGELOG.md)). Version **2026.11.24** was the security-hardened release. It replaces the scheduled recovery task with a normal user-launched supervisor and temporary PowerShell installer scripts with a build-time compiled helper. New installs leave Windows startup and initial launch unchecked. Existing approved startup choices can be retained; an unchanged choice is not repeatedly rewritten. If an older app lacks graceful shutdown IPC, select Quit on both tray icons before upgrading.
 
 Use **Start → Jira Overlay** only after IT approval. The supervisor recovers unexpectedly exited companions while that ordinary user session remains alive. Deliberate Quit stays closed. There is no scheduled task, logon task or service. Closing the supervisor, signing out or ending its parent session ends recovery. Do not launch from a developer terminal if independence from that terminal is required.
 
 Managed installs include local lifecycle diagnostics under `.app-lifecycle/`. Settings can open that directory without uploading anything. A `.jira-overlay-security-hold` file prevents launch and is retained during repair/update. Only remove it after explicit security approval. No Defender exclusions, alert suppression or execution-policy changes are part of deployment.
 
-Signing is optional by the project owner's explicit decision. When configured, the release workflow verifies both binaries against that publisher. Unsigned builds remain subject to normal endpoint policy and reputation checks. Checksums and HTTPS protect integrity, but do not substitute for incident investigation or endpoint validation. A signed Python interpreter does not authenticate the scripts it runs. See [installation and recovery details](docs/INSTALLATION.md) and [security policy](SECURITY.md).
+Signing is optional by the project owner's explicit decision. When configured, the release workflow verifies both binaries against that publisher. Unsigned builds remain subject to normal endpoint policy and reputation checks. Checksums and HTTPS protect integrity, but do not substitute for incident investigation or endpoint validation. See [installation and recovery details](docs/INSTALLATION.md) and [security policy](SECURITY.md).
 
-The legacy source-only `update.bat` remains an explicitly invoked maintenance tool; it is not run by background application checks. Its PowerShell bootstrap respects normal organisational script policy. Source rollback rewinds code, never learning history or credentials; do not use it to replace a native installation's private runtime.
+The legacy source-only `update.bat` remains an explicitly invoked maintenance tool; it is not run by background application checks. Its PowerShell bootstrap respects normal organisational script policy. Source rollback rewinds code, never learning history or credentials; do not use it on an installed copy.
 
 ### Publishing a release
 
-1. Update `VERSION` in `app/app_release.py` and add the matching section in `CHANGELOG.md`. Both desktop processes use this single version. Use `YYYY.MM.DD` or `YYYY.MM.DD.N` for same-day releases.
-2. Run `python tests/run_all.py`, `python -m ruff check .` and `python release_tools.py --output dist`.
+1. Update `VERSION` in `app/app_release.py` and the matching `VERSION` in `rust/crates/jo-core/src/lib.rs` (the workflow refuses a mismatch), and add the matching section in `CHANGELOG.md`. Use `YYYY.MM.DD` or `YYYY.MM.DD.N` for same-day releases.
+2. Run `python tests/run_all.py`, `python -m ruff check .`, `python release_tools.py --output dist`, and in `rust/` `cargo test --workspace`.
 3. Commit and push code only, then create and push the matching tag, e.g. `git tag v2026.10.20.1` and `git push origin v2026.10.20.1`.
-4. The release workflow tests Windows/Python 3.9 and 3.14 again, builds the allowlisted ZIP and self-contained Setup EXE, exercises real install/upgrade/uninstall/reinstall on clean Windows, and only then publishes both packages with checksums and release notes. Users receive their next check's notice; they can also subscribe to GitHub release notifications.
+4. The release workflow runs the Python and Rust test suites again, builds the allowlisted source ZIP and the native Setup EXE (without an update key: GitHub downloads are notice-only), exercises real upgrade-from-2026.11.24, launch, stop, uninstall and fresh install on clean Windows, and only then publishes both packages with checksums and release notes. Users receive their next check's notice; they can also subscribe to GitHub release notifications.
 
 The workflow can also be dispatched for an existing version tag. Never move an already-published tag or replace its assets: issue a new version instead. Fork maintainers should change `REPOSITORY` in `app/app_release.py` before publishing their own update channel. Release publishing includes only the explicit `RELEASE_FILES` allowlist (plus the native installer support script and isolated runtime), never arbitrary workspace contents.
 
@@ -205,7 +208,7 @@ Click the **gear** in the overlay header to open Settings inline. All changes ta
 | **Show SLA compliance** | Off by choice is fine — plenty of teams have SLAs and don't track them. Turned off, the overlay stops asking Jira about them altogether |
 | **SLA field name** | Which Jira field to measure against (default: `Time to resolution`). Only used when the above is on |
 | **Completed today filter** | Extra JQL appended to the completed-today query e.g. `assignee is not EMPTY` |
-| **Run on Windows startup** | Adds to `HKCU\...\Run` registry key. Self-heals if the install is later moved or Python is upgraded, without re-asking |
+| **Run on Windows startup** | Adds to `HKCU\...\Run` registry key; turning it off removes only this app's entry |
 | **Reconfigure credentials** | Wipes the saved config and restarts setup — for a new domain, a rotated token, or a fresh start |
 
 If the triage learner is installed, Settings also shows a **Triage learner** section: a green/red status dot, decisions learned, last self-tune date, accuracy, and a warning if the nightly tune drifts — all read from the learner's own status file, so a problem there (a dead token, a broken tune) is visible without opening `TRIAGE_REPORT.md`.
@@ -339,7 +342,8 @@ This talks to your real Jira instance and holds a credential that grants access 
 
 - **Credentials at rest.** The API token is never written to disk as plain text — see [Configuration file](#configuration-file). Nothing else in the config is a secret worth encrypting: the domain is effectively public, and the email is your own.
 - **No query injection.** Every value that reaches a Jira query is either escaped as a quoted literal or checked against a strict allowlist before being trusted as a bare identifier (a project key, a status name) — the same discipline SQL needs against unescaped input, applied to JQL. Config is meant to be hand-editable, so this is checked at the point a value is loaded, not assumed safe because it usually is.
-- **No PATH-based binary hijacking, where it can be closed safely.** Notepad (fallback viewer), PowerShell (toast notifications), and `setup.bat`'s own PowerShell hand-off all resolve the fully-qualified `System32` path first, rather than trusting whatever answers to that name earliest on `PATH` — a real concern given `%LOCALAPPDATA%\Microsoft\WindowsApps`, which is user-writable, sits early in the default Windows PATH. `launch.bat` is the one exception: it calls plain `pythonw`, because Python's own install location genuinely varies by install method and scope, so there's no single fixed path to pin it to without risking the launch breaking on a real install.
+- **No DLL or PATH hijacking in the native app.** `JiraOverlay.exe` loads DLLs from System32 only (its imports and anything loaded at run time), links the C runtime statically, and shows its own notification cards — no PowerShell is involved.
+- **No PATH-based binary hijacking in the source scripts, where it can be closed safely.** Notepad (fallback viewer), PowerShell (toast notifications), and `setup.bat`'s own PowerShell hand-off all resolve the fully-qualified `System32` path first, rather than trusting whatever answers to that name earliest on `PATH` — a real concern given `%LOCALAPPDATA%\Microsoft\WindowsApps`, which is user-writable, sits early in the default Windows PATH. `launch.bat` is the one exception: it calls plain `pythonw`, because Python's own install location genuinely varies by install method and scope, so there's no single fixed path to pin it to without risking the launch breaking on a real install.
 - **No write-through on atomic saves.** Every "write safely" helper in this project creates its temp file with `O_CREAT|O_EXCL` (Python's `tempfile.mkstemp`), so it fails outright if anything already exists at that path instead of writing through it — closing the class of attack where a pre-planted file at a predictable name gets silently overwritten-into rather than replaced.
 - **Read-only by construction.** The triage learner's Jira client exposes `GET` and search only. There is no code path from it to a mutating Jira call.
 - **Signed installer only.** `setup.ps1`'s fallback path (used when `winget` isn't available) downloads the Python installer over HTTPS, then requires a valid Authenticode signature before running it — a compromised download shouldn't get further than that check.
