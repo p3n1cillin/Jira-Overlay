@@ -2243,11 +2243,11 @@ class JiraOverlay:
         try:
             updates.version_key(release["version"])
             page = f"https://github.com/{updates.REPOSITORY}/releases/tag/v{release['version']}"
-            if not messagebox.askyesno("Application update", "Open the release page? Download and run the reviewed installer manually under your IT policy. The app will not execute downloads or restart automatically.", parent=self.root):
+            if not messagebox.askyesno("Application update", "Open the release page? Download the installer there and run it: it closes Jira Overlay, installs the update and starts it again.", parent=self.root):
                 return
             if not webbrowser.open(page):
                 raise OSError("Windows could not open the release page")
-            self._set_update_status("Release page opened. Installation requires explicit user/IT approval.")
+            self._set_update_status("Release page opened. Run the installer from there to update.")
         except (OSError, updates.UpdateError) as exc:
             self._update_failed(str(exc), record=False)
 
@@ -4239,7 +4239,7 @@ class JiraOverlay:
         section("System")
         s_updates = tk.BooleanVar(value=cfg.get("checkForUpdates", True))
         check(body, "Check for application updates", s_updates)
-        tk.Label(body, text="Updates notify only. Installation requires user/IT approval.",
+        tk.Label(body, text="New versions are announced here. Run the installer from the release page to update.",
                  font=_font(8), fg=_C["fg_dim"], bg=BG, wraplength=220, justify="left").pack(anchor="w", padx=16, pady=4)
         self._update_status_var = tk.StringVar(value=self._update_status)
         tk.Label(body, textvariable=self._update_status_var, font=_font(8), fg=_C["fg_dim"],

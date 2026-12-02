@@ -133,7 +133,7 @@ pub fn run_guardian(root: &Path, exe: &Path, root_override: bool) -> Result<(), 
 /// What the launcher did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Launch {
-    /// Held closed pending IT approval.
+    /// Held closed by a security hold file.
     Held,
     /// Native install: guardian ensured, overlay asked to show itself.
     Supervised,

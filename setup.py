@@ -157,7 +157,7 @@ def configure_startup() -> None:
         say("    Already set to start with Windows.")
         return
     if not ask_yes_no(
-            "    Enable Windows startup for this folder (requires IT approval)?", default=False):
+            "    Enable Windows startup for this folder?", default=False):
         say("    Skipped - you can turn this on later in Settings.")
         return
     try:
@@ -217,7 +217,7 @@ def main() -> int:
         say("  Setup complete - existing configuration kept.")
     say("=" * 62)
 
-    if ask_yes_no("\nStart it now (after IT approval)?", default=False):
+    if ask_yes_no("\nStart it now?", default=False):
         launch()
         say("\nStarted. Look for the blue ticket-count icon in your system tray.")
         say("  The triage learner runs in the background with it - read-only,")

@@ -200,6 +200,10 @@ In normal use on the test PC, the installed 2026.12.01 overlay stopped with a pa
 
 The stress-test crash is different: it was an access violation, and its output had no panic. From 2026.12.02 the overlay, and `motion_check`, record where such a crash happened (module names and offsets only).
 
+### The OpenGL stress-test crash: in Intel's OpenGL driver
+
+On 2026-12-02 a locked-PC run of three 30-minute OpenGL stress tests of 2026.12.02 caught it again, after 1,371 s in one copy. The record shows an access violation reading address `0x8` in `ig9icd64.dll` (Intel's OpenGL driver; Intel UHD Graphics 630, driver 31.0.101.2141) on a thread the driver started. That thread's stack had only the driver, `OPENGL32.dll` and Windows on it, and no app code. Windows logged the session waking (Kernel-Power 566) three seconds earlier. The first crash, on 2026-12-01, had no such event nearby. The installed overlay's guardian records since 2026-10-21 show no exit like this in normal use; its only abnormal exit was the egui panic fixed above. Nothing in the app was changed for it. If it happens in use, the guardian restarts the overlay within seconds and the fault log records where.
+
 ### Direct3D 12 memory: not shown to be a regression; cause not found
 
 Direct3D 12 is used only where OpenGL 2.0 is missing. Its memory rose throughout the 150-second run above. What has been established since:

@@ -4,6 +4,15 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
+## [2026.12.02.1]
+
+### Changed
+- One-click setup: double-click the installer and it does the rest. There are no pages to click through. If Jira Overlay is running, setup asks it to save and quit, waits up to a minute, then closes whatever is still running from that installation. It installs over it and starts the new version. A copy running from another folder is never closed. Upgrades keep the Windows startup choice. Fresh installs leave startup off; turn it on in Settings.
+- The app, the installer and the guides no longer say that installing, starting or updating needs IT approval.
+
+### Known issues
+- The OpenGL stress-test crash (`0xC0000005`) is in Intel's OpenGL driver (`ig9icd64.dll`, Intel UHD Graphics 630, driver 31.0.101.2141), on one of the driver's own threads. No app code was on its stack. It was caught by the new crash record during a 30-minute stress test, three seconds after Windows logged the display waking. The installed overlay has never stopped this way in normal use: its records since 21 October show no such exit. If it happens, the overlay is restarted within seconds and the crash is recorded. A newer Intel driver may fix it.
+
 ## [2026.12.02]
 
 This release also brings everything in 2026.12.01.3, which was not released on its own: smoother movement throughout, *Motion and effects* in Settings, text that no longer jumps while the window changes size, and settings kept between versions. 2026.12.01.3 is described in the [full changelog](https://github.com/p3n1cillin/Jira-Overlay/blob/main/CHANGELOG.md).

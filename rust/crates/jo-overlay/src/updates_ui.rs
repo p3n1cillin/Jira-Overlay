@@ -133,14 +133,14 @@ impl UpdateUi {
         };
         if !platform.ask_yes_no(
             "Application update",
-            "Open the release page? Download and run the reviewed installer manually under your IT policy. The app will not execute downloads or restart automatically.",
+            "Open the release page? Download the installer there and run it: it closes Jira Overlay, installs the update and starts it again.",
         ) {
             return;
         }
         if !platform.open_url(&page) {
             return self.failed("Windows could not open the release page", false, root, platform);
         }
-        self.status = "Release page opened. Installation requires explicit user/IT approval.".into();
+        self.status = "Release page opened. Run the installer from there to update.".into();
     }
 
     pub fn failed(&mut self, detail: &str, record: bool, root: &Path, platform: &dyn Platform) {
