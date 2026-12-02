@@ -38,6 +38,26 @@ pub const SMART_ALERTS: [(&str, &str); 4] = [
 /// At-risk warning choices (minutes left; 0 = off).
 pub const AT_RISK_CHOICES: [(i64, &str); 4] = [(0, "Off"), (15, "15 min"), (30, "30 min"), (60, "1 hour")];
 
+/// The setting naming shared learning's team folder (read by the learner).
+pub const TEAM_FOLDER: &str = "teamLearningFolder";
+
+/// Why `folder` can't be shared learning's team folder, if it can't: it must
+/// be a full path, `\\server\share\...` or `X:\...`, so every learner (and
+/// every teammate) means the same folder by it. Empty means off.
+pub fn team_folder_problem(folder: &str) -> Option<&'static str> {
+    let folder = folder.trim();
+    if folder.is_empty() {
+        return None;
+    }
+    let bytes = folder.as_bytes();
+    let unc = folder.starts_with(r"\\") && !folder.starts_with(r"\\?\") && !folder.starts_with(r"\\.\");
+    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == br":\";
+    if !(unc || drive) || folder.contains('"') {
+        return Some(r"Use a full folder path, like \\server\share\Team or X:\Team.");
+    }
+    None
+}
+
 /// Every control in the Settings panel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsForm {
@@ -54,6 +74,8 @@ pub struct SettingsForm {
     pub show: Vec<bool>,
     pub tray_badge: String,
     pub alerts: Vec<bool>,
+    /// Shared learning's team folder (`teamLearningFolder`); empty is off.
+    pub team_folder: String,
     pub sla_enabled: bool,
     pub weekends_off: bool,
     pub sla_field: String,
@@ -113,6 +135,7 @@ impl SettingsForm {
             show,
             tray_badge: config::get_str(cfg, "trayBadgeQueue", "").to_owned(),
             alerts: alert_ticks,
+            team_folder: config::get_str(cfg, TEAM_FOLDER, "").to_owned(),
             sla_enabled: config::truthy(cfg, "slaEnabled", true),
             weekends_off: config::is_true(cfg, "weekendsOff"),
             sla_field: config::get_str(cfg, "slaField", "Time to resolution").to_owned(),
@@ -253,6 +276,11 @@ impl SettingsForm {
             if changed || !cfg.contains_key(key) {
                 cfg.insert(key.into(), value);
             }
+        }
+        // Off unless someone sets a folder: never written as "" for everyone.
+        let team = self.team_folder.trim();
+        if !team.is_empty() || cfg.contains_key(TEAM_FOLDER) {
+            cfg.insert(TEAM_FOLDER.into(), json!(team));
         }
         self.sla_enabled != self.was_sla_enabled
             || self.sla_field.trim() != self.was_sla_field
@@ -543,5 +571,39 @@ mod tests {
         let mut wide = cfg(json!({"overlayWidth": 600}));
         SettingsForm::from_config(&wide, vec![], false).apply(&mut wide);
         assert_eq!(wide["overlayWidth"], 600);
+    }
+
+    #[test]
+    fn the_team_folder_is_off_unless_set_and_must_be_a_full_path() {
+        let mut empty = cfg(json!({"domain": "a.b"}));
+        SettingsForm::from_config(&empty, vec![], false).apply(&mut empty);
+        assert!(!empty.contains_key(TEAM_FOLDER), "never written for someone who doesn't use it");
+
+        let mut c = cfg(json!({"domain": "a.b"}));
+        let mut form = SettingsForm::from_config(&c, vec![], false);
+        form.team_folder = r"  \\server\share\Team  ".into();
+        form.apply(&mut c);
+        assert_eq!(c[TEAM_FOLDER], json!(r"\\server\share\Team"));
+        let mut form = SettingsForm::from_config(&c, vec![], false);
+        assert_eq!(form.team_folder, r"\\server\share\Team");
+        form.team_folder.clear();
+        form.apply(&mut c);
+        assert_eq!(c[TEAM_FOLDER], json!(""), "clearing it turns sharing off");
+
+        for good in ["", r"\\server\share\Team", r"X:\Team", r"c:\shared\jira learning"] {
+            assert_eq!(team_folder_problem(good), None, "{good}");
+        }
+        for bad in [
+            "Team",
+            r"share\Team",
+            r"\server\Team",
+            r"\\?\C:\Team",
+            r"\\.\pipe\x",
+            "X:Team",
+            r#"X:\"Team""#,
+            "/tmp/team",
+        ] {
+            assert!(team_folder_problem(bad).is_some(), "{bad}");
+        }
     }
 }

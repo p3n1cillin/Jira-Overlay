@@ -14,13 +14,14 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use eframe::egui::{self, ViewportBuilder};
+use eframe::egui;
 use jo_core::lifecycle::{self, Session};
 
 pub mod adf;
 pub mod alerts;
 pub mod app;
 pub mod app_icon;
+pub mod autoconfig;
 pub mod cards;
 pub mod clock;
 pub mod counter;
@@ -30,6 +31,7 @@ pub mod glide;
 pub mod graphics;
 pub mod hotkey;
 pub mod learner;
+mod learner_report;
 pub mod links;
 pub mod mine;
 pub mod model;
@@ -140,7 +142,7 @@ pub fn run(root: &Path, session: &Session) -> Result<Exit, String> {
 
     let exit = Rc::new(Cell::new(Exit::Quit));
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
+        viewport: app_icon::viewport()
             .with_title("Jira Overlay")
             .with_decorations(false)
             .with_always_on_top()

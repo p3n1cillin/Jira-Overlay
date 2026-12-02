@@ -132,7 +132,7 @@ After installation (or source `setup.bat`), the app starts and walks you through
 
 2. **Service desk** — if your account has access to multiple service desks, a picker appears. Click the one you want to monitor.
 
-3. **Alert queues** — a checklist of all your queues appears. Tick every queue that should trigger popups and notifications (you can change these any time in Settings), or choose to run as a passive dashboard with no alerts.
+3. **Desk settings** — the native app looks for intake and closed queues, SLA fields and enough recent resolutions to infer weekend activity. It fills available defaults and shows a card that opens Settings for review. If it cannot identify an intake queue, choose alert queues in the checklist or leave them empty for a passive dashboard. On an existing native install, choose **Set up for my desk** in Settings, review the proposed changes, then choose **Save**. The source app uses the alert-queue checklist.
 
 Everything is saved to `jira_config.json` next to the app — your token encrypted, never in plain text (see [Configuration file](#configuration-file)) — and the whole file is gitignored, never committed.
 
@@ -237,7 +237,11 @@ Your API token is never stored as plain text. The first time the overlay runs (o
 
 The learner starts with the overlay and sits alongside it, watches how your team triages tickets, and predicts where each **new** ticket is heading. It is **strictly read-only** — the only Jira calls it makes are `GET` and search. It never transitions, comments on, edits, clones or assigns anything. Predictions are suggestions for a human, nothing more.
 
-It runs in the background with no tray icon of its own: right-click the overlay's tray icon → *Learner report* to read what it has learned. Quitting the overlay quits the learner too, and launching the overlay starts it again.
+It runs in the background with no tray icon of its own. Right-click the overlay's tray icon and choose **Learner report**, or open it from Settings. The native report shows accuracy by route, drift, model provenance, shared learning and recent activity. The learner also writes `TRIAGE_REPORT.md` next to the app. Quitting the overlay quits the learner too, and launching the overlay starts it again.
+
+### Shared learning (optional)
+
+Teammates on the same Jira project can enter the same folder under **Settings → Shared learning** in the native app. Each learner shares its own labelled examples and imports the decisions it has yet to see. Use a folder that only the team can access because examples contain ticket summaries, descriptions and reporter names. Sharing runs every 15 minutes. Clear the folder and save to stop future sharing. Examples already imported remain in local training history.
 
 ### It configures itself
 

@@ -5,6 +5,9 @@
 //! view's headers, and written to `jira-overlay/assets/app.ico` by the
 //! `app_icon` example (deterministic: same bytes every run).
 
+use std::sync::{Arc, OnceLock};
+
+use eframe::egui::{IconData, ViewportBuilder};
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point, SpreadMode, Transform,
 };
@@ -16,6 +19,13 @@ pub const ICO_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
 
 /// A lighter blue the background fades from at the top (large sizes only).
 const BLUE_TOP: [u8; 3] = [26, 110, 224];
+
+/// A viewport with the same icon as the executable, at every entry point.
+pub fn viewport() -> ViewportBuilder {
+    static ICON: OnceLock<Arc<IconData>> = OnceLock::new();
+    let icon = ICON.get_or_init(|| Arc::new(IconData { rgba: rgba(64), width: 64, height: 64 }));
+    ViewportBuilder::default().with_icon(icon.clone())
+}
 
 /// A rounded rectangle path.
 fn rounded(x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> Option<tiny_skia::Path> {

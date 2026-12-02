@@ -11,13 +11,16 @@ use jo_core::config::{self, Config};
 use serde_json::json;
 
 use crate::Exit;
+use crate::autoconfig;
 use crate::cards::CardsUi;
 use crate::finder::{MineUi, SearchUi};
 use crate::glide::{self, Glide};
 use crate::hotkey::{self, Hotkey};
 use crate::learner::{self, AccuracyView, LearnerLines};
+use crate::learner_report::LearnerReport;
 use crate::model::{Desk, Issue};
 use crate::motion::{Drive, Easing, Motion};
+use crate::notify::{Kind, Line, Notice, Target, Tone};
 use crate::placement::{self, Rect};
 use crate::platform::{self, Platform};
 use crate::poll::{self, MakeTransport, PollCmd, PollEvent, Poller, Shared};
@@ -109,7 +112,7 @@ impl SettingsFacts {
         let recovery = jo_core::updates::native_install(root).then(|| {
             jo_core::lifecycle::recovery_status(root, |name| jo_core::ipc::component_running(name).unwrap_or(false))
         });
-        let status = learner::load_status(&root.join("triage_status.json"));
+        let status = learner::load_status(&root.join(learner::STATUS_FILE));
         Self {
             learner: status.as_ref().map(learner::learner_lines),
             accuracy: status.as_ref().map(learner::accuracy_view).filter(|v| !v.is_empty()),
@@ -137,6 +140,8 @@ pub const PREWARM_AFTER: Duration = Duration::from_secs(3);
 /// The settings panel while it is open.
 pub struct SettingsPanel {
     pub form: SettingsForm,
+    pub desk_inspection: Option<u64>,
+    pub desk_setup_message: Option<(&'static str, bool)>,
     pub learner: Option<LearnerLines>,
     /// The learner's 7/30-day accuracy table, when it reported one.
     pub accuracy: Option<AccuracyView>,
@@ -355,6 +360,7 @@ pub struct OverlayApp<'a> {
     /// Fonts and visuals are installed on the first frame.
     styled: bool,
     pub settings: Option<SettingsPanel>,
+    next_desk_inspection: u64,
     /// Opening Settings (the fade-through).
     pub opening: Option<SettingsOpen>,
     queue_geom: Option<Rect>,
@@ -364,6 +370,7 @@ pub struct OverlayApp<'a> {
     pub alert_picker: Option<AlertPicker>,
     pub desk_picker: Option<DeskPicker>,
     pub report: Option<ReportWindow>,
+    pub(crate) learner_report: Option<LearnerReport>,
     pub tray: Option<Tray>,
     /// Height the compact content needed last frame (points).
     pub content_height: f32,
@@ -488,6 +495,7 @@ impl<'a> OverlayApp<'a> {
             rect: Rect { x: 100, y: 100, w: 260, h: 60 },
             styled: false,
             settings: None,
+            next_desk_inspection: 0,
             opening: None,
             queue_geom: None,
             drag: None,
@@ -496,6 +504,7 @@ impl<'a> OverlayApp<'a> {
             alert_picker: None,
             desk_picker: None,
             report: None,
+            learner_report: None,
             tray: None,
             content_height: 0.0,
             rows_h: 0.0,
@@ -638,7 +647,11 @@ impl<'a> OverlayApp<'a> {
         let time = ctx.input(|i| i.time);
         // Nobody sees a hidden overlay change: it is simply in the new
         // theme when it next appears.
-        let seen = self.st.mapped || self.quick.is_some() || self.search.is_some() || self.report.is_some();
+        let seen = self.st.mapped
+            || self.quick.is_some()
+            || self.search.is_some()
+            || self.report.is_some()
+            || self.learner_report.is_some();
         let drive = if seen { Token::Theme.drive() } else { Drive::Cut };
         let palette = self.theme_blend.target() != to;
         self.theme_blend.go(to, drive, time);
@@ -755,6 +768,36 @@ impl<'a> OverlayApp<'a> {
                 let asked = util::truthy(self.config().get("alertQueuesAsked"));
                 if self.alert_picker.is_none() && !asked && !names.is_empty() {
                     self.alert_picker = Some(AlertPicker::new(names));
+                }
+            }
+            UiEvent::Poll(PollEvent::DeskConfigured(changes)) => {
+                let Some(summary) = changes.first() else { return };
+                let details = if changes.len() > 1 {
+                    format!("Review all {} changes in Settings", changes.len())
+                } else {
+                    "Review in Settings".into()
+                };
+                self.raise(Notice::new(
+                    Kind::Setup,
+                    "Set up for your desk",
+                    vec![Line::text(summary, Tone::Plain), Line::text(details, Tone::Dim)],
+                    Target::Settings,
+                    "desk-auto-configured".into(),
+                ));
+            }
+            UiEvent::Poll(PollEvent::DeskProposal { request, proposal }) => {
+                if let Some(panel) = &mut self.settings
+                    && panel.desk_inspection == Some(request)
+                {
+                    panel.desk_inspection = None;
+                    panel.desk_setup_message = Some(match proposal {
+                        Some(p) if p.as_ref() != &autoconfig::Proposal::default() => {
+                            autoconfig::apply_to_form(&p, &mut panel.form);
+                            ("Filled in from your desk. Check, then Save.", false)
+                        }
+                        Some(_) => ("No settings could be inferred from this desk.", false),
+                        None => ("Could not inspect your desk. Try again when Jira is connected.", true),
+                    });
                 }
             }
             UiEvent::Poll(PollEvent::PickDesk { desks, reply }) => {
@@ -900,7 +943,7 @@ impl<'a> OverlayApp<'a> {
         match item {
             crate::tray::Item::ShowHide => self.tray_toggle(now),
             crate::tray::Item::TeamReport => self.open_report(ctx),
-            crate::tray::Item::LearnerReport => self.open_learner_report(),
+            crate::tray::Item::LearnerReport => self.open_learner_report(ctx),
             crate::tray::Item::CheckUpdates => self.check_updates(true),
             crate::tray::Item::Quit => self.quit(ctx),
         }
@@ -1291,15 +1334,11 @@ impl<'a> OverlayApp<'a> {
         self.updates.open_download(&self.root, false, platform.as_ref());
     }
 
-    pub fn learner_report_path(&self) -> PathBuf {
-        self.root.join("TRIAGE_REPORT.md")
-    }
-
-    pub fn open_learner_report(&self) {
-        let path = self.learner_report_path();
-        if path.is_file() {
-            self.svc.platform.open_document(&path);
-        }
+    pub fn open_learner_report(&mut self, ctx: &egui::Context) {
+        let mut report = LearnerReport::read(&self.root);
+        report.focus = true;
+        self.learner_report = Some(report);
+        ctx.request_repaint();
     }
 
     pub fn open_report(&mut self, ctx: &egui::Context) {
@@ -1475,6 +1514,8 @@ impl<'a> OverlayApp<'a> {
             self.settings_facts.clone().unwrap_or_else(|| SettingsFacts::read(&self.root, self.svc.platform.as_ref()));
         SettingsPanel {
             form: SettingsForm::from_config(&cfg, names, facts.startup),
+            desk_inspection: None,
+            desk_setup_message: None,
             learner: facts.learner,
             accuracy: facts.accuracy,
             recovery: facts.recovery,
@@ -1505,6 +1546,10 @@ impl<'a> OverlayApp<'a> {
     pub fn save_settings(&mut self) {
         let Some(panel) = &self.settings else { return };
         let p = self.svc.platform.clone();
+        if let Some(problem) = crate::settings::team_folder_problem(&panel.form.team_folder) {
+            p.error("Shared learning folder", &format!("{problem}\n\nSettings have not been saved."));
+            return;
+        }
         if !p.set_startup(panel.form.startup) {
             p.error(
                 "Windows startup",
@@ -1531,6 +1576,21 @@ impl<'a> OverlayApp<'a> {
         self.stats_due = None; // a new interval applies from the re-poll
         self.send_poll(PollCmd::SettingsSaved { reset_sla });
         self.close_settings();
+    }
+
+    pub fn inspect_desk(&mut self) {
+        let Some(panel) = &mut self.settings else { return };
+        if panel.desk_inspection.is_some() {
+            return;
+        }
+        self.next_desk_inspection += 1;
+        let request = self.next_desk_inspection;
+        if self.poll.as_ref().is_some_and(|tx| tx.send(PollCmd::InspectDesk(request)).is_ok()) {
+            panel.desk_inspection = Some(request);
+            panel.desk_setup_message = None;
+        } else {
+            panel.desk_setup_message = Some(("Could not inspect your desk. Try again when Jira is connected.", true));
+        }
     }
 
     // ── Secondary windows' results ─────────────────────────────────────────

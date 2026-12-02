@@ -30,6 +30,7 @@ use crate::issue::{Details, Move, Transition, project_moves, transitions};
 use crate::metrics::{MetricsCache, checkpoint_path};
 use crate::pyfmt::{dict_repr, list_repr, pct, prefix, py_str, text, truthy};
 use crate::support::{Counts, wilson_lower};
+use crate::team;
 
 pub const FAST_POLL_SECONDS: f64 = 12.0;
 pub const POLL_SECONDS: f64 = 60.0;
@@ -169,6 +170,7 @@ pub struct Watcher {
     pub stop: Stop,
     pub metrics: MetricsCache,
     pub(crate) intake_keys: HashSet<String>,
+    team_decisions: HashSet<team::Decision>,
     pub(crate) tz: Option<JiraTz>,
     pub log_rotate_bytes: u64,
     pub tuner: Tuner,
@@ -281,6 +283,17 @@ impl Watcher {
         let mut learner = Learner::new(Model::from_value(&state["model"]), dests.clone());
         learner.plans = plans;
         learner.route_safety = route_safety;
+        let team_decisions = if state.contains_key("teamMember") {
+            let history = load_history(&paths.history, &paths.error_log).unwrap_or_default();
+            history
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|r| team::is_team(r))
+                .filter_map(team::decision)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut w = Self {
             metrics: MetricsCache::new(&paths.log),
             paths,
@@ -301,6 +314,7 @@ impl Watcher {
             last_state_save: 0.0,
             stop,
             intake_keys: HashSet::new(),
+            team_decisions,
             tz: None,
             log_rotate_bytes: LOG_ROTATE_BYTES,
             tuner: Box::new(triage_engine::replay::self_tune),
@@ -599,7 +613,14 @@ impl Watcher {
         Some(data)
     }
 
-    fn learn(&mut self, dest: &str, det: &Details, clone_projects: &[String], weight: f64) {
+    fn learn(&mut self, dest: &str, det: &Details, when: &str, clone_projects: &[String], weight: f64) {
+        // Local routing still gets scored and recorded for reporting. An
+        // example already fitted from a teammate adds no second model update.
+        if !self.team_decisions.is_empty()
+            && self.team_decisions.contains(&(det.key.clone(), dest.trim().into(), when.trim().into()))
+        {
+            return;
+        }
         let toks = self.features(&det.text(), &det.request_type);
         let title = tokenize(&det.summary);
         self.learner.learn(
@@ -676,7 +697,7 @@ impl Watcher {
                     }
                     seen.insert(tr.id.clone());
                     let projs = det.clone_projects();
-                    self.learn(&tr.dest, &det, &projs, 1.0);
+                    self.learn(&tr.dest, &det, &tr.when, &projs, 1.0);
                     learned += 1;
                     self.append_history(&det, &tr.dest, &tr.when)?;
                     self.log(Self::backfill_event(
@@ -728,7 +749,7 @@ impl Watcher {
                         continue;
                     }
                     seen.insert(tr.id.clone());
-                    self.learn(&label, &det, &[], 1.0);
+                    self.learn(&label, &det, &tr.when, &[], 1.0);
                     learned += 1;
                     self.append_history(&det, &label, &tr.when)?;
                     self.log(Self::backfill_event(
@@ -770,7 +791,7 @@ impl Watcher {
                             continue;
                         }
                         seen.insert(mv.id.clone());
-                        self.learn(&label, &det, &[], 1.0);
+                        self.learn(&label, &det, &mv.when, &[], 1.0);
                         learned += 1;
                         self.append_history(&det, &label, &mv.when)?;
                         self.log(Self::backfill_event(
@@ -949,7 +970,7 @@ impl Watcher {
                     let correct = self.resolve_prediction(&det, &tr.dest, &tr.by, &tr.when, det.clone_keys())?;
                     let weight = self.mistake_weight(correct);
                     let projs = det.clone_projects();
-                    self.learn(&tr.dest, &det, &projs, weight);
+                    self.learn(&tr.dest, &det, &tr.when, &projs, weight);
                     self.append_history(&det, &tr.dest, &tr.when)?;
                 }
                 Ok(())
@@ -979,7 +1000,7 @@ impl Watcher {
                     seen.insert(tr.id.clone());
                     let correct = self.resolve_prediction(&det, &label, &tr.by, &tr.when, vec![])?;
                     let weight = self.mistake_weight(correct);
-                    self.learn(&label, &det, &[], weight);
+                    self.learn(&label, &det, &tr.when, &[], weight);
                     self.append_history(&det, &label, &tr.when)?;
                 }
                 Ok(())
@@ -1061,7 +1082,7 @@ impl Watcher {
                 let by = moves.first().map(|m| m.by.clone()).unwrap_or_default();
                 let correct = self.resolve_prediction(&det, &label, &by, &when, vec![moved_key.clone()])?;
                 let weight = self.mistake_weight(correct);
-                self.learn(&label, &det, &[], weight);
+                self.learn(&label, &det, &when, &[], weight);
                 self.append_history(&det, &label, &when)
             });
             if outcome.is_err() {
@@ -1133,8 +1154,68 @@ impl Watcher {
 
     // -- daily self-improvement ------------------------------------------------
 
+    /// History as learning sees it: a teammate's example counts once.
     pub fn load_history(&self) -> Option<Vec<Value>> {
-        load_history(&self.paths.history, &self.paths.error_log)
+        load_history(&self.paths.history, &self.paths.error_log).map(team::without_echoes)
+    }
+
+    /// Share examples with the team folder, when one is set (see [`team`]):
+    /// ours the folder lacks are written, teammates' we lack are added to
+    /// history, and the model is re-fitted when any arrived.
+    pub fn team_share(&mut self) -> Result<(), String> {
+        let cfg = config::load(&self.paths.config).unwrap_or_default();
+        if cfg.get("projectKey") != self.cfg.get("projectKey") || cfg.get("domain") != self.cfg.get("domain") {
+            return Ok(()); // the watcher still belongs to the desk it opened
+        }
+        let folder = text(cfg.get(team::CONFIG_KEY)).trim().to_owned();
+        if folder.is_empty() {
+            if self.state.shift_remove("teamLearning").is_some() {
+                self.save_state(true)?;
+                self.write_report()?;
+            }
+            return Ok(());
+        }
+        let member = match self.state.get("teamMember").and_then(Value::as_str) {
+            Some(member) => member.to_owned(),
+            None => {
+                let member = team::new_member();
+                self.state.insert("teamMember".into(), json!(member));
+                self.save_state(true)?;
+                member
+            }
+        };
+        let previous = self.state.get("teamLearning").and_then(Value::as_object).cloned().unwrap_or_default();
+        let total = |key: &str| previous.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let local = load_history(&self.paths.history, &self.paths.error_log).unwrap_or_default();
+        let status = match team::share(Path::new(&folder), &self.project, &member, &local) {
+            Ok(shared) => {
+                for rec in &shared.imported {
+                    append_jsonl(&self.paths.history, rec).map_err(io_err)?;
+                }
+                if !shared.imported.is_empty()
+                    && let Some(recs) = self.load_history()
+                {
+                    self.rebuild_model(&recs);
+                    self.team_decisions
+                        .extend(shared.imported.iter().filter_map(Value::as_object).filter_map(team::decision));
+                }
+                json!({"folder": folder, "lastShared": now, "teammates": shared.teammates,
+                       "sent": total("sent") + shared.exported as u64,
+                       "received": total("received") + shared.imported.len() as u64})
+            }
+            Err(e) => {
+                self.log_error(&format!("shared learning: {e}"));
+                let mut failed = previous.clone();
+                failed.insert("folder".into(), json!(folder));
+                failed.insert("problem".into(), json!(format!("The team folder could not be used ({e}).")));
+                failed.insert("lastTried".into(), json!(now));
+                Value::Object(failed)
+            }
+        };
+        self.state.insert("teamLearning".into(), status);
+        self.save_state(true)?;
+        self.write_report()
     }
 
     /// Re-fit a clean model over the whole history with the current tuning.

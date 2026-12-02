@@ -22,6 +22,7 @@ pub mod report;
 pub mod runtime;
 pub mod storage;
 pub mod support;
+pub mod team;
 pub mod watcher;
 
 pub use watcher::Watcher;

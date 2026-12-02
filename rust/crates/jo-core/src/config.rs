@@ -32,6 +32,8 @@ pub const OVERLAY_KEYS: &[&str] = &[
     "maxQueueSize",
     "refreshSeconds",
     "alertQueuesAsked",
+    "deskAutoConfigured",
+    "teamLearningFolder",
     "notificationsEnabled",
     "soundEnabled",
     "checkForUpdates",
@@ -381,6 +383,20 @@ mod tests {
         assert_eq!(on_disk["resolvedLabel"], "X");
         assert!(!on_disk.contains_key("lastX") && !on_disk.contains_key("lastY"));
         assert_eq!(on_disk["snapCorner"], "top-left");
+    }
+
+    #[test]
+    fn desk_setup_and_team_folder_are_owned_by_overlay() {
+        let (_d, path) = setup();
+        let mut cfg = obj(json!({"teamLearningFolder": "team-a", "deskAutoConfigured": true}));
+        save(&path, &cfg).unwrap();
+        cfg.insert("teamLearningFolder".into(), json!("team-b"));
+        save(&path, &cfg).unwrap();
+        assert_eq!(disk(&path)["teamLearningFolder"], "team-b");
+        assert_eq!(disk(&path)["deskAutoConfigured"], true);
+        cfg.insert("teamLearningFolder".into(), json!(""));
+        save(&path, &cfg).unwrap();
+        assert_eq!(disk(&path)["teamLearningFolder"], "");
     }
 
     #[test]

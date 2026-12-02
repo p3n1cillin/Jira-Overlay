@@ -53,7 +53,7 @@ impl Tray {
         let check = MenuItem::new("Check for updates", true, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
-        let learner_shown = root.join("TRIAGE_REPORT.md").is_file();
+        let learner_shown = crate::learner::report_available(root);
         menu.append(&show).ok()?;
         menu.append(&team).ok()?;
         if learner_shown {
@@ -111,7 +111,7 @@ impl Tray {
 
     /// "Learner report" appears only when the learner has written its report.
     pub fn refresh_learner_item(&mut self, root: &Path) {
-        let exists = root.join("TRIAGE_REPORT.md").is_file();
+        let exists = crate::learner::report_available(root);
         if exists == self.learner_shown {
             return;
         }

@@ -15,6 +15,7 @@ use jo_core::jql;
 use jo_jira::{Jira, Method, Retry, Transport};
 use serde_json::{Value, json};
 
+use crate::autoconfig::{self, Proposal};
 use crate::model::{Desk, Issue, Queue, Snapshot};
 use crate::stats;
 use crate::util;
@@ -85,16 +86,15 @@ impl Shared {
     /// Settings newer than the shared key list are merged in explicitly:
     /// the shared save would otherwise keep whatever copy is on disk.
     pub fn save(&self) {
-        let cfg = self.config();
         let path = self.config_path();
-        let mut result = config::save(&path, &cfg);
-        let extra: Config = crate::settings::EXTRA_KEYS
-            .iter()
-            .filter_map(|k| cfg.get(*k).map(|v| ((*k).to_owned(), v.clone())))
-            .collect();
-        if result.is_ok() && !extra.is_empty() {
-            result = config::save_keys(&path, &extra);
-        }
+        let result = self.read(|cfg| {
+            config::save(&path, cfg)?;
+            let extra: Config = crate::settings::EXTRA_KEYS
+                .iter()
+                .filter_map(|k| cfg.get(*k).map(|v| ((*k).to_owned(), v.clone())))
+                .collect();
+            if extra.is_empty() { Ok(()) } else { config::save_keys(&path, &extra) }
+        });
         if let Err(err) = result {
             util::log_error(&self.root, &format!("Could not save the configuration: {err}"));
         }
@@ -119,6 +119,10 @@ pub enum PollEvent {
     /// queue names. Carried in the event because the snapshot holding them
     /// is only sent after it.
     OfferAlertPicker(Vec<String>),
+    /// Settings filled on a new install.
+    DeskConfigured(Vec<String>),
+    /// Suggestions for the Settings panel that requested them.
+    DeskProposal { request: u64, proposal: Option<Box<Proposal>> },
     /// Several desks are accessible: ask which one (reply within 120 s).
     PickDesk { desks: Vec<Desk>, reply: Sender<Desk> },
 }
@@ -129,6 +133,7 @@ pub enum PollCmd {
     /// "Refresh now": poll queues and stats immediately (straight after the
     /// poll already running, if any).
     Refresh,
+    InspectDesk(u64),
     /// Settings were saved. During a poll this forces an immediate re-poll
     /// with fresh stats; `reset_sla` drops the "no such SLA field" latch.
     SettingsSaved {
@@ -281,24 +286,23 @@ impl Poller {
             cfg = self.shared.config();
         }
 
-        // Fast path: queue counts.
-        let r = self
-            .jira
-            .send(
-                Method::Get,
-                &format!("/rest/servicedeskapi/servicedesk/{sd}/queue"),
-                &[("includeCount", "true".into())],
-                None,
-                Duration::from_secs(10),
-                Retry::Once,
-            )
-            .map_err(|_| FetchError::Transient)?;
-        if !r.ok() {
-            return Err(FetchError::Http { status: r.status, retry_after: r.retry_after.clone() });
-        }
-        let body: Value =
-            serde_json::from_slice(&r.body).map_err(|e| FetchError::Other("JSONDecodeError", e.to_string()))?;
+        let body = self.queue_body(&sd)?;
         let every_queue = parse_queues(&body)?;
+        if !every_queue.is_empty() && autoconfig::wants_first_run(&cfg) {
+            let project = config::get_str(&cfg, "projectKey", "");
+            let proposal = autoconfig::propose(&autoconfig::inspect(&self.jira, project, &body));
+            // Settings could have been saved while Jira was answering.
+            if let Some(changes) = self
+                .shared
+                .update(|c| autoconfig::wants_first_run(c).then(|| autoconfig::apply_first_run(&proposal, c)))
+            {
+                self.shared.save();
+                if !changes.is_empty() {
+                    (self.emit)(PollEvent::DeskConfigured(changes));
+                }
+            }
+            cfg = self.shared.config();
+        }
 
         let skip: Vec<String> = util::cfg_strings(&cfg, "skipKeywords")
             .iter()
@@ -486,6 +490,35 @@ JQL: {jql}
         results.into_inner().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn queue_body(&self, desk: &str) -> Result<Value, FetchError> {
+        let r = self
+            .jira
+            .send(
+                Method::Get,
+                &format!("/rest/servicedeskapi/servicedesk/{desk}/queue"),
+                &[("includeCount", "true".into())],
+                None,
+                Duration::from_secs(10),
+                Retry::Once,
+            )
+            .map_err(|_| FetchError::Transient)?;
+        if !r.ok() {
+            return Err(FetchError::Http { status: r.status, retry_after: r.retry_after });
+        }
+        serde_json::from_slice(&r.body).map_err(|e| FetchError::Other("JSONDecodeError", e.to_string()))
+    }
+
+    fn inspect_desk(&self, request: u64) {
+        let cfg = self.shared.config();
+        let desk = jql::path_segment(&util::id_text(cfg.get("serviceDeskId")));
+        let proposal = self.queue_body(&desk).ok().and_then(|body| {
+            parse_queues(&body).ok()?;
+            let project = config::get_str(&cfg, "projectKey", "");
+            Some(Box::new(autoconfig::propose(&autoconfig::inspect(&self.jira, project, &body))))
+        });
+        (self.emit)(PollEvent::DeskProposal { request, proposal });
+    }
+
     /// Python `_discover_service_desk`: probe every desk, ask if several.
     fn discover_service_desk(&self) -> Option<Desk> {
         let r = self.get(&self.jira, "/rest/servicedeskapi/servicedesk", &[], 10)?;
@@ -556,6 +589,7 @@ JQL: {jql}
                 match commands.try_recv() {
                     // "Refresh now" during a poll: once more, stats too.
                     Ok(PollCmd::Refresh) => again = true,
+                    Ok(PollCmd::InspectDesk(request)) => self.inspect_desk(request),
                     Ok(PollCmd::SettingsSaved { reset_sla }) => {
                         self.settings_saved(reset_sla);
                         again = true;
@@ -574,6 +608,7 @@ JQL: {jql}
             match commands.recv_timeout(delay) {
                 // "Refresh now": queues and stats at once.
                 Ok(PollCmd::Refresh) => self.last_full_fetch = None,
+                Ok(PollCmd::InspectDesk(request)) => self.inspect_desk(request),
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(PollCmd::SettingsSaved { reset_sla }) => self.settings_saved(reset_sla),
                 Ok(PollCmd::Quit) | Err(RecvTimeoutError::Disconnected) => return,
@@ -675,7 +710,8 @@ mod tests {
 
     fn base() -> Config {
         json!({"domain": "x.atlassian.net", "email": "e", "token": "t", "projectKey": "SD",
-               "serviceDeskId": 1, "serviceDeskName": "D", "refreshSeconds": 86400})
+               "serviceDeskId": 1, "serviceDeskName": "D", "refreshSeconds": 86400,
+               "deskAutoConfigured": true})
         .as_object()
         .unwrap()
         .clone()
@@ -699,6 +735,8 @@ mod tests {
                 let name = match e {
                     PollEvent::Fetched(_) => "fetched",
                     PollEvent::OfferAlertPicker(_) => "picker",
+                    PollEvent::DeskConfigured(_) => "desk-configured",
+                    PollEvent::DeskProposal { .. } => "desk-proposal",
                     PollEvent::PickDesk { .. } => "pick-desk",
                 };
                 log.lock().unwrap().push(name.to_owned());
@@ -721,6 +759,75 @@ mod tests {
 
     fn open_closed() -> Value {
         json!([{"name": "Open", "id": 1, "issueCount": 4}, {"name": "Closed", "id": 2, "issueCount": 9}])
+    }
+
+    fn desk_jira() -> FakeJira {
+        FakeJira::new(|req| {
+            if req.url.ends_with("/queue") {
+                ok_json(json!({"values": [
+                    {"name": "Incoming", "id": 1, "issueCount": 0, "jql": "assignee is EMPTY AND statusCategory = New"},
+                    {"name": "Resolved", "id": 2, "issueCount": 3, "jql": "statusCategory = Done"}
+                ]}))
+            } else if req.url.ends_with("/search/jql") {
+                let issues: Vec<_> = (1..=30)
+                    .map(|n| json!({"key": format!("SD-{n}"), "fields": {"resolutiondate": "2026-11-30T09:00:00.000+0000"}}))
+                    .collect();
+                ok_json(json!({"issues": issues, "isLast": true}))
+            } else {
+                assert!(req.url.ends_with("/request/SD-1/sla"), "{req:?}");
+                ok_json(json!({"values": [{"name": "Time to resolution"}]}))
+            }
+        })
+    }
+
+    #[test]
+    fn first_poll_applies_and_persists_the_desk_defaults_once() {
+        let fake = desk_jira();
+        let mut cfg = base();
+        cfg.shift_remove(autoconfig::DONE_KEY);
+        let mut r = rig(cfg, &fake);
+        r.poller.fetch_cycle();
+        assert_eq!(*r.events.lock().unwrap(), ["desk-configured"]);
+        assert_eq!(r.poller.data.alert_queue_ids["Incoming"], "1");
+        assert_eq!(r.poller.data.queues.len(), 1);
+        let saved = config::load(&r.poller.shared.config_path()).unwrap();
+        assert_eq!(saved["alertQueues"], json!(["Incoming"]));
+        assert_eq!(saved["trayBadgeQueue"], "Incoming");
+        assert_eq!(saved["hiddenQueues"], json!(["Resolved"]));
+        assert_eq!(saved["slaField"], "Time to resolution");
+        assert_eq!(saved["weekendsOff"], true);
+        assert_eq!(saved[autoconfig::DONE_KEY], true);
+
+        r.poller.fetch_cycle();
+        assert_eq!(*r.events.lock().unwrap(), ["desk-configured"]);
+        assert_eq!(fake.requests().iter().filter(|r| r.url.ends_with("/search/jql")).count(), 1);
+    }
+
+    #[test]
+    fn an_existing_install_can_request_a_proposal_without_saving_it() {
+        let fake = desk_jira();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = base();
+        cfg.shift_remove(autoconfig::DONE_KEY);
+        cfg.insert("alertQueuesAsked".into(), json!(true));
+        cfg.insert("trayBadgeQueue".into(), json!(""));
+        let shared = Arc::new(Shared::new(dir.path(), cfg.clone()));
+        let (tx, rx) = mpsc::channel();
+        let mut poller = Poller::new(shared.clone(), fake.make(), Box::new(move |event| tx.send(event).unwrap()));
+        poller.last_full_fetch = Some(Instant::now());
+        poller.fetch_cycle();
+        assert_eq!(fake.requests().len(), 1);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(shared.config(), cfg);
+
+        poller.inspect_desk(7);
+        let PollEvent::DeskProposal { request, proposal: Some(p) } = rx.try_recv().unwrap() else {
+            panic!("expected a desk proposal");
+        };
+        assert_eq!(request, 7);
+        assert_eq!(p.alert_queues, ["Incoming"]);
+        assert_eq!(shared.config(), cfg);
+        assert!(!shared.config_path().exists());
     }
 
     #[test]
