@@ -61,7 +61,7 @@ impl Suggestions {
 
 /// Python `datetime.fromisoformat` for the shapes the learner writes.
 /// Naive stamps are local time.
-fn parse_iso(text: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_iso(text: &str) -> Option<DateTime<Utc>> {
     let text = text.trim();
     if let Ok(stamp) = DateTime::parse_from_rfc3339(text) {
         return Some(stamp.with_timezone(&Utc));
