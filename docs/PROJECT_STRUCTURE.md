@@ -42,6 +42,17 @@ then freshly installs locked wheels into the staged runtime. A `._pth` file
 isolates it from `PYTHONPATH`, Python registry paths and other users' packages.
 Tk, TLS, timezone data and all runtime imports are tested before packaging.
 
+To test a build on a PC that already has Jira Overlay (an upgrade, a repair and
+refusing an older build, keeping the PC's data), use the upgrade-only mode. It
+leaves the new build installed, so pass the public key the build was made with:
+
+```powershell
+python installer/smoke_test_native.py --upgrade-installed <new Setup.exe> --update-key <update-signing.pub> --older <older Setup.exe>
+```
+
+It never uninstalls the app. The full test does, so it refuses to run where the
+app is installed.
+
 Native installer smoke tests use a clean Windows CI account: fresh install,
 old-ZIP migration, upgrade/repair, data-retaining uninstall and reinstall. They
 refuse to run if a real companion or native installation already exists.

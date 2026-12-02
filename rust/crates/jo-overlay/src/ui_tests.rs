@@ -202,7 +202,7 @@ fn round_trip() -> Value {
 }
 
 #[test]
-fn saving_settings_unchanged_rewrites_nothing() {
+fn saving_settings_unchanged_alters_nothing_already_stored() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(config::FILE_NAME);
     fs::write(&path, round_trip().to_string()).unwrap();
@@ -217,14 +217,14 @@ fn saving_settings_unchanged_rewrites_nothing() {
     let after = after.as_object().unwrap();
     let before = round_trip();
     let before = before.as_object().unwrap();
-    let mut drift: Vec<&String> = before
-        .keys()
-        .chain(after.keys())
-        .filter(|k| !["token", "tokenProtected"].contains(&k.as_str()))
-        .filter(|k| before.get(*k) != after.get(*k))
-        .collect();
-    drift.dedup();
-    assert!(drift.is_empty(), "saving Settings unchanged rewrites nothing: {drift:?}");
+    let drift: Vec<&String> = before.keys().filter(|k| *k != "token" && before.get(*k) != after.get(*k)).collect();
+    assert!(drift.is_empty(), "saving Settings unchanged alters nothing: {drift:?}");
+    // What it adds: the settings that were on screen without a stored value.
+    let shown = |k: &str| crate::settings::EXTRA_KEYS.contains(&k) || ["weekendsOff", "checkForUpdates"].contains(&k);
+    let added = after.keys().filter(|k| !before.contains_key(*k) && *k != "tokenProtected");
+    let odd: Vec<&String> = added.filter(|k| !shown(k)).collect();
+    assert!(odd.is_empty(), "and adds only what it showed: {odd:?}");
+    assert_eq!((&after["motionProfile"], &after["theme"]), (&json!("Balanced"), &json!("System")));
     assert_eq!(after["autoInstallUpdates"], false);
     assert_eq!(config::load(&path).unwrap()["token"], "SECRET", "the token still round-trips");
     assert_eq!(f.platform.with(|r| r.startup.clone()), [false], "the startup choice is applied on save");
@@ -476,19 +476,24 @@ fn settings_are_opaque_and_a_saved_transparency_applies_at_once() {
     assert_eq!(f.app().st.alpha, 1.0, "Settings never show the desktop through their text");
     f.app().settings.as_mut().unwrap().form.alpha = 0.6;
     f.click("✓  Save");
-    std::thread::sleep(crate::state::FADE.max(crate::app::SETTINGS_MS));
+    finish_opening(&mut f);
     f.steps(3);
     assert!(!f.app().st.in_settings);
     assert!((f.app().st.alpha - 0.6).abs() < 1e-6, "the new transparency, without a hide/show: {}", f.app().st.alpha);
 }
 
-/// Run frames until the Settings fade-through is over.
+/// Run frames until the Settings fade-through (either way) is over. The
+/// window only ever changes size or place while it is invisible.
 fn finish_opening(f: &mut Fixture) {
     let until = Instant::now() + Duration::from_secs(5);
     while f.app().opening.is_some() {
         assert!(Instant::now() < until, "the opening finishes");
         std::thread::sleep(Duration::from_millis(5));
+        let before = f.app().rect;
         f.steps(1);
+        let app = f.app();
+        assert!(app.rect == before || app.opening.is_none_or(|o| o.phase != OpenPhase::Out), "moved while visible");
+        assert!(app.rect == before || app.st.alpha < 0.3, "moved at alpha {}", app.st.alpha);
     }
 }
 
@@ -549,14 +554,22 @@ fn opening_settings_fades_through_to_the_settings_rect() {
     tick(&mut f, 1);
     assert!(f.app().opening.is_none());
     assert_eq!((f.app().st.alpha, f.app().rect), (1.0, target), "opaque at the settings rect");
-    assert!(!f.app().st.geom_animating && f.app().geom.is_none());
+    assert!(!f.app().st.geom_animating);
     f.steps(1);
     assert!(f.app().st.in_settings && f.has_text("Reconfigure credentials…"));
 
-    // Closing still collapses (smoothly: a shrink never exposes new area).
+    // Closing is the same the other way: nothing moves while it can be seen.
     f.app().toggle_settings();
-    assert!(f.app().geom.as_ref().is_some_and(|g| g.closing && g.to == compact));
-    std::thread::sleep(crate::app::SETTINGS_MS.max(crate::state::FADE));
+    let close = f.app().opening.unwrap();
+    assert!(!close.to_settings && close.target == compact && close.phase == OpenPhase::Out);
+    assert!(f.app().rect == target && f.app().showing_settings(), "the Settings fade out first");
+    f.app().close_settings();
+    assert_eq!(f.app().opening.unwrap().began, close.began, "closing again does not start it over");
+    age_opening(&mut f, OPEN_OUT);
+    tick(&mut f, 1);
+    assert_eq!((f.app().st.alpha, f.app().rect), (0.0, compact), "jumped while invisible");
+    assert!(!f.app().showing_settings());
+    finish_opening(&mut f);
     f.steps(3);
     assert_eq!((f.app().rect, f.app().st.alpha), (compact, 0.8));
     assert!(f.app().settings.is_none() && f.has_text("Open 3"));
@@ -567,7 +580,7 @@ fn reduced_motion_opens_settings_at_once() {
     let (mut f, compact) = translucent_overlay();
     f.app().st.motion = false;
     f.app().toggle_settings();
-    assert!(f.app().opening.is_none() && f.app().geom.is_none());
+    assert!(f.app().opening.is_none());
     assert_ne!(f.app().rect, compact);
     assert_eq!(f.app().st.alpha, 1.0);
     assert!(f.app().showing_settings());
@@ -577,19 +590,24 @@ fn reduced_motion_opens_settings_at_once() {
 }
 
 #[test]
-fn closing_settings_mid_opening_goes_straight_back() {
-    // While still fading out: the window never moved.
+fn closing_settings_mid_opening_carries_on_from_where_it_is() {
+    // While still fading out: the window never moves, and the alpha turns
+    // round from where it is.
     let (mut f, compact) = translucent_overlay();
     f.app().toggle_settings();
-    f.steps(1);
+    age_opening(&mut f, OPEN_OUT / 4);
+    tick(&mut f, 1);
+    let alpha = f.app().st.alpha;
+    assert!(alpha > 0.0 && alpha < 0.8);
     f.app().toggle_settings();
-    assert!(f.app().opening.is_none() && f.app().geom.is_none() && f.app().settings.is_none());
-    assert!(!f.app().st.in_settings && !f.app().st.geom_animating);
-    assert_eq!(f.app().rect, compact);
-    std::thread::sleep(crate::state::FADE);
+    assert_eq!((phase(&mut f), f.app().rect), (Some(OpenPhase::In), compact));
+    assert!(!f.app().showing_settings() && f.has_text("Open 3"));
+    tick(&mut f, 1);
+    assert!((f.app().st.alpha - alpha).abs() < 0.25, "{alpha} then {}", f.app().st.alpha);
+    finish_opening(&mut f);
     f.steps(3);
-    assert_eq!(f.app().st.alpha, 0.8, "back to its own transparency, not stuck");
-    assert!(f.has_text("Open 3"));
+    assert!(!f.app().st.in_settings && !f.app().st.geom_animating && f.app().settings.is_none());
+    assert_eq!((f.app().rect, f.app().st.alpha), (compact, 0.8), "back to its own transparency");
 
     // While invisible at the settings rect: straight back to compact.
     f.app().toggle_settings();
@@ -597,20 +615,30 @@ fn closing_settings_mid_opening_goes_straight_back() {
     tick(&mut f, 1);
     assert_eq!(phase(&mut f), Some(OpenPhase::Hold));
     f.app().toggle_settings();
-    assert_eq!(f.app().rect, compact);
-    assert!(f.app().opening.is_none() && f.app().geom.is_none());
-    std::thread::sleep(crate::state::FADE);
+    assert_eq!((f.app().rect, f.app().st.alpha), (compact, 0.0));
+    finish_opening(&mut f);
     f.steps(3);
-    assert_eq!(f.app().st.alpha, 0.8);
+    assert_eq!((f.app().rect, f.app().st.alpha), (compact, 0.8));
 
-    // Once fading in: the usual collapse.
+    // Once fading in: out again first, and reopening meanwhile brings the
+    // Settings back without moving the window.
     f.app().toggle_settings();
+    let target = f.app().opening.unwrap().target;
     age_opening(&mut f, OPEN_OUT);
     tick(&mut f, 1 + OPEN_HOLD_FRAMES as usize);
+    age_opening(&mut f, OPEN_IN / 2);
+    tick(&mut f, 1);
     assert_eq!(phase(&mut f), Some(OpenPhase::In));
     f.app().toggle_settings();
-    assert!(f.app().opening.is_none() && f.app().geom.as_ref().is_some_and(|g| g.closing));
-    std::thread::sleep(crate::app::SETTINGS_MS.max(crate::state::FADE));
+    assert_eq!((phase(&mut f), f.app().rect), (Some(OpenPhase::Out), target));
+    assert!(f.app().showing_settings());
+    f.app().toggle_settings();
+    assert_eq!((phase(&mut f), f.app().rect), (Some(OpenPhase::In), target));
+    finish_opening(&mut f);
+    assert!(f.app().st.in_settings && f.app().showing_settings());
+    assert_eq!((f.app().rect, f.app().st.alpha), (target, 1.0));
+    f.app().toggle_settings();
+    finish_opening(&mut f);
     f.steps(3);
     assert_eq!((f.app().rect, f.app().st.alpha), (compact, 0.8));
     assert!(f.app().settings.is_none());
@@ -946,7 +974,7 @@ fn new_settings_save_and_take_effect() {
     assert_eq!(saved["theme"], "Light");
     assert_eq!(saved["slaAtRiskMinutes"], 60);
     assert_eq!(saved["hotkey"], "Off");
-    assert!(!saved.contains_key("slaAtRiskToast"), "untouched settings stay unwritten");
+    assert_eq!(saved["slaAtRiskToast"], true, "the others are stored as they were shown");
     f.steps(2);
     assert!(crate::theme::c::is_light(), "the light palette is applied right away");
     assert_eq!(f.harness.ctx.global_style().visuals.panel_fill, crate::theme::c::LIGHT.bg);
@@ -1578,6 +1606,31 @@ fn new_tickets_raise_a_card_that_opens_quick_view() {
 }
 
 #[test]
+fn a_settled_card_draws_by_itself_and_still_works() {
+    let label = "New ticket in Open · SD-2 Printer SD-2";
+    let card = || {
+        let mut f = fixture(wiring_config());
+        f.app().cards.windowless = true;
+        f.steps(2);
+        new_ticket_snapshots(&mut f);
+        f.steps(4);
+        assert!(f.app().cards.paints()[0].1 > 2, "past the first paints: {:?}", f.app().cards.paints());
+        f
+    };
+    let mut f = card();
+    assert!(f.has_text(label), "still shown");
+    f.click(label);
+    assert_eq!(f.app().quick.as_ref().map(|q| q.key.as_str()), Some("SD-2"), "a click opens the ticket");
+
+    let mut f = card();
+    f.harness.get_by_label(label).hover();
+    f.steps(2);
+    f.click("Close notification");
+    f.steps(2);
+    assert!(f.app().quick.is_none() && f.app().cards.stack.visible().is_empty(), "and ✕ only closes it");
+}
+
+#[test]
 fn cards_close_on_their_x_and_respect_settings_and_quiet_hours() {
     let mut f = fixture(wiring_config());
     f.steps(2);
@@ -1817,7 +1870,7 @@ fn smart_alerts_raise_cards_unless_snoozed_or_switched_off() {
 }
 
 #[test]
-fn the_new_settings_save_only_when_changed() {
+fn the_new_settings_are_saved_as_shown() {
     let mut f = fixture(wiring_config());
     f.steps(2);
     f.click("Settings");
@@ -1827,9 +1880,10 @@ fn the_new_settings_save_only_when_changed() {
     f.click("✓  Save");
     let saved = config::load(&f.dir.path().join(config::FILE_NAME)).unwrap();
     assert_eq!(saved["alertMentions"], false);
-    for key in ["alertAssigned", "alertReplies", "alertMineAtRisk", "searchHotkey"] {
-        assert!(!saved.contains_key(key), "{key} untouched, not written");
+    for key in ["alertAssigned", "alertReplies", "alertMineAtRisk"] {
+        assert_eq!(saved[key], true, "{key}, as shown");
     }
+    assert_eq!(saved["searchHotkey"], "Ctrl+Alt+K");
 }
 
 #[test]
@@ -1857,4 +1911,205 @@ fn the_trend_rows_fit_inside_the_overlay_window() {
 
 fn widgets_trend(ui: &mut egui::Ui, rows: &[(String, Option<u8>, Option<String>)]) {
     crate::widgets::trend_bars(ui, rows, |_| egui::Color32::GREEN);
+}
+
+/// A visible overlay that eases its resizes, with `queues` queues and Mine.
+fn resizing_overlay(queues: usize) -> Fixture {
+    let mut f = fixture(wiring_config());
+    f.steps(2);
+    let names: Vec<String> = (0..queues).map(|i| format!("Queue {i}")).collect();
+    let rows: Vec<(&str, u64)> = names.iter().map(|n| (n.as_str(), 3)).collect();
+    f.feed(snapshot(&rows, &[]));
+    let tx = f.app().tx.clone();
+    tx.send(mine_update(my_tickets(), vec![])).unwrap();
+    f.steps(3);
+    f.app().st.visible = true;
+    f.app().st.mapped = true;
+    f.app().smooth_resize = true;
+    f.steps(2);
+    f
+}
+
+/// Step until the resize settles; every rect on the way.
+fn rects_until_settled(f: &mut Fixture) -> Vec<crate::placement::Rect> {
+    let mut seen = vec![f.app().rect];
+    let give_up = Instant::now() + Duration::from_secs(5);
+    loop {
+        f.steps(1);
+        let now = Instant::now();
+        let app = f.app();
+        seen.push(app.rect);
+        if !app.morph.running() {
+            break;
+        }
+        assert!(now < give_up, "the resize never settled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    f.steps(2);
+    seen.push(f.app().rect);
+    seen
+}
+
+fn assert_smooth(seen: &[crate::placement::Rect], what: &str) {
+    let (first, last) = (seen[0], *seen.last().unwrap());
+    assert_ne!(first.h, last.h, "{what}: the height changes");
+    let way = (last.h - first.h).signum();
+    assert!(seen.windows(2).all(|w| (w[1].h - w[0].h) * way >= 0), "{what}: one direction only: {seen:?}");
+    assert!(seen.iter().any(|r| r.h != first.h && r.h != last.h), "{what}: passes through sizes between: {seen:?}");
+    assert!(
+        seen.iter().all(|r| r.y + r.h == first.y + first.h && r.x == first.x && r.w == first.w),
+        "{what}: the bottom-right corner never moves: {seen:?}"
+    );
+}
+
+#[test]
+fn switching_between_all_and_mine_resizes_smoothly_both_ways() {
+    for queues in [12, 60] {
+        let mut f = resizing_overlay(queues);
+        let all = f.app().rect;
+        f.app().set_mine_view(true);
+        assert_smooth(&rects_until_settled(&mut f), "All to Mine");
+        f.app().set_mine_view(false);
+        assert_smooth(&rects_until_settled(&mut f), "Mine to All");
+        assert_eq!(f.app().rect, all, "back to exactly the same place ({queues} queues)");
+        assert!(f.has_text("Quit"));
+    }
+}
+
+#[test]
+fn the_at_risk_line_and_queue_changes_resize_smoothly() {
+    let mut f = resizing_overlay(4);
+    let mut snap = snapshot(&[("Queue 0", 3), ("Queue 1", 3), ("Queue 2", 3), ("Queue 3", 3)], &[]);
+    snap.at_risk = Some(crate::model::AtRisk { count: 1, tickets: vec![("SD-1".into(), None)], breach_at_ms: None });
+    let before = f.app().rect;
+    let tx = f.app().tx.clone();
+    tx.send(UiEvent::Poll(PollEvent::Fetched(Box::new(snap)))).unwrap();
+    let mut seen = rects_until_settled(&mut f);
+    seen.insert(0, before);
+    assert_smooth(&seen, "the at-risk line");
+    let before = f.app().rect;
+    tx.send(UiEvent::Poll(PollEvent::Fetched(Box::new(snapshot(&[("Queue 0", 3)], &[]))))).unwrap();
+    let mut seen = rects_until_settled(&mut f);
+    seen.insert(0, before);
+    assert_smooth(&seen, "fewer queues");
+}
+
+#[test]
+fn resizes_are_instant_with_animations_off_or_hidden() {
+    for hidden in [false, true] {
+        let mut f = resizing_overlay(12);
+        let before = f.app().rect.h;
+        if hidden {
+            f.app().st.mapped = false;
+        } else {
+            f.app().st.motion = false;
+        }
+        f.app().set_mine_view(true);
+        f.steps(1);
+        let after = f.app().rect.h;
+        assert!(after < before && !f.app().morph.running(), "hidden: {hidden}");
+        f.steps(2);
+        assert_eq!(f.app().rect.h, after, "hidden: {hidden}");
+    }
+}
+
+#[test]
+fn settings_opened_mid_resize_return_to_the_final_size() {
+    let mut f = resizing_overlay(12);
+    f.app().set_mine_view(true);
+    let settled = rects_until_settled(&mut f).pop().unwrap();
+    f.app().set_mine_view(false);
+    rects_until_settled(&mut f);
+    f.app().set_mine_view(true);
+    f.steps(1);
+    assert!(f.app().morph.running() && f.app().rect != settled);
+    f.app().toggle_settings();
+    f.app().close_settings_now();
+    assert_eq!(f.app().rect, settled, "not a size it was passing through");
+}
+
+#[test]
+fn hidden_tickets_cannot_be_clicked_but_the_switch_can() {
+    let mut f = resizing_overlay(12);
+    f.app().set_mine_view(true);
+    f.steps(2);
+    assert!(f.app().morph.hides_text());
+    f.harness.get_by_label("SD-4 VPN for new starter").click();
+    f.steps(2);
+    assert!(f.app().morph.hides_text() && f.app().quick.is_none(), "not on show yet: no click");
+    f.harness.get_by_label("All queues").click();
+    f.steps(2);
+    assert!(!f.app().mine.showing(), "but changing your mind works at once");
+    rects_until_settled(&mut f);
+    f.app().set_mine_view(true);
+    rects_until_settled(&mut f);
+    f.click("SD-4 VPN for new starter");
+    assert!(f.app().quick.is_some(), "and once it shows, it opens");
+}
+
+#[test]
+fn a_theme_change_never_stalls_however_close_its_frames_are() {
+    use eframe::egui::{Context, RawInput};
+    // Not the PC's own theme: from light, a change to light is no change.
+    let mut cfg = wiring_config();
+    cfg["theme"] = json!("Dark");
+    let mut f = fixture(cfg);
+    let ctx = Context::default();
+    let app = f.app();
+    app.st.visible = true;
+    app.st.mapped = true;
+    // One frame at `time`: is another wanted at once?
+    let frame = |app: &mut OverlayApp<'static>, time: f64| {
+        let mut out = ctx.run_ui(RawInput { time: Some(time), ..Default::default() }, |ui| {
+            // Only the theme, so every frame asked for is asked for by it.
+            app.ensure_style(ui.ctx());
+            app.follow_theme(ui.ctx(), Instant::now());
+        });
+        out.textures_delta.clear();
+        out.viewport_output.values().any(|v| v.repaint_delay.is_zero())
+    };
+    // Past egui's own first frames.
+    for i in 0..8 {
+        frame(app, f64::from(i) * 0.1);
+    }
+    assert!(!frame(app, 1.0), "quiet before it starts");
+    let dark = crate::theme::c::palette();
+    app.shared().update(|c| c.insert("theme".into(), json!("Light")));
+    app.theme_dirty = true;
+    assert!(frame(app, 2.0));
+    for i in 1..6 {
+        assert!(frame(app, 2.0 + f64::from(i) * 1e-5), "frame {i}, ten microseconds later, still asks for the next");
+    }
+    assert_eq!(crate::theme::c::palette(), dark, "no colour had moved: the case that used to stall");
+    frame(app, 2.1);
+    let mid = crate::theme::c::palette();
+    assert!(mid != dark && mid != crate::theme::c::LIGHT, "under way");
+    for i in 0..5 {
+        frame(app, 4.0 + f64::from(i) * 0.1);
+    }
+    assert_eq!(crate::theme::c::palette(), crate::theme::c::LIGHT);
+    assert!(!frame(app, 5.0), "and quiet once it is done");
+    crate::theme::c::set_light(false);
+}
+
+#[test]
+fn saving_settings_keeps_the_rows_and_comes_back_at_the_new_size() {
+    let (mut f, compact) = translucent_overlay();
+    f.app().toggle_settings();
+    finish_opening(&mut f);
+    {
+        let form = &mut f.app().settings.as_mut().unwrap().form;
+        form.width = 320;
+        form.compact_rows = true;
+    }
+    f.app().save_settings();
+    assert!(!f.app().st.rows.is_empty(), "the rows stay until new ones arrive");
+    // (This also checks that nothing moves while it can be seen.)
+    finish_opening(&mut f);
+    let back = f.app().rect;
+    assert!(f.has_text("Open 3"));
+    assert!(back.w > compact.w && back.h < compact.h, "wider and more compact: {compact:?} then {back:?}");
+    assert_eq!((back.x + back.w, back.y + back.h), (compact.x + compact.w, compact.y + compact.h), "in its corner");
+    f.steps(4);
+    assert_eq!(f.app().rect, back, "and it was right the first time");
 }

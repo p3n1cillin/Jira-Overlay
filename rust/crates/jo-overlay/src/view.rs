@@ -9,9 +9,13 @@ use eframe::egui::{
 };
 
 use crate::app::OverlayApp;
+use crate::counter;
 use crate::hotkey;
+use crate::motion;
 use crate::placement;
 use crate::platform;
+use crate::profile::{self, Profile, Token, token};
+use crate::reveal;
 use crate::settings::{AT_RISK_CHOICES, REFRESH_CHOICES};
 use crate::state::{RowView, Tone};
 use crate::theme::{self, Icon, c};
@@ -112,13 +116,13 @@ impl OverlayApp<'_> {
     pub fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let now = Instant::now();
+        self.painted_frame();
         self.ensure_style(&ctx);
         self.ppp = ctx.pixels_per_point();
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
             // Alt+F4 on the overlay is a Quit, as WM_DELETE_WINDOW was.
             self.quit(&ctx);
         }
-        self.tick_geometry();
 
         // Window drag: tracked in screen pixels, because the window moves
         // under the pointer and egui's own positions are window-relative.
@@ -150,8 +154,8 @@ impl OverlayApp<'_> {
         self.header(&mut body, &mut actions);
         widgets::divider(&mut body, 5.0, 5.0);
         let in_settings = self.showing_settings();
-        // Settings and the compact view fade in as they take over (opening,
-        // the window's own fade-in already does it for Settings).
+        // Settings and the compact view fade in as they take over, unless
+        // the window's own fade is already doing it.
         let settings_t = ctx.animate_bool_with_time_and_easing(
             Id::unique("settings-fade"),
             in_settings,
@@ -163,16 +167,32 @@ impl OverlayApp<'_> {
             body.multiply_opacity(if opening { 1.0 } else { settings_t.max(0.05) });
             self.settings_view(&mut body, &mut actions);
         } else {
-            body.multiply_opacity((1.0 - settings_t).max(0.05));
+            let closing = self.opening.is_some();
+            body.multiply_opacity(if closing { 1.0 } else { (1.0 - settings_t).max(0.05) });
             let top = body.cursor().top();
-            self.compact(&mut body, &mut actions, now);
+            let layer = body.layer_id();
+            let start = reveal::mark(&ctx, layer);
+            let mut below = Actions::default();
+            self.compact(&mut body, &mut below, now);
             let used = body.cursor().top() - top;
             // Header and divider above, the padding around (the window
             // adds 2 points to what it is given).
             let header_h = top - inner.top();
             let content = used + header_h + 2.0 * grid::PAD_Y - 2.0;
             self.chrome_h = content - self.rows_h;
-            self.after_compact_frame(content);
+            // Nothing that isn't on show can be clicked.
+            if !self.morph.hides_text() {
+                let Actions { view, settings, drag_press, snap_nearest, open_desk, .. } = actions;
+                actions = Actions {
+                    view,
+                    settings,
+                    open_desk: open_desk || below.open_desk,
+                    drag_press: drag_press || below.drag_press,
+                    snap_nearest: snap_nearest || below.snap_nearest,
+                    ..below
+                };
+            }
+            self.morph_compact(&ctx, layer, start, content, now);
         }
 
         if pressed && actions.drag_press && (!in_settings || self.drag.is_none()) {
@@ -273,7 +293,21 @@ impl OverlayApp<'_> {
             glyph: gear_glyph,
             active: None,
         };
-        let gear_resp = gear.show_at(ui, gear_rect, Id::unique("gear")).on_hover_text(tip);
+        // The gear turns into the ✕ and back.
+        let to = if self.showing_settings() { 1.0 } else { 0.0 };
+        let swap = motion::follow(ui.ctx(), Id::unique("gear-swap"), to, token::REST_T, Token::Navigate.drive());
+        let gear_resp = gear
+            .show_with(ui, gear_rect, Id::unique("gear"), |p, centre, size, colour| {
+                let turn = swap * std::f32::consts::FRAC_PI_2;
+                for (icon, shown, turn) in
+                    [(Icon::Settings, 1.0 - swap, turn), (Icon::Close, swap, turn - std::f32::consts::FRAC_PI_2)]
+                {
+                    if shown > 0.0 {
+                        widgets::paint_icon_turned(p, icon, centre, size, theme::alpha(colour, shown), turn);
+                    }
+                }
+            })
+            .on_hover_text(tip);
         if update && !self.st.in_settings {
             // The update notice: a small accent dot on the gear.
             let dot = gear_centre + vec2(5.0, -5.0);
@@ -319,6 +353,25 @@ impl OverlayApp<'_> {
     }
 
     fn compact(&mut self, ui: &mut Ui, a: &mut Actions, now: Instant) {
+        let full = ui.max_rect();
+        let (top, width) = (ui.cursor().min, ui.available_width());
+        // Room for any height: a list that scrolls must get its full height
+        // at once, not be limited by the window before it has grown.
+        let room = Rect::from_min_size(top, vec2(width, 100_000.0));
+        let mut list = ui.new_child(UiBuilder::new().max_rect(room).layout(Layout::top_down(egui::Align::Min)));
+        list.spacing_mut().item_spacing = Vec2::ZERO;
+        self.body(&mut list, full, a, now);
+        let height = list.cursor().top() - top.y;
+        ui.allocate_space(vec2(width, height));
+        widgets::divider(ui, 5.0, 4.0);
+        self.status_row(ui, a);
+        self.at_risk_row(ui, a, now);
+        widgets::divider(ui, 4.0, 3.0);
+        self.footer(ui, a, now);
+    }
+
+    /// The error, the Mine list or the queue rows.
+    fn body(&mut self, ui: &mut Ui, full: Rect, a: &mut Actions, now: Instant) {
         let width = ui.available_width();
         if let Some(err) = self.st.body_error.clone() {
             // The rows are gone: so are their popups (a preview left open
@@ -375,7 +428,6 @@ impl OverlayApp<'_> {
                     out.state.clamped_offset().y.min(EDGE_FADE) / EDGE_FADE,
                     (max - out.state.clamped_offset().y).clamp(0.0, EDGE_FADE) / EDGE_FADE,
                 );
-                let full = ui.max_rect();
                 let bg_at = |y: f32| {
                     theme::lerp(c::bg_top(), c::bg(), ((y - full.top()) / full.height().max(1.0)).clamp(0.0, 1.0))
                 };
@@ -402,12 +454,6 @@ impl OverlayApp<'_> {
             self.alert_hover(ui, alert_hovered);
             self.preview_hover(ui.ctx(), plain_hovered, now);
         }
-
-        widgets::divider(ui, 5.0, 4.0);
-        self.status_row(ui, a);
-        self.at_risk_row(ui, a, now);
-        widgets::divider(ui, 4.0, 3.0);
-        self.footer(ui, a, now);
     }
 
     /// The queue rows: the list fades in once when the overlay appears or
@@ -426,26 +472,29 @@ impl OverlayApp<'_> {
         let width = ui.available_width();
         let (row_h, chip_h) =
             if compact { (grid::ROW_H_COMPACT, grid::CHIP_H_COMPACT) } else { (grid::ROW_H, grid::CHIP_H) };
-        // The list's identity (which rows, in which order) without building
-        // a string of every name each frame.
-        let key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            rows.iter().for_each(|r| r.name.hash(&mut h));
-            (h.finish(), self.st.shows)
-        };
-        let (_, shown) = theme::transition(&ctx, Id::unique("rows-reveal"), key, None, REVEAL, theme::ease_out);
+        // The whole list comes in only when the overlay itself does; after
+        // that, only a row that is new fades in.
+        let shows = self.st.shows;
+        let (_, shown) = theme::transition(&ctx, Id::unique("rows-reveal"), shows, None, REVEAL, theme::ease_out);
+        let list_top = ui.cursor().top();
         let radius = CornerRadius::same(theme::R_BUTTON);
         let name_font = theme::regular(9.0);
         let count_font = theme::bold(8.0);
         for row in rows {
-            let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-            if !ui.is_rect_visible(rect) {
+            let (place, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+            // A row that changed places glides there; its hit area is
+            // already there. Measured from the list, so scrolling is free.
+            let id = Id::unique(("queue-row", &row.name));
+            let y = place.top() - list_top;
+            let drawn = motion::follow(&ctx, id.with("y"), y, token::REST_PX, Token::Layout.drive());
+            let entered = motion::follow_from(&ctx, id.with("in"), 0.0, 1.0, token::REST_T, Token::Part.drive());
+            let rect = place.translate(vec2(0.0, drawn - y));
+            if !ui.is_rect_visible(rect) && !ui.is_rect_visible(place) {
                 continue;
             }
             let hover = widgets::hover_t(ui, &resp);
             let mut p = ui.painter().clone();
-            p.set_opacity(shown);
+            p.set_opacity(shown * entered);
             // Tints reach a little past the text edges, into the padding.
             let tint = rect.expand2(vec2(grid::TINT_OUT, 0.0));
             if hover > 0.0 {
@@ -469,6 +518,7 @@ impl OverlayApp<'_> {
             let count = count_text(row.count);
             let figures = widgets::figures_width(&p, &count, &count_font);
             let chip_w = (figures + 12.0).max(24.0).round();
+            let chip_w = motion::follow(&ctx, id.with("chip-w"), chip_w, token::REST_PX, Token::Count.drive());
             let chip = Rect::from_min_size(
                 pos2(rect.right() - chip_w, (rect.center().y - chip_h / 2.0).round()),
                 vec2(chip_w, chip_h),
@@ -480,8 +530,12 @@ impl OverlayApp<'_> {
                 (false, true) => (theme::lerp(c::badge(), c::flash(), flash), c::fg_bright()),
                 (_, false) => (theme::lerp(c::badge(), c::flash(), flash), c::fg_dim()),
             };
+            let [fill, fg] = [("fill", fill), ("fg", fg)]
+                .map(|(part, colour)| motion::follow(&ctx, id.with(part), colour, 0.5, Token::Hover.drive()));
             p.rect_filled(chip, CornerRadius::same(theme::R_CHIP), fill);
-            widgets::figures(&p, optical_centre(chip, &count_font), Align2::CENTER_CENTER, &count, &count_font, fg);
+            let centre = optical_centre(chip, &count_font);
+            let number = (row.count, count.as_str());
+            counter::roll(&ctx, &p, id.with("count"), centre, Align2::CENTER_CENTER, number, &count_font, fg);
             // The name: cut to the room the chip leaves, full name on hover.
             let room = (chip.left() - 8.0 - rect.left()).max(20.0);
             let label = widgets::elided(ui, &row.name, &name_font, room);
@@ -558,9 +612,12 @@ impl OverlayApp<'_> {
         let sla_pct = self.st.sla.as_ref().and(self.st.snap.sla_compliance);
         if let (Some((_, tone)), Some(pct)) = (&self.st.sla, sla_pct) {
             let pct_text = format!("{pct}%");
-            let drawn =
-                widgets::figures(&p, pos2(right, y), Align2::RIGHT_CENTER, &pct_text, &figure_font, tone_color(*tone));
-            right = drawn.left() - 4.0;
+            let id = Id::unique("sla-figure");
+            let tone = motion::follow(ui.ctx(), id.with("tone"), tone_color(*tone), 0.5, Token::Part.drive());
+            let number = (u64::try_from(pct).unwrap_or(0), pct_text.as_str());
+            let at = pos2(right, y);
+            let drawn = counter::roll(ui.ctx(), &p, id, at, Align2::RIGHT_CENTER, number, &figure_font, tone);
+            right = drawn.rect.left() - 4.0;
             let caption = widgets::text_size(ui, "SLA", &label_font).x;
             if right - caption > rect.left() + 96.0 {
                 let sla = p.text(pos2(right, y), Align2::RIGHT_CENTER, "SLA", label_font.clone(), c::fg_dim());
@@ -575,14 +632,17 @@ impl OverlayApp<'_> {
             let figure = count_text(n);
             let tick = pos2(rect.left() + 5.5, rect.center().y);
             widgets::paint_check(&p, tick, 11.0, c::ok());
-            let fig = widgets::figures(
+            let fig = counter::roll(
+                ui.ctx(),
                 &p,
+                Id::unique("completed-figure"),
                 pos2(rect.left() + grid::ICON_TEXT, y),
                 Align2::LEFT_CENTER,
-                &figure,
+                (n, &figure),
                 &figure_font,
                 c::fg_bright(),
-            );
+            )
+            .rect;
             let long = if day == "today" { "completed today".to_owned() } else { format!("completed {day}") };
             let short = if day == "today" { "done".to_owned() } else { format!("done {day}") };
             let x = fig.right() + 4.0;
@@ -665,7 +725,9 @@ impl OverlayApp<'_> {
             match (self.hwnd, platform::cursor_pos()) {
                 (Some(_), Some(cursor)) => {
                     let mut rects = vec![self.rect];
-                    if let Some((x, y, w, h)) = self.popup_hwnd.and_then(platform::window_rect) {
+                    if let Some((x, y, w, h)) =
+                        self.pops.hwnd(crate::popwin::Pop::Alert).and_then(platform::window_rect)
+                    {
                         rects.push(placement::Rect { x, y, w, h });
                     }
                     let margin = (8.0 * self.ppp).round() as i32;
@@ -733,8 +795,6 @@ impl OverlayApp<'_> {
         self.preview_queue = None;
         self.preview_dwell = None;
         self.preview_size = None;
-        self.preview_hwnd = None;
-        self.preview_since = None;
     }
 
     fn footer(&mut self, ui: &mut Ui, a: &mut Actions, now: Instant) {
@@ -773,7 +833,15 @@ impl OverlayApp<'_> {
                 glyph: grid::ICON,
                 active: active.then(|| theme::alpha(c::warn(), 0.16)),
             };
-            let resp = button.show_at(ui, rect, Id::unique(("footer", icon_key(icon)))).on_hover_text(tip);
+            let busy =
+                icon == Icon::Refresh && self.refreshing.is_some_and(|at| at.elapsed() < crate::app::REFRESH_MAX);
+            let turn =
+                if icon == Icon::Refresh { widgets::spin(ui.ctx(), Id::unique("refresh-spin"), busy) } else { 0.0 };
+            let resp = button
+                .show_with(ui, rect, Id::unique(("footer", icon_key(icon))), |p, centre, size, colour| {
+                    widgets::paint_icon_turned(p, icon, centre, size, colour, turn);
+                })
+                .on_hover_text(tip);
             if icon == Icon::Snooze {
                 self.snooze_anchor = Rect::from_center_size(centre, Vec2::splat(grid::ICON_CHIP));
             }
@@ -793,7 +861,11 @@ impl OverlayApp<'_> {
         // right edge. "● Live" draws its dot as a shape that brightens for a
         // moment after a fresh poll.
         let (text, tone) = &self.st.status;
-        let colour = tone_color(*tone);
+        // A different kind of status fades in; a ticking clock does not.
+        let kind: String = text.chars().take_while(|ch| !ch.is_ascii_digit()).collect();
+        let arrived = widgets::arrival(ui.ctx(), Id::unique("status-kind"), &kind);
+        let colour = motion::follow(ui.ctx(), Id::unique("status-tone"), tone_color(*tone), 0.5, Token::Part.drive());
+        let colour = theme::alpha(colour, arrived);
         let status_font = theme::regular(7.5);
         let (dot, body) = match text.strip_prefix("● ") {
             Some(rest) => (true, rest),
@@ -827,7 +899,6 @@ impl OverlayApp<'_> {
         let busy = self.st.in_settings
             || self.settings.is_some()
             || self.opening.is_some()
-            || self.geom.is_some()
             || self.st.fade.is_some()
             || self.drag.is_some();
         if !due || busy {
@@ -896,7 +967,7 @@ impl OverlayApp<'_> {
                     if !choices.contains(&f.hotkey) {
                         choices.insert(0, f.hotkey.clone());
                     }
-                    egui::ComboBox::from_id_salt("hotkey-choice").selected_text(f.hotkey.clone()).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("hotkey-choice").icon(widgets::chevron).selected_text(f.hotkey.clone()).show_ui(ui, |ui| {
                         for choice in choices {
                             ui.selectable_value(&mut f.hotkey, choice.clone(), choice);
                         }
@@ -911,7 +982,7 @@ impl OverlayApp<'_> {
                     if !choices.contains(&f.search_hotkey) {
                         choices.insert(0, f.search_hotkey.clone());
                     }
-                    egui::ComboBox::from_id_salt("search-hotkey-choice").selected_text(f.search_hotkey.clone()).show_ui(
+                    egui::ComboBox::from_id_salt("search-hotkey-choice").icon(widgets::chevron).selected_text(f.search_hotkey.clone()).show_ui(
                         ui,
                         |ui| {
                             for choice in choices {
@@ -963,13 +1034,29 @@ impl OverlayApp<'_> {
                         widgets::radio_value(ui, &mut f.theme, choice.to_owned(), choice);
                     }
                 });
+                fg8(ui, "Motion and effects");
+                ui.horizontal_wrapped(|ui| {
+                    for profile in Profile::ALL {
+                        widgets::radio_value(ui, &mut f.effects.profile, profile, profile.name());
+                    }
+                });
+                fg8(ui, "Animation speed");
+                ui.horizontal_wrapped(|ui| {
+                    for (speed, _) in profile::SPEEDS {
+                        widgets::radio_value(ui, &mut f.effects.speed, speed, speed);
+                    }
+                });
+                ui.add(Check::new(&mut f.effects.shadows, "Shadows under menus and pop-ups"));
+                dim8(ui, "Windows' animation and contrast settings always apply. Remote Desktop and battery saver keep effects light.");
 
                 widgets::section(ui, "Queue filtering");
                 fg8(ui, "Hide queues whose name contains:");
-                ui.add(egui::TextEdit::singleline(&mut f.skip_keywords).desired_width(f32::INFINITY));
+                let field = ui.add(egui::TextEdit::singleline(&mut f.skip_keywords).desired_width(f32::INFINITY));
+                widgets::field_ring(ui, &field);
                 fg8(ui, "Hide queues with more than N tickets (0 = no limit):");
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut f.max_queue).desired_width(80.0));
+                    let field = ui.add(egui::TextEdit::singleline(&mut f.max_queue).desired_width(80.0));
+                    widgets::field_ring(ui, &field);
                     if ui.small_button("▲").clicked() {
                         f.step_max_queue(true);
                     }
@@ -1000,10 +1087,12 @@ impl OverlayApp<'_> {
                 ui.add(Check::new(&mut f.sla_enabled, "Show SLA compliance"));
                 ui.add(Check::new(&mut f.weekends_off, "We don't work weekends (Sat/Sun show Friday)"));
                 widgets::label(ui, "SLA field names (comma-separated; any breach counts):", theme::regular(9.0), c::fg());
-                ui.add_enabled(f.sla_enabled, egui::TextEdit::singleline(&mut f.sla_field).desired_width(f32::INFINITY));
+                let field = ui.add_enabled(f.sla_enabled, egui::TextEdit::singleline(&mut f.sla_field).desired_width(f32::INFINITY));
+                widgets::field_ring(ui, &field);
                 dim8(ui, "Plenty of teams have SLAs and don't track them.\nTurn this off and the overlay stops asking Jira about them entirely.");
                 fg8(ui, "Extra JQL filter (e.g. \"assignee is not EMPTY\"):");
-                ui.add(egui::TextEdit::singleline(&mut f.completed_filter).desired_width(f32::INFINITY));
+                let field = ui.add(egui::TextEdit::singleline(&mut f.completed_filter).desired_width(f32::INFINITY));
+                widgets::field_ring(ui, &field);
                 fg8(ui, "Warn when an open ticket's SLA has less than:");
                 ui.add_enabled_ui(f.sla_enabled, |ui| {
                     ui.horizontal(|ui| {

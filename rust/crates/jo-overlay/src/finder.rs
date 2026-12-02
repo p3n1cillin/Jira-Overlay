@@ -8,15 +8,18 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, CornerRadius, Id, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportBuilder, ViewportCommand,
-    ViewportId, pos2, vec2,
+    self, Align2, CornerRadius, Id, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 use jo_core::config;
 use serde_json::json;
 
 use crate::app::{OverlayApp, UiEvent};
 use crate::mine::{Me, MineCmd, MineList, MineUpdate};
+use crate::motion;
 use crate::platform;
+use crate::popwin::Pop;
+use crate::profile::{Token, token};
+use crate::reveal::Painted;
 use crate::search::{self, Hit, Results};
 use crate::theme::{self, Icon, c};
 use crate::ticket::SlaTone;
@@ -37,10 +40,7 @@ const KEY_W: f32 = 64.0;
 /// The open search box.
 pub struct SearchUi {
     pub state: search::State,
-    pub hwnd: Option<isize>,
     focus: bool,
-    since: Instant,
-    alpha: f32,
     /// It has had the keyboard focus (losing it then closes the box).
     had_focus: bool,
     /// The previous answer, shown (dimmed) while the next one loads.
@@ -49,15 +49,7 @@ pub struct SearchUi {
 
 impl SearchUi {
     pub fn new() -> Self {
-        Self {
-            state: search::State::default(),
-            hwnd: None,
-            focus: true,
-            since: Instant::now(),
-            alpha: 0.0,
-            had_focus: false,
-            last_hits: Vec::new(),
-        }
+        Self { state: search::State::default(), focus: true, had_focus: false, last_hits: Vec::new() }
     }
 
     /// The rows shown now (the last answer while loading).
@@ -168,42 +160,19 @@ impl OverlayApp<'_> {
         let anchor = self.rect;
         let area = self.work_area_at(anchor.x + anchor.w / 2, anchor.y + anchor.h / 2);
         let (target, _) = crate::windows::popup_rect(anchor, size, self.ppp, area);
-        let ppp = self.ppp;
         let cfg = self.config();
-        let id = ViewportId::from_hash_of("quick-search");
-        let can_create = self.can_create;
-        let Some(s) = self.search.as_mut() else { return };
-        if s.hwnd.is_none() && !can_create {
+        let id = Pop::Search.id();
+        if !self.pops.exists(Pop::Search) && !self.can_create {
             return; // its window comes with the next frame (see `wake_hidden`)
         }
-        let mut builder = ViewportBuilder::default()
-            .with_title(SEARCH_TITLE)
-            .with_decorations(false)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_resizable(false)
-            .with_visible(false)
-            .with_inner_size(size);
-        if let Some(h) = s.hwnd {
-            if platform::window_rect(h) != Some((target.x, target.y, target.w, target.h)) {
-                platform::set_window_rect(h, target.x, target.y, target.w, target.h);
-            }
-            let t = if theme::c::motion() { s.since.elapsed().as_secs_f32() / 0.12 } else { 1.0 };
-            let alpha = theme::ease_out(t.min(1.0));
-            if (alpha - s.alpha).abs() > 0.004 {
-                platform::set_alpha(h, alpha);
-                s.alpha = alpha;
-            }
-            if t < 1.0 {
-                ctx.request_repaint();
-            }
-        } else {
-            builder = builder.with_position(pos2(target.x as f32 / ppp, target.y as f32 / ppp));
-        }
+        let builder = self.pops.open(ctx, Pop::Search, target, anchor, self.ppp);
+        let hwnd = self.pops.hwnd(Pop::Search);
+        let mut picture = Painted::default();
+        let Some(s) = self.search.as_mut() else { return };
         let focus_now = std::mem::take(&mut s.focus);
         if focus_now {
             ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
-            if let Some(h) = s.hwnd {
+            if let Some(h) = hwnd {
                 platform::focus(h);
             }
         }
@@ -299,6 +268,7 @@ impl OverlayApp<'_> {
             if let Some(key) = results(&mut child, s, body.width()) {
                 open = Some(key);
             }
+            picture = Painted::of(ui);
         });
         if edited && let Some(s) = self.search.as_mut() {
             s.state.edited(Instant::now());
@@ -306,19 +276,7 @@ impl OverlayApp<'_> {
         }
         let Some(s) = self.search.as_mut() else { return };
         s.had_focus = had_focus;
-        if s.hwnd.is_none()
-            && let Some(h) = platform::find_own_window(SEARCH_TITLE)
-        {
-            s.hwnd = Some(h);
-            s.since = Instant::now();
-            platform::round_corners(h, false);
-            platform::set_alpha(h, 0.0);
-            s.alpha = 0.0;
-            platform::set_window_rect(h, target.x, target.y, target.w, target.h);
-            platform::set_mapped(h, true);
-            platform::focus(h);
-            ctx.request_repaint();
-        }
+        self.pops.shown(ctx, Pop::Search, picture);
         if let Some(key) = open {
             self.close_search();
             self.open_ticket(&key);
@@ -402,13 +360,25 @@ impl OverlayApp<'_> {
             .min(width * 0.35)
             + 8.0;
         let mut clicked = None;
+        let ctx = ui.ctx().clone();
+        let list_top = ui.cursor().top();
         for t in &list.tickets {
-            let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-            if !ui.is_rect_visible(rect) {
+            // As the queue rows: a ticket that moved up as its SLA ran down
+            // glides there (its hit area is already there), and a new one
+            // fades in.
+            let (place, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+            let id = Id::unique(("mine-row", &t.key));
+            let y = place.top() - list_top;
+            let drawn = motion::follow(&ctx, id.with("y"), y, token::REST_PX, Token::Layout.drive());
+            let entered = motion::follow_from(&ctx, id.with("in"), 0.0, 1.0, token::REST_T, Token::Part.drive());
+            let rect = place.translate(vec2(0.0, drawn - y));
+            if !ui.is_rect_visible(rect) && !ui.is_rect_visible(place) {
                 continue;
             }
             let hover = widgets::hover_t(ui, &resp);
-            let p = ui.painter();
+            let mut painter = ui.painter().clone();
+            painter.multiply_opacity(entered);
+            let p = &painter;
             if hover > 0.0 {
                 let tint = rect.expand2(vec2(grid::TINT_OUT, 0.0));
                 p.rect_filled(tint, CornerRadius::same(theme::R_BUTTON), theme::alpha(c::hover(), hover));
@@ -430,6 +400,9 @@ impl OverlayApp<'_> {
                     SlaTone::Warn => theme::alpha(c::warn(), 0.16),
                     _ => c::badge(),
                 };
+                // Crossing a warning threshold eases; the time itself never waits.
+                let [fill, colour] = [("fill", fill), ("text", colour)]
+                    .map(|(part, to)| motion::follow(&ctx, id.with(part), to, 0.5, Token::Part.drive()));
                 p.rect_filled(chip, CornerRadius::same(theme::R_CHIP), fill);
                 let at = crate::view::optical_centre(chip, &chip_font);
                 widgets::figures(p, at, Align2::CENTER_CENTER, &text, &chip_font, colour);
@@ -473,6 +446,21 @@ impl OverlayApp<'_> {
         let mut x = outer.left() + 1.0;
         let mut picked = None;
         let showing = self.mine.showing();
+        // The highlight slides between the two.
+        let slide = ui.ctx().animate_bool_with_time_and_easing(
+            Id::unique("view-switch-slide"),
+            showing,
+            theme::secs(0.2),
+            theme::ease_out,
+        );
+        let mix = |a: f32, b: f32| a + (b - a) * slide;
+        let chip = Rect::from_min_size(
+            pos2(x + mix(0.0, widths[0]), outer.top() + 1.0),
+            vec2(mix(widths[0], widths[1]), outer.height() - 2.0),
+        );
+        let radius = CornerRadius::same(theme::R_CHIP);
+        ui.painter().rect_filled(chip, radius, c::surface());
+        ui.painter().rect_stroke(chip, radius, Stroke::new(1.0, c::border()), StrokeKind::Inside);
         for ((text, label, mine), w) in labels.into_iter().zip(widths) {
             let seg = Rect::from_min_size(pos2(x, outer.top() + 1.0), vec2(w, outer.height() - 2.0));
             x += w;
@@ -480,18 +468,11 @@ impl OverlayApp<'_> {
             let on = mine == showing;
             let hover = widgets::hover_t(ui, &resp);
             let p = ui.painter();
-            if on {
-                p.rect_filled(seg, CornerRadius::same(theme::R_CHIP), c::surface());
-                p.rect_stroke(
-                    seg,
-                    CornerRadius::same(theme::R_CHIP),
-                    Stroke::new(1.0, c::border()),
-                    StrokeKind::Inside,
-                );
-            } else if hover > 0.0 {
-                p.rect_filled(seg, CornerRadius::same(theme::R_CHIP), theme::alpha(c::chip(), hover));
+            let lit = if mine { slide } else { 1.0 - slide };
+            if !on && hover > 0.0 {
+                p.rect_filled(seg, radius, theme::alpha(c::chip(), hover * (1.0 - lit)));
             }
-            let colour = if on { c::accent() } else { theme::lerp(c::fg_dim(), c::fg_bright(), hover) };
+            let colour = theme::lerp(theme::lerp(c::fg_dim(), c::fg_bright(), hover), c::accent(), lit);
             p.text(crate::view::optical_centre(seg, &font), Align2::CENTER_CENTER, text, font.clone(), colour);
             let enabled = resp.enabled();
             resp.widget_info(|| egui::WidgetInfo::selected(Role::RadioButton, enabled, on, label));
@@ -516,6 +497,15 @@ impl OverlayApp<'_> {
 /// The result list: rows (two lines each), skeletons, or a note. Returns a
 /// clicked row's key.
 fn results(ui: &mut Ui, s: &mut SearchUi, width: f32) -> Option<String> {
+    // Hints, problems, skeletons and results each fade in as they take over.
+    let kind = match &s.state.results {
+        Results::Idle => 0,
+        Results::Failed(_) => 1,
+        Results::Done(hits) if hits.is_empty() => 2,
+        _ if s.rows().0.is_empty() => 3,
+        _ => 4,
+    };
+    ui.multiply_opacity(widgets::arrival(ui.ctx(), Id::unique("search-kind"), kind));
     let note = |ui: &mut Ui, text: &str, colour: egui::Color32| {
         let (rect, resp) = ui.allocate_exact_size(vec2(width, NOTE_H), Sense::hover());
         let font = theme::regular(8.5);
@@ -561,18 +551,27 @@ fn results(ui: &mut Ui, s: &mut SearchUi, width: f32) -> Option<String> {
         ui,
         |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let ctx = ui.ctx().clone();
+            // The answer being replaced dims, rather than flickering.
+            let alpha = if stale { 0.5 } else { 1.0 };
+            let alpha = motion::follow(&ctx, Id::unique("search-stale"), alpha, token::REST_T, Token::Hover.drive());
+            // One highlight that moves (Enter already means the new row).
+            let top = ui.cursor().min;
+            let y = selected.min(hits.len().saturating_sub(1)) as f32 * ROW_H;
+            let y = motion::follow(&ctx, Id::unique("search-selected"), y, token::REST_PX, Token::Hover.drive());
+            let lit = Rect::from_min_size(top + vec2(0.0, y), vec2(width, ROW_H)).shrink2(vec2(PAD - 6.0, 1.0));
+            let fill = theme::alpha(c::accent_soft(), alpha);
+            ui.painter().rect_filled(lit, CornerRadius::same(theme::R_BUTTON), fill);
             for (i, hit) in hits.iter().enumerate() {
                 let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
                 if i == selected && !stale {
                     resp.scroll_to_me(None);
                 }
-                let hover = widgets::hover_t(ui, &resp).max(if i == selected { 1.0 } else { 0.0 });
-                let alpha = if stale { 0.5 } else { 1.0 };
+                let hover = widgets::hover_t(ui, &resp);
                 let p = ui.painter();
-                if hover > 0.0 {
+                if hover > 0.0 && i != selected {
                     let tint = rect.shrink2(vec2(PAD - 6.0, 1.0));
-                    let fill = if i == selected { c::accent_soft() } else { c::hover() };
-                    p.rect_filled(tint, CornerRadius::same(theme::R_BUTTON), theme::alpha(fill, hover * alpha));
+                    p.rect_filled(tint, CornerRadius::same(theme::R_BUTTON), theme::alpha(c::hover(), hover * alpha));
                 }
                 let (left, right) = (rect.left() + PAD, rect.right() - PAD);
                 let (top, bottom) = (rect.top() + 12.5, rect.top() + 26.5);

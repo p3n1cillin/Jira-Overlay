@@ -99,6 +99,8 @@ fn failure(kind: &'static str) -> Failure {
 
 fn run_overlay(root: &Path, exe: &Path, root_override: bool) -> Result<(), Failure> {
     install_panic_hook(root.to_path_buf(), "overlay");
+    // And where it was if Windows stops it (an access violation), which no panic hook sees.
+    jo_overlay::crashlog::install(&lifecycle::fault_log(root, "overlay"));
     lifecycle::run(root, "overlay", |session: &Session| {
         if security_hold(root) {
             session.reason("security-hold", true);

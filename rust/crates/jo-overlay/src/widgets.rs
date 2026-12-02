@@ -11,6 +11,8 @@ use eframe::egui::{
     Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, pos2, text::LayoutJob, vec2,
 };
 
+use crate::motion::{self, Drive};
+use crate::profile::{self, Token, token};
 use crate::theme::{self, Icon, c};
 
 pub fn text_size(ui: &Ui, text: &str, font: &FontId) -> Vec2 {
@@ -35,9 +37,139 @@ pub fn describe_with(resp: &Response, kind: Role, label: impl Fn() -> String) {
     resp.widget_info(|| WidgetInfo::labeled(kind, enabled, label()));
 }
 
-/// How far a widget's hover highlight has faded in (eased, 120 ms).
+/// `0..=1` towards whether `on`, from wherever it is now.
+fn toward(ui: &Ui, id: egui::Id, on: bool, drive: Drive) -> f32 {
+    motion::follow(ui.ctx(), id, if on { 1.0 } else { 0.0 }, token::REST_T, drive)
+}
+
+/// How far a widget's hover highlight has faded in.
 pub fn hover_t(ui: &Ui, resp: &Response) -> f32 {
-    ui.ctx().animate_bool_with_time(resp.id.with("hover-t"), resp.hovered(), theme::secs(0.12))
+    toward(ui, resp.id.with("hover-t"), resp.hovered(), Token::Hover.drive())
+}
+
+/// How far a widget is pressed in: down at once, up gently.
+pub fn press_t(ui: &Ui, resp: &Response) -> f32 {
+    let down = resp.is_pointer_button_down_on();
+    toward(ui, resp.id.with("press-t"), down, if down { Token::Press } else { Token::Release }.drive())
+}
+
+/// How far a widget's focus ring has faded in.
+fn focus_t(ui: &Ui, resp: &Response) -> f32 {
+    toward(ui, resp.id.with("focus-t"), resp.has_focus(), Token::Hover.drive())
+}
+
+/// How far a checkbox or radio is on.
+fn on_t(ui: &Ui, resp: &Response, on: bool) -> f32 {
+    toward(ui, resp.id.with("on-t"), on, Token::Toggle.drive())
+}
+
+/// `rect` slightly smaller while pressed (`press` from [`press_t`]). Only
+/// what is painted: the hit area keeps its size.
+pub fn pressed(rect: Rect, press: f32) -> Rect {
+    Rect::from_center_size(rect.center(), rect.size() * (1.0 - profile::distance(token::PRESS) * press))
+}
+
+/// How far new content has faded in (0..=1). `key` says what the content
+/// is: when it changes, the new content starts from nothing. It is already
+/// live; only its opacity takes time. What is there first needs no fade.
+pub fn arrival(ctx: &egui::Context, id: egui::Id, key: impl std::hash::Hash + std::fmt::Debug) -> f32 {
+    let key = egui::Id::unique(key);
+    let (was, mut changes) = ctx.data(|d| d.get_temp::<(egui::Id, u64)>(id)).unwrap_or((key, 0));
+    changes += u64::from(was != key);
+    ctx.data_mut(|d| d.insert_temp(id, (key, changes)));
+    let from = if changes == 0 { 1.0 } else { 0.0 };
+    motion::follow_from(ctx, id.with(changes), from, 1.0, token::REST_T, Token::Part.drive())
+}
+
+/// A short note that comes and goes: its text and opacity while any of it
+/// shows (the last text while it leaves).
+pub fn passing_note(ctx: &egui::Context, id: egui::Id, text: Option<&str>) -> Option<(String, f32)> {
+    let (target, drive) = match text {
+        Some(text) => {
+            ctx.data_mut(|d| d.insert_temp(id, text.to_owned()));
+            (1.0, Token::Part.drive())
+        }
+        None => (0.0, Token::MenuOut.drive()),
+    };
+    let t = motion::follow_from(ctx, id.with("t"), 0.0, target, token::REST_T, drive);
+    if t <= 0.0 {
+        return None;
+    }
+    ctx.data(|d| d.get_temp::<String>(id)).map(|text| (text, t))
+}
+
+/// Seconds per turn of a spinning icon.
+const TURN: f64 = 0.9;
+
+/// How far round (radians) an icon is that spins while `busy`, and then
+/// finishes the turn it is on rather than snapping back.
+pub fn spin(ctx: &egui::Context, id: egui::Id, busy: bool) -> f32 {
+    if !theme::c::motion() {
+        ctx.data_mut(|d| d.remove::<f64>(id));
+        return 0.0;
+    }
+    let now = ctx.input(|i| i.time);
+    let started = ctx.data(|d| d.get_temp::<f64>(id));
+    let Some(started) = started.or_else(|| busy.then_some(now)) else { return 0.0 };
+    let last_end = ctx.data(|d| d.get_temp::<f64>(id.with("until"))).unwrap_or(f64::INFINITY);
+    let until = if busy {
+        f64::INFINITY
+    } else if last_end.is_finite() {
+        last_end
+    } else {
+        started + ((now - started) / TURN).ceil() * TURN
+    };
+    if now >= until {
+        ctx.data_mut(|d| {
+            d.remove::<f64>(id);
+            d.remove::<f64>(id.with("until"));
+        });
+        return 0.0;
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(id, started);
+        d.insert_temp(id.with("until"), until);
+    });
+    ctx.request_repaint();
+    (((now - started) / TURN).fract() * f64::from(TAU)) as f32
+}
+
+/// A text field's focus ring, fading in and out over egui's own outline.
+pub fn field_ring(ui: &Ui, resp: &Response) {
+    let t = focus_t(ui, resp);
+    if t > 0.0 {
+        let ring = Stroke::new(1.5, theme::alpha(c::accent(), t));
+        ui.painter().rect_stroke(resp.rect, CornerRadius::same(theme::R_BUTTON), ring, StrokeKind::Inside);
+    }
+}
+
+/// A drop-down's arrow: it turns over as the list opens.
+pub fn chevron(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, open: bool) {
+    // One per place: a drop-down passes no identity, and stays put in its
+    // scrolled content while it is open.
+    let id = ui.scope_id().with("chevron");
+    let t = toward(ui, id, open, Token::Toggle.drive());
+    let half = vec2(rect.width() * 0.28, rect.height() * 0.15 * (1.0 - 2.0 * t));
+    let o = rect.center();
+    let points = vec![o + vec2(-half.x, -half.y), o + vec2(0.0, half.y), o + vec2(half.x, -half.y)];
+    ui.painter().add(Shape::line(points, Stroke::new(ICON_STROKE, visuals.fg_stroke.color)));
+}
+
+/// The first `t` (0..=1) of a path's length, for lines that draw themselves.
+pub fn partial_path(points: &[Pos2], t: f32) -> Vec<Pos2> {
+    let total: f32 = points.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let mut left = total * t.clamp(0.0, 1.0);
+    let mut out: Vec<Pos2> = points.first().copied().into_iter().collect();
+    for w in points.windows(2) {
+        let length = w[0].distance(w[1]);
+        if left < length {
+            out.push(w[0] + (w[1] - w[0]) * (left / length));
+            break;
+        }
+        out.push(w[1]);
+        left -= length;
+    }
+    out
 }
 
 /// A text label that behaves like a button: its colour and a rounded chip
@@ -76,7 +208,8 @@ impl Clickable<'_> {
     }
 
     fn paint(self, ui: &Ui, rect: Rect, resp: &Response) {
-        let t = hover_t(ui, resp);
+        let (t, press, focus) = (hover_t(ui, resp), press_t(ui, resp), focus_t(ui, resp));
+        let rect = pressed(rect, press);
         let radius = CornerRadius::same(theme::R_BUTTON);
         let fill = match (self.bg, self.hover_bg) {
             (Some(bg), Some(hover)) => Some(theme::lerp(bg, hover, t)),
@@ -86,11 +219,12 @@ impl Clickable<'_> {
         if let Some(fill) = fill {
             ui.painter().rect_filled(rect, radius, fill);
         }
-        if resp.is_pointer_button_down_on() && self.hover_bg.is_some() {
-            ui.painter().rect_filled(rect, radius, theme::alpha(c::accent_soft(), 0.9));
+        if press > 0.0 && self.hover_bg.is_some() {
+            ui.painter().rect_filled(rect, radius, theme::alpha(c::accent_soft(), 0.9 * press));
         }
-        if resp.has_focus() {
-            ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, c::accent()), StrokeKind::Inside);
+        if focus > 0.0 {
+            let ring = Stroke::new(1.0, theme::alpha(c::accent(), focus));
+            ui.painter().rect_stroke(rect, radius, ring, StrokeKind::Inside);
         }
         let color = theme::lerp(self.color, self.hover_color, t);
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, self.text, self.font.clone(), color);
@@ -180,18 +314,18 @@ pub fn flat_button(
     let size = vec2(width.map_or(natural.x, |w| w.max(natural.x)), natural.y.max(28.0));
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
-    let t = if enabled { hover_t(ui, &resp) } else { 0.0 };
+    let live = toward(ui, resp.id.with("live-t"), enabled, Token::Hover.drive());
+    let (t, press, focus) = (hover_t(ui, &resp) * live, press_t(ui, &resp) * live, focus_t(ui, &resp));
+    let drawn = pressed(rect, press);
     let radius = CornerRadius::same(theme::R_BUTTON);
-    let mut fill = theme::lerp(bg, hover_bg, t);
-    if enabled && resp.is_pointer_button_down_on() {
-        fill = theme::lerp(fill, c::bg_dark(), 0.25);
+    let fill = theme::lerp(theme::lerp(bg, hover_bg, t), c::bg_dark(), 0.25 * press);
+    ui.painter().rect_filled(drawn, radius, fill);
+    if focus > 0.0 {
+        let ring = Stroke::new(1.0, theme::alpha(c::fg_bright(), focus));
+        ui.painter().rect_stroke(drawn, radius, ring, StrokeKind::Inside);
     }
-    ui.painter().rect_filled(rect, radius, fill);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, c::fg_bright()), StrokeKind::Inside);
-    }
-    let color = if enabled { fg } else { c::fg_dim() };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, color);
+    let color = theme::lerp(c::fg_dim(), fg, live);
+    ui.painter().text(drawn.center(), Align2::CENTER_CENTER, text, font, color);
     let resp = if enabled { resp } else { resp.on_hover_cursor(egui::CursorIcon::Default) };
     let label = text.to_owned();
     resp.widget_info(move || WidgetInfo::labeled(Role::Button, enabled, label.clone()));
@@ -252,20 +386,25 @@ impl Widget for Check<'_> {
         let (on, enabled, text) = (*self.value, ui.is_enabled(), self.text);
         resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, on, &text));
         if ui.is_rect_visible(rect) {
-            let t = ui.ctx().animate_bool_with_time(resp.id.with("on-t"), on, theme::secs(0.12));
-            let hover = hover_t(ui, &resp);
+            let (t, hover, focus) = (on_t(ui, &resp, on), hover_t(ui, &resp), focus_t(ui, &resp));
             let b = Rect::from_center_size(pos2(rect.left() + BOX / 2.0, rect.center().y), vec2(BOX, BOX));
+            // Small, so it gives a little more than a button does.
+            let b = pressed(b, press_t(ui, &resp) * 3.0);
             let edge = theme::lerp(theme::lerp(c::control(), c::accent_hi(), hover), c::accent(), t);
             let fill = theme::lerp(c::field(), c::accent(), t);
             let p = ui.painter();
             p.rect(b, CornerRadius::same(4), fill, Stroke::new(1.5, edge), StrokeKind::Inside);
             if t > 0.01 {
                 let at = |x: f32, y: f32| pos2(b.left() + b.width() * x, b.top() + b.height() * y);
-                let tick = vec![at(0.24, 0.52), at(0.42, 0.70), at(0.77, 0.32)];
-                p.add(egui::Shape::line(tick, Stroke::new(2.0, theme::alpha(c::white(), t))));
+                // The tick draws itself on, and fades when cleared.
+                let tick = [at(0.24, 0.52), at(0.42, 0.70), at(0.77, 0.32)];
+                let drawn = if on { partial_path(&tick, t) } else { tick.to_vec() };
+                let opacity = if on { 1.0 } else { t };
+                p.add(egui::Shape::line(drawn, Stroke::new(2.0, theme::alpha(c::white(), opacity))));
             }
-            if resp.has_focus() {
-                p.rect_stroke(b.expand(2.0), CornerRadius::same(6), Stroke::new(1.0, c::accent()), StrokeKind::Outside);
+            if focus > 0.0 {
+                let ring = Stroke::new(1.0, theme::alpha(c::accent(), focus));
+                p.rect_stroke(b.expand(2.0), CornerRadius::same(6), ring, StrokeKind::Outside);
             }
             row_text(ui, rect, galley, hover);
         }
@@ -291,17 +430,17 @@ impl Widget for Radio {
         let (on, enabled, text) = (self.selected, ui.is_enabled(), self.text);
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, on, &text));
         if ui.is_rect_visible(rect) {
-            let t = ui.ctx().animate_bool_with_time(resp.id.with("on-t"), on, theme::secs(0.12));
-            let hover = hover_t(ui, &resp);
+            let (t, hover, focus) = (on_t(ui, &resp, on), hover_t(ui, &resp), focus_t(ui, &resp));
+            let shrink = 1.0 - profile::distance(token::PRESS) * press_t(ui, &resp) * 3.0;
             let centre = pos2(rect.left() + BOX / 2.0, rect.center().y);
             let edge = theme::lerp(theme::lerp(c::control(), c::accent_hi(), hover), c::accent(), t);
             let p = ui.painter();
-            p.circle(centre, BOX / 2.0 - 0.75, c::field(), Stroke::new(1.5, edge));
+            p.circle(centre, (BOX / 2.0 - 0.75) * shrink, c::field(), Stroke::new(1.5, edge));
             if t > 0.01 {
-                p.circle_filled(centre, 4.5 * t, c::accent());
+                p.circle_filled(centre, 4.5 * t * shrink, c::accent());
             }
-            if resp.has_focus() {
-                p.circle_stroke(centre, BOX / 2.0 + 2.0, Stroke::new(1.0, c::accent()));
+            if focus > 0.0 {
+                p.circle_stroke(centre, BOX / 2.0 + 2.0, Stroke::new(1.0, theme::alpha(c::accent(), focus)));
             }
             row_text(ui, rect, galley, hover);
         }
@@ -465,6 +604,18 @@ pub const ICON_STROKE: f32 = 1.25;
 
 /// Paint `icon` as crisp vector strokes in a `size`-point square at `centre`.
 pub fn paint_icon(p: &Painter, icon: Icon, centre: Pos2, size: f32, color: Color32) {
+    paint_icon_turned(p, icon, centre, size, color, 0.0);
+}
+
+/// As [`paint_icon`], turned clockwise by `turn` radians.
+pub fn paint_icon_turned(p: &Painter, icon: Icon, centre: Pos2, size: f32, color: Color32, turn: f32) {
+    if turn != 0.0 {
+        // Drawn upright, then turned as a whole.
+        let start = crate::reveal::mark(p.ctx(), p.layer_id());
+        paint_icon_turned(p, icon, centre, size, color, 0.0);
+        crate::reveal::turn_lines(p.ctx(), p.layer_id(), start, centre, turn);
+        return;
+    }
     let s = size;
     let w = ICON_STROKE;
     let stroke = Stroke::new(w, color);
@@ -605,26 +756,120 @@ pub struct IconButton<'a> {
 
 impl IconButton<'_> {
     pub fn show_at(self, ui: &mut Ui, rect: Rect, id: egui::Id) -> Response {
+        let icon = self.icon;
+        self.show_with(ui, rect, id, |p, centre, size, color| paint_icon(p, icon, centre, size, color))
+    }
+
+    /// As [`Self::show_at`], with the icon drawn by `paint` (painter,
+    /// centre, size, colour).
+    pub fn show_with(
+        self,
+        ui: &mut Ui,
+        rect: Rect,
+        id: egui::Id,
+        paint: impl FnOnce(&Painter, Pos2, f32, Color32),
+    ) -> Response {
         let resp = ui.interact(rect, id, Sense::click());
-        let t = hover_t(ui, &resp);
+        let (t, press, focus) = (hover_t(ui, &resp), press_t(ui, &resp), focus_t(ui, &resp));
         let p = ui.painter();
         let radius = CornerRadius::same(theme::R_BUTTON);
-        let chip = Rect::from_center_size(rect.center(), self.chip);
+        let chip = pressed(Rect::from_center_size(rect.center(), self.chip), press * 2.0);
+        let glyph = self.glyph * (chip.width() / self.chip.x.max(1.0));
         if let Some(active) = self.active {
             p.rect_filled(chip, radius, active);
         }
         if t > 0.0 {
             p.rect_filled(chip, radius, theme::alpha(c::chip(), t));
         }
-        if resp.is_pointer_button_down_on() {
-            p.rect_filled(chip, radius, theme::alpha(c::accent_soft(), 0.8));
+        if press > 0.0 {
+            p.rect_filled(chip, radius, theme::alpha(c::accent_soft(), 0.8 * press));
         }
-        if resp.has_focus() {
-            p.rect_stroke(chip, radius, Stroke::new(1.0, c::accent()), StrokeKind::Inside);
+        if focus > 0.0 {
+            p.rect_stroke(chip, radius, Stroke::new(1.0, theme::alpha(c::accent(), focus)), StrokeKind::Inside);
         }
         let color = theme::lerp(self.color, self.hover_color, t);
-        paint_icon(p, self.icon, rect.center(), self.glyph, color);
+        paint(p, rect.center(), glyph, color);
         describe(&resp, Role::Button, self.label);
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_draws_itself_along_its_length() {
+        let path = [pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(10.0, 30.0)];
+        assert_eq!(partial_path(&path, 0.0), [path[0], path[0]]);
+        assert_eq!(partial_path(&path, 0.125), [path[0], pos2(5.0, 0.0)]);
+        assert_eq!(partial_path(&path, 0.5), [path[0], path[1], pos2(10.0, 10.0)]);
+        assert_eq!(partial_path(&path, 1.0), path);
+        assert!(partial_path(&[], 0.5).is_empty());
+    }
+
+    /// One frame at `time`; returns what `ui` returns.
+    fn frame<R>(ctx: &egui::Context, time: f64, ui: impl Fn(&egui::Context) -> R) -> R {
+        let mut out = None;
+        let input = egui::RawInput { time: Some(time), ..Default::default() };
+        let mut done = ctx.run_ui(input, |root| out = Some(ui(root.ctx())));
+        done.textures_delta.clear();
+        out.expect("the frame ran")
+    }
+
+    #[test]
+    fn new_content_fades_in_and_the_first_is_simply_there() {
+        let ctx = egui::Context::default();
+        let at = |time: f64, key: &str| frame(&ctx, time, |ctx| arrival(ctx, egui::Id::unique("body"), key));
+        assert_eq!(at(0.0, "loading"), 1.0);
+        assert_eq!(at(1.0, "loading"), 1.0);
+        assert_eq!(at(2.0, "ticket"), 0.0);
+        let mid = at(2.05, "ticket");
+        assert!(mid > 0.0 && mid < 1.0, "{mid}");
+        assert_eq!(at(3.0, "ticket"), 1.0);
+        assert_eq!(at(3.1, "loading"), 0.0, "and again when it goes back");
+    }
+
+    #[test]
+    fn a_note_keeps_its_words_while_it_leaves() {
+        let ctx = egui::Context::default();
+        let at = |time, text| frame(&ctx, time, |ctx| passing_note(ctx, egui::Id::unique("note"), text));
+        assert_eq!(at(0.0, None), None);
+        at(1.0, Some("Copied key"));
+        assert_eq!(at(2.0, Some("Copied key")), Some(("Copied key".into(), 1.0)));
+        at(3.0, None);
+        let (text, t) = at(3.05, None).expect("still leaving");
+        assert!(text == "Copied key" && t > 0.0 && t < 1.0, "{text} {t}");
+        assert_eq!(at(4.0, None), None);
+    }
+
+    #[test]
+    fn a_spinner_finishes_its_turn_and_stops() {
+        let ctx = egui::Context::default();
+        let at = |time: f64, busy| frame(&ctx, time, |ctx| spin(ctx, egui::Id::unique("spin"), busy));
+        assert_eq!(at(0.0, false), 0.0);
+        at(1.0, true);
+        let quarter = at(1.0 + TURN / 4.0, true);
+        assert!((quarter - TAU / 4.0).abs() < 0.01, "{quarter}");
+        let half = at(1.0 + TURN / 2.0, false);
+        assert!((half - PI).abs() < 0.01, "no longer busy: it carries on from where it is ({half})");
+        assert!(at(1.0 + TURN * 0.9, false) > half);
+        assert_eq!(at(1.0 + TURN * 1.01, false), 0.0, "to the end of that turn");
+        assert_eq!(at(9.0, false), 0.0);
+        crate::theme::c::set_motion(false);
+        assert_eq!(at(9.5, true), 0.0, "it never spins with motion off");
+        crate::theme::c::set_motion(true);
+    }
+
+    #[test]
+    fn pressing_shrinks_what_is_drawn_about_its_centre() {
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 40.0));
+        assert_eq!(pressed(rect, 0.0), rect);
+        let small = pressed(rect, 1.0);
+        assert!(small.width() < rect.width() && small.width() > rect.width() * 0.95);
+        assert!((small.center() - rect.center()).length() < 1e-3);
+        crate::theme::c::set_motion(false);
+        assert_eq!(pressed(rect, 1.0), rect, "nothing moves with motion off");
+        crate::theme::c::set_motion(true);
     }
 }
