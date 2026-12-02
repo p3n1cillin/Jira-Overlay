@@ -6,6 +6,8 @@ Settings, for what a running install is actually on.
 
 ## [2026.12.02]
 
+This release also brings everything in 2026.12.01.3, which was not released on its own: smoother movement throughout, *Motion and effects* in Settings, text that no longer jumps while the window changes size, and settings kept between versions. 2026.12.01.3 is described in the [full changelog](https://github.com/p3n1cillin/Jira-Overlay/blob/main/CHANGELOG.md).
+
 ### Fixed
 - The overlay could stop, and be restarted automatically a few seconds later, if a pop-up window had to be created while the overlay was hidden. This is what stopped release 2026.12.01 once in normal use (a panic in egui, `context.rs:4714`). The cause was in eframe 0.37.0: on Windows it draws a hidden window from a timer, where it cannot create windows. The fix eframe made in 0.38.0 is applied to the copy of eframe 0.37.0 in `rust/vendor`. A new developer check, `hidden_popup_check`, panicked every time without it, with OpenGL and Direct3D 12, and passes with it.
 
