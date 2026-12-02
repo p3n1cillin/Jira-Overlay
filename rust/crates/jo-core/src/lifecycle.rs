@@ -260,7 +260,7 @@ pub fn recovery_status(root: &Path, running: impl Fn(&str) -> bool) -> (bool, St
     if !running(ipc::GUARD_MUTEX) {
         return (
             false,
-            "User-session recovery is not running [JIRA-R101]. Start manually only after IT approval.".into(),
+            "User-session recovery is not running [JIRA-R101]. Start Jira Overlay from the Start menu.".into(),
         );
     }
     let (mut paused, mut waiting) = (Vec::new(), Vec::new());

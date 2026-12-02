@@ -134,7 +134,7 @@ def recovery_status(root, *, running=None):
     """Read-only operational status, independent of a stale saved PID/phase."""
     running = running or updates.component_running
     if not running(GUARD_MUTEX):
-        return {"healthy": False, "message": "User-session recovery is not running [JIRA-R101]. Start manually only after IT approval."}
+        return {"healthy": False, "message": "User-session recovery is not running [JIRA-R101]. Start Jira Overlay from the Start menu."}
     paused, waiting = [], []
     for role in ROLES:
         if not wanted(root, role):

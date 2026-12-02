@@ -197,6 +197,29 @@ def relaunch_checks(native):
     stop_all()
 
 
+def one_click_checks(native):
+    """A plain double-click (no flags) over the running app: no page waits for
+    a click, the app is closed, installed over and started again."""
+    subprocess.run([str(ROOT / "JiraOverlay.exe")], timeout=60)
+    wait_for(both_running, 90, "the apps to start before the one-click setup")
+    before = record("overlay").get("pid")
+    log = Path(os.environ.get("RUNNER_TEMP", os.environ["TEMP"])) / f"setup-one-click-{time.time_ns()}.log"
+    setup = subprocess.Popen([str(native), f"/LOG={log}"])
+    try:
+        code = setup.wait(timeout=300)
+    except subprocess.TimeoutExpired:
+        setup.kill()
+        code = None
+    if code != 0 and log.is_file():
+        print(log.read_text(encoding="utf-8-sig", errors="replace")[-6000:])
+    check("a plain double-click setup over the running app finishes without any clicks", code == 0, f"exit {code}")
+    wait_for(lambda: both_running() and record("overlay").get("pid") not in (None, before), 90,
+             "the one-click setup to start the apps again")
+    check("the one-click setup closed the running app and started the new one",
+          all(updates.component_running(m) for m in updates.MUTEXES))
+    stop_all()
+
+
 def auto_update_checks(native, newer, tool, key):
     scratch = Path(tempfile.mkdtemp(prefix="jira-update-smoke-"))
     share = scratch / "share"
@@ -373,8 +396,24 @@ def main(native, python, newer=None, tool=None, key=None):
         (ROOT / name).write_bytes(data)
     before = digests()
 
-    # 2. In-place upgrade to the native build.
-    check("native installer upgrades in place", run_setup(native) == 0)
+    # 2. In-place upgrade to the native build. With an update key, the way a
+    # Python desk moves over: setup started from the published share folder
+    # (latest.json and its signature beside it), with no flags.
+    if newer:
+        published = Path(os.environ.get("RUNNER_TEMP", os.environ["TEMP"])) / f"published {time.time_ns()}"
+        published.mkdir()
+        shutil.copy2(native, published / native.name)
+        for name in ("latest.json", "latest.json.sig"):
+            (published / name).write_text("{}" if name == "latest.json" else "-", encoding="utf-8")
+        check("native installer upgrades in place, started from a published folder",
+              run_setup(published / native.name) == 0)
+        preset = ROOT / "update_source.txt"
+        check("setup started from a published folder presets it as the update source",
+              preset.is_file() and preset.read_text(encoding="utf-8").strip() == str(published),
+              preset.read_text(encoding="utf-8").strip() if preset.is_file() else "no preset")
+        check("the upgraded Python desk trusts the update key", (ROOT / "update-signing.pub").is_file())
+    else:
+        check("native installer upgrades in place", run_setup(native) == 0)
     check("personal data is byte-identical after the upgrade", digests() == before)
     check("native executable installed", (ROOT / "JiraOverlay.exe").is_file())
     check("private Python runtime retired", not (ROOT / "runtime").exists())
@@ -405,6 +444,7 @@ def main(native, python, newer=None, tool=None, key=None):
           and record("learner").get("reason") == "update", json.dumps([record("overlay"), record("learner")]))
     check("an update stop keeps the components wanted", record("overlay").get("wanted", True) is True)
     relaunch_checks(native)
+    one_click_checks(native)
 
     # 4. Signed automatic update from a share.
     if newer:

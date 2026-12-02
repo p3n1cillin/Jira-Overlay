@@ -1,4 +1,4 @@
-"""Compatibility guard: executable updates require user/IT-managed deployment.
+"""Compatibility guard: executable updates are installed by running the installer.
 
 Background checks never execute downloads. No temporary monitor script,
 PowerShell child, policy override, silent setup or automatic relaunch exists.
