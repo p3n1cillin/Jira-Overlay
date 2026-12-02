@@ -373,8 +373,24 @@ def main(native, python, newer=None, tool=None, key=None):
         (ROOT / name).write_bytes(data)
     before = digests()
 
-    # 2. In-place upgrade to the native build.
-    check("native installer upgrades in place", run_setup(native) == 0)
+    # 2. In-place upgrade to the native build. With an update key, the way a
+    # Python desk moves over: setup started from the published share folder
+    # (latest.json and its signature beside it), with no flags.
+    if newer:
+        published = Path(os.environ.get("RUNNER_TEMP", os.environ["TEMP"])) / f"published {time.time_ns()}"
+        published.mkdir()
+        shutil.copy2(native, published / native.name)
+        for name in ("latest.json", "latest.json.sig"):
+            (published / name).write_text("{}" if name == "latest.json" else "-", encoding="utf-8")
+        check("native installer upgrades in place, started from a published folder",
+              run_setup(published / native.name) == 0)
+        preset = ROOT / "update_source.txt"
+        check("setup started from a published folder presets it as the update source",
+              preset.is_file() and preset.read_text(encoding="utf-8").strip() == str(published),
+              preset.read_text(encoding="utf-8").strip() if preset.is_file() else "no preset")
+        check("the upgraded Python desk trusts the update key", (ROOT / "update-signing.pub").is_file())
+    else:
+        check("native installer upgrades in place", run_setup(native) == 0)
     check("personal data is byte-identical after the upgrade", digests() == before)
     check("native executable installed", (ROOT / "JiraOverlay.exe").is_file())
     check("private Python runtime retired", not (ROOT / "runtime").exists())
