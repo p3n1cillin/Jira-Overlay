@@ -2,6 +2,7 @@
 
 use std::{fs, path::Path};
 
+use chrono::{DateTime, Local};
 use eframe::egui::{self, RichText, Ui, ViewportCommand, ViewportId, pos2, vec2};
 use serde_json::Value;
 
@@ -37,8 +38,9 @@ impl LearnerReport {
         let mut provenance = Vec::new();
         if let Some(s) = &status {
             let model = s.get("provenance").unwrap_or(&Value::Null);
+            let last_poll = s.get("lastSuccessfulPoll").and_then(poll_time);
+            provenance.push(("Last completed poll", last_poll.unwrap_or_else(|| "Not recorded yet".into())));
             for (label, value) in [
-                ("Last completed poll", s.get("lastSuccessfulPoll")),
                 ("Training since", model.get("trainingSince")),
                 ("Labelled decisions", model.get("trainedOnDecisions")),
                 ("Last tune", model.get("lastTuneDate")),
@@ -106,6 +108,15 @@ impl LearnerReport {
                 .show(ui, |ui| section.contents(ui));
         }
     }
+}
+
+fn poll_time(value: &Value) -> Option<String> {
+    let at = match value {
+        Value::Number(seconds) => DateTime::from_timestamp(seconds.as_f64()?.floor() as i64, 0),
+        Value::String(text) => learner::parse_iso(text),
+        _ => None,
+    }?;
+    Some(at.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
 impl Section {
@@ -266,6 +277,16 @@ impl OverlayApp<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_poll_is_shown_as_local_date_and_time() {
+        let epoch = serde_json::json!(1_796_225_799.125);
+        let iso = serde_json::json!("2026-12-02T15:36:39Z");
+        let expected = DateTime::from_timestamp(1_796_225_799, 0).unwrap().with_timezone(&Local);
+        assert_eq!(poll_time(&epoch), Some(expected.format("%Y-%m-%d %H:%M:%S").to_string()));
+        assert_eq!(poll_time(&iso), poll_time(&epoch));
+        assert_eq!(poll_time(&Value::Null), None);
+    }
 
     #[test]
     fn saved_sections_render_as_text_bullets_and_tables() {
