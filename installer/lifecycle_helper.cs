@@ -113,14 +113,42 @@ public static class JiraInstaller {
     }
     // This session's Jira Overlay processes started from one of `roots`:
     // JiraOverlay.exe there, or Python running the app's scripts from there.
+    [DllImport("shell32.dll", SetLastError = true)]
+    static extern IntPtr CommandLineToArgvW([MarshalAs(UnmanagedType.LPWStr)] string commandLine, out int count);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr memory);
+    // A command line's arguments, split as Windows does.
+    static string[] Arguments(string commandLine) {
+        if (String.IsNullOrEmpty(commandLine)) return new string[0];
+        int count;
+        IntPtr list = CommandLineToArgvW(commandLine, out count);
+        if (list == IntPtr.Zero) return new string[0];
+        try {
+            var arguments = new string[count];
+            for (int i = 0; i < count; i++) arguments[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(list, i * IntPtr.Size));
+            return arguments;
+        } finally { LocalFree(list); }
+    }
+    // The full, long form of a path (GetFullPath expands 8.3 short names), or "".
+    static string Full(string path) {
+        try { return String.IsNullOrEmpty(path) ? "" : Path.GetFullPath(path); } catch (Exception) { return ""; }
+    }
     public static int[] OwnedProcesses(string[] roots) {
-        var folders = roots.Select(r => Canonical(r).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var folders = roots.Select(r => Canonical(r).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         int self = Process.GetCurrentProcess().Id, session = Process.GetCurrentProcess().SessionId;
         Func<string,bool> inside = path => path != "" && folders.Any(f => path.StartsWith(f, StringComparison.OrdinalIgnoreCase));
         Func<string,bool> python = exe => new[] {"python.exe", "pythonw.exe"}.Contains(Path.GetFileName(exe), StringComparer.OrdinalIgnoreCase);
-        Func<string,string,bool> owned = (exe, line) =>
-            (Same(Path.GetFileName(exe), NativeExe) && inside(exe))
-            || (python(exe) && (inside(exe) || folders.Any(f => PythonScripts.Any(s => line.IndexOf(f + s, StringComparison.OrdinalIgnoreCase) >= 0))));
+        // One of the app's scripts in one of these folders, however it is named.
+        Func<string,bool> script = argument => {
+            string full = Full(argument);
+            return full != "" && inside(full) && File.Exists(full) && PythonScripts.Contains(Path.GetFileName(full), StringComparer.OrdinalIgnoreCase);
+        };
+        Func<string,string,bool> owned = (exe, line) => {
+            exe = Full(exe);
+            return (Same(Path.GetFileName(exe), NativeExe) && inside(exe))
+                || (python(exe) && (inside(exe) || Arguments(line).Skip(1).Any(script)));
+        };
         var found = new List<int>();
         try {
             using (var search = new ManagementObjectSearcher("SELECT ProcessId, SessionId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = 'JiraOverlay.exe' OR Name = 'python.exe' OR Name = 'pythonw.exe'"))
