@@ -42,6 +42,10 @@ pub trait Cycle {
     fn resolve_and_learn(&mut self) -> Result<(), String>;
     fn maybe_daily_tune(&mut self) -> Result<(), String>;
     fn write_report(&mut self) -> Result<(), String>;
+    /// Shared learning (see `team`); nothing unless a team folder is set.
+    fn team_share(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl Cycle for Watcher {
@@ -71,6 +75,9 @@ impl Cycle for Watcher {
     }
     fn write_report(&mut self) -> Result<(), String> {
         Watcher::write_report(self)
+    }
+    fn team_share(&mut self) -> Result<(), String> {
+        Watcher::team_share(self)
     }
 }
 
@@ -109,6 +116,7 @@ pub fn run_forever(c: &mut dyn Cycle) {
     }
     let mut last_backfill = Instant::now();
     let mut last_slow = 0.0_f64;
+    let mut last_team = 0.0_f64;
     while !c.waiter().is_set() {
         let done = c.state().get("backfillDone").is_some_and(triage_engine::text::truthy);
         if !done && last_backfill.elapsed().as_secs_f64() >= BACKFILL_RETRY_SECONDS {
@@ -158,6 +166,12 @@ pub fn run_forever(c: &mut dyn Cycle) {
             if let Err(e) = guarded(|| c.maybe_daily_tune()) {
                 c.log_error(&format!("daily tune failed:\n{e}"));
             }
+        }
+        if now_epoch() - last_team >= crate::team::SYNC_SECONDS && !c.waiter().is_set() {
+            if let Err(e) = guarded(|| c.team_share()) {
+                c.log_error(&format!("shared learning failed:\n{e}"));
+            }
+            last_team = now_epoch();
         }
         c.waiter().wait(FAST_POLL_SECONDS);
     }

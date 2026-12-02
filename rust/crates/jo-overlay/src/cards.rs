@@ -224,7 +224,7 @@ fn kind_colour(kind: Kind) -> Color32 {
         Kind::NewTicket | Kind::CatchUp | Kind::Assigned => c::accent(),
         Kind::AtRisk | Kind::MineAtRisk => c::warn(),
         Kind::Reply | Kind::Mention => c::info(),
-        Kind::Update => c::ok(),
+        Kind::Update | Kind::Setup => c::ok(),
     }
 }
 
@@ -502,7 +502,7 @@ impl OverlayApp<'_> {
 
 /// A borderless, topmost card window, created hidden at its place.
 fn card_builder(title: &str, size: Vec2, at: placement::Rect, ppp: f32, created: bool) -> ViewportBuilder {
-    let builder = ViewportBuilder::default()
+    let builder = crate::app_icon::viewport()
         .with_title(title)
         .with_decorations(false)
         .with_always_on_top()

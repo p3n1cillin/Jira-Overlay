@@ -15,6 +15,13 @@ use crate::util;
 /// Suggestions older than this are from a learner that has stopped.
 const SUGGESTIONS_MAX_AGE: f64 = 900.0;
 
+pub const STATUS_FILE: &str = "triage_status.json";
+pub const REPORT_FILE: &str = "TRIAGE_REPORT.md";
+
+pub fn report_available(root: &Path) -> bool {
+    root.join(STATUS_FILE).is_file() || root.join(REPORT_FILE).is_file()
+}
+
 /// Display-only routing suggestions, re-parsed only when the file changes.
 #[derive(Default)]
 pub struct Suggestions {
@@ -54,7 +61,7 @@ impl Suggestions {
 
 /// Python `datetime.fromisoformat` for the shapes the learner writes.
 /// Naive stamps are local time.
-fn parse_iso(text: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_iso(text: &str) -> Option<DateTime<Utc>> {
     let text = text.trim();
     if let Ok(stamp) = DateTime::parse_from_rfc3339(text) {
         return Some(stamp.with_timezone(&Utc));
@@ -116,6 +123,25 @@ pub struct LearnerLines {
     pub details: Option<String>,
     /// `"⚠︎ Drift since …: …"`, if any.
     pub drift: Option<String>,
+    /// Shared learning, when a team folder is set: the line, and whether it
+    /// reports a problem.
+    pub team: Option<(String, bool)>,
+}
+
+/// The shared-learning line from the status file's `team` block.
+fn team_line(team: Option<&Value>) -> Option<(String, bool)> {
+    let team = team?.as_object()?;
+    if let Some(problem) = team.get("problem").filter(|v| util::truthy(Some(v))) {
+        return Some((format!("Shared learning: {}", util::py_str(problem)), true));
+    }
+    let count = |k: &str| team.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let mates = match count("teammates") {
+        0 => "no teammates yet".to_owned(),
+        1 => "1 teammate".to_owned(),
+        n => format!("{n} teammates"),
+    };
+    let when = team.get("lastShared").map(util::py_str).unwrap_or_default();
+    Some((format!("Shared learning: {mates} · {} decisions received · last shared {when}", count("received")), false))
 }
 
 /// Build the block from whatever shape the status file had.
@@ -156,7 +182,8 @@ pub fn learner_lines(status: &Map<String, Value>) -> LearnerLines {
         let date = d.get("date").map_or_else(|| "last tune".to_owned(), util::py_str);
         Some(format!("⚠\u{FE0E} Drift since {date}: {}", util::py_str(detail)))
     });
-    LearnerLines { healthy, headline, details: (!details.is_empty()).then(|| details.join(" · ")), drift }
+    let team = team_line(status.get("team"));
+    LearnerLines { healthy, headline, details: (!details.is_empty()).then(|| details.join(" · ")), drift, team }
 }
 
 /// One accuracy cell: `(percent, predictions)`.
@@ -436,5 +463,23 @@ mod tests {
         ));
         assert_eq!(stale.headline, "Learner status is stale; check that it is running");
         assert_eq!(learner_lines(&map(json!({"version": "2026.11.24"}))).details.as_deref(), Some("v2026.11.24"));
+    }
+
+    #[test]
+    fn the_shared_learning_line() {
+        assert_eq!(learner_lines(&map(json!({}))).team, None, "no line while sharing is off");
+        assert_eq!(learner_lines(&map(json!({"team": null}))).team, None);
+        let shared = json!({"team": {"teammates": 1, "received": 120, "sent": 40, "lastShared": "2026-12-02 15:00"}});
+        assert_eq!(
+            learner_lines(&map(shared)).team,
+            Some(("Shared learning: 1 teammate · 120 decisions received · last shared 2026-12-02 15:00".into(), false))
+        );
+        let alone = json!({"team": {"teammates": 0, "lastShared": "2026-12-02 15:00"}});
+        assert!(learner_lines(&map(alone)).team.unwrap().0.contains("no teammates yet"));
+        let failed = json!({"team": {"teammates": 1, "problem": "The team folder could not be used (gone)."}});
+        assert_eq!(
+            learner_lines(&map(failed)).team,
+            Some(("Shared learning: The team folder could not be used (gone).".into(), true))
+        );
     }
 }

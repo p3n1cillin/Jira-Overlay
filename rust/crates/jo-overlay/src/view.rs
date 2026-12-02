@@ -105,6 +105,8 @@ pub struct Actions {
     pub install_now: bool,
     pub diagnostics: bool,
     pub reconfigure: bool,
+    pub inspect_desk: bool,
+    pub learner_report: bool,
     pub save: bool,
     pub cancel: bool,
     /// The press landed somewhere that drags the window.
@@ -256,6 +258,12 @@ impl OverlayApp<'_> {
         }
         if a.reconfigure {
             self.reconfigure(ctx);
+        }
+        if a.inspect_desk {
+            self.inspect_desk();
+        }
+        if a.learner_report {
+            self.open_learner_report(ctx);
         }
         if a.save {
             self.save_settings();
@@ -949,6 +957,24 @@ impl OverlayApp<'_> {
                 let dim8 = |ui: &mut Ui, text: &str| widgets::label(ui, text, theme::regular(8.0), c::fg_dim());
                 let fg8 = |ui: &mut Ui, text: &str| widgets::label(ui, text, theme::regular(8.0), c::fg());
 
+                widgets::section(ui, "Desk setup");
+                let pending = panel.desk_inspection.is_some();
+                if widgets::flat_button(
+                    ui,
+                    if pending { "Inspecting your desk…" } else { "Set up for my desk" },
+                    theme::bold(9.0),
+                    (c::fg(), c::input(), c::chip()),
+                    None,
+                    !pending,
+                )
+                .clicked()
+                {
+                    a.inspect_desk = true;
+                }
+                if let Some((message, problem)) = panel.desk_setup_message {
+                    widgets::label(ui, message, theme::regular(8.0), if problem { c::warn() } else { c::fg_dim() });
+                }
+
                 widgets::section(ui, "Stats refresh interval");
                 dim8(ui, REFRESH_NOTE);
                 ui.horizontal(|ui| {
@@ -1170,6 +1196,35 @@ impl OverlayApp<'_> {
                     if let Some(view) = &panel.accuracy {
                         accuracy_table(ui, view);
                     }
+                    if widgets::flat_button(
+                        ui,
+                        "Open learner report",
+                        theme::bold(9.0),
+                        (c::fg(), c::input(), c::chip()),
+                        None,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        a.learner_report = true;
+                    }
+                }
+
+                widgets::section(ui, "Shared learning (optional)");
+                dim8(ui, "Teammates on the same desk can pool what their learners learn. Give everyone the same folder; leave it empty to keep learning to yourself.");
+                fg8(ui, "Team folder:");
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut f.team_folder)
+                        .hint_text(r"\\server\share\Team")
+                        .desired_width(f32::INFINITY),
+                );
+                widgets::field_ring(ui, &field);
+                dim8(ui, "It will hold ticket summaries, descriptions and reporter names from your desk: use a folder only your team can open.");
+                if let Some(problem) = crate::settings::team_folder_problem(&f.team_folder) {
+                    widgets::label(ui, problem, theme::regular(8.0), c::warn());
+                }
+                if let Some((line, problem)) = panel.learner.as_ref().and_then(|l| l.team.as_ref()) {
+                    widgets::label(ui, line, theme::regular(8.0), if *problem { c::warn() } else { c::fg_dim() });
                 }
                 ui.add_space(6.0);
             });
@@ -1209,7 +1264,7 @@ impl OverlayApp<'_> {
 /// grid: the route column takes what the numbers leave (long names end in
 /// an ellipsis, full name on hover); the numbers are right-aligned and never
 /// wrap.
-fn accuracy_table(ui: &mut Ui, view: &crate::learner::AccuracyView) {
+pub(crate) fn accuracy_table(ui: &mut Ui, view: &crate::learner::AccuracyView) {
     use crate::learner::cell_text;
     ui.add_space(6.0);
     let small = theme::regular(8.0);

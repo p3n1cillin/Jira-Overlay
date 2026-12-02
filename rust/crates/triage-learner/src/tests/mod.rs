@@ -22,6 +22,7 @@ mod legacy;
 mod progress;
 mod recovery;
 mod review;
+mod team;
 
 type SearchFn = Box<dyn Fn(&str) -> Vec<Value> + Send>;
 
