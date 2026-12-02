@@ -601,6 +601,10 @@ fn main() {
     );
     let root = std::env::temp_dir().join(format!("jo-motion-check-{}", std::process::id()));
     std::fs::create_dir_all(&root).expect("a temporary folder");
+    // Kept outside the folder above, which a finished run removes.
+    let crashes = std::env::temp_dir().join(format!("jo-motion-check-{}.crash.log", std::process::id()));
+    jo_overlay::crashlog::install(&crashes);
+    println!("a crash is recorded in {}", crashes.display());
     let config = json!({
         "domain": "example.invalid", "email": "a@example.invalid", "token": "FAKE", "serviceDeskName": "Test desk",
         "projectKey": "TEST", "serviceDeskId": 1, "alertQueues": ["Open"], "alertQueuesAsked": true,

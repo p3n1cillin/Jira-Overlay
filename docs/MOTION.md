@@ -192,9 +192,13 @@ A longer OpenGL run (420 seconds, 1,383 changes, PC locked throughout) ended cor
 
 Every run that finished ended correctly: in the right place, fully shown, with nothing moving, no cards left and 7 frames in 6 seconds of quiet. In group 3, window (USER) and graphics (GDI) objects went up and down without building up, with peaks of 35 and 44 for OpenGL and 20 and 16 for Direct3D 12. The release's peaks in group 4 were 27 and 36. In group 1, OpenGL's private memory went from 41.1 to 42.8 MB in the 15 minutes before its last sample. Direct3D 12's went from 311.0 to 327.8 MB and was still rising at the end: 0.86 MB a minute in the first five minutes, then 0.38-0.67.
 
-### A crash in release 2026.12.01
+### A crash in release 2026.12.01 (cause found and fixed in 2026.12.02)
 
 In normal use on the test PC, the installed 2026.12.01 overlay stopped with a panic in egui 0.37.0 (`context.rs:4714`). The guardian restarted it in about 6 seconds. egui panics there when `show_viewport_immediate` returns without having called the window's drawing code. With OpenGL, eframe returns early in that way if, for example, it cannot create the window. Which case it was is not known, because the app does not save egui's and eframe's own log messages. **This version also uses `show_viewport_immediate`, so it may be able to stop in the same way.** Nothing links this to the stress-test crash, or rules a link out.
+
+**Found and fixed in 2026.12.02.** On Windows, eframe 0.37.0 draws a hidden window from a timer (`new_events`), outside the event loop. A new pop-up opened in such a frame cannot get a window, so its drawing code never runs, and egui panics at exactly this line. The `hidden_popup_check` developer tool hides its main window and then opens new pop-ups. Without the fix it panicked every time, with OpenGL and Direct3D 12. With it, it passed both, and it also passed with the main window shown. eframe 0.38.0 fixed this the same way, and 2026.12.02 applies that fix to a copy of 0.37.0 (`rust/vendor`). The app already avoided opening its cards, search box and quick view while hidden, so which pop-up hit it in normal use is not known. The fix covers them all.
+
+The stress-test crash is different: it was an access violation, and its output had no panic. From 2026.12.02 the overlay, and `motion_check`, record where such a crash happened (module names and offsets only).
 
 ### Direct3D 12 memory: not shown to be a regression; cause not found
 
