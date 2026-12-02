@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
 members = ["crates/jo-core", "crates/jo-jira", "crates/triage-engine", "crates/triage-learner", "crates/jo-overlay", "crates/jira-overlay", "crates/jo-release"]
+# Third-party code with a small fix; not ours to lint or format.
+exclude = ["vendor"]
+
+# eframe 0.37.0 with one fix backported from 0.38.0: see vendor/README.md.
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
 
 [workspace.package]
 edition = "2024"

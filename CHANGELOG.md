@@ -4,6 +4,18 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
+## [2026.12.02]
+
+### Fixed
+- The overlay could stop, and be restarted automatically a few seconds later, if a pop-up window had to be created while the overlay was hidden. This is what stopped release 2026.12.01 once in normal use (a panic in egui, `context.rs:4714`). The cause was in eframe 0.37.0: on Windows it draws a hidden window from a timer, where it cannot create windows. The fix eframe made in 0.38.0 is applied to the copy of eframe 0.37.0 in `rust/vendor`. A new developer check, `hidden_popup_check`, panicked every time without it, with OpenGL and Direct3D 12, and passes with it.
+
+### Added
+- If Windows itself stops the overlay (an access violation, for example), where it was is added to `.app-lifecycle\overlay.fault.log`: the error code, the address it touched and the call stack as module names and offsets. No paths, memory contents or Jira data. A panic was already recorded there; this kind of stop was not recorded anywhere.
+
+### Known issues
+- With OpenGL, one of six 30-minute stress tests of 2026.12.01.3 crashed (`0xC0000005`, an access violation). Its output had no panic, so it is not the crash fixed above. The cause is still not known. If it happens again, the new record shows where.
+- With Direct3D 12, memory rises during long bursts of notification cards, as described under 2026.12.01.3.
+
 ## [2026.12.01.3]
 
 Smoother movement throughout, on one shared motion system. How it works, what was measured and what was not: [docs/MOTION.md](docs/MOTION.md).

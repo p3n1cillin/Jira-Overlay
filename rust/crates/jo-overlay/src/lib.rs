@@ -24,6 +24,7 @@ pub mod app_icon;
 pub mod cards;
 pub mod clock;
 pub mod counter;
+pub mod crashlog;
 pub mod finder;
 pub mod glide;
 pub mod graphics;

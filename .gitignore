@@ -58,6 +58,8 @@ __pycache__/
 
 # Screenshots / debug artefacts
 *.png
+# Third-party icon that the vendored eframe builds in.
+!rust/vendor/eframe/data/icon.png
 
 # Rust port
 rust/target/

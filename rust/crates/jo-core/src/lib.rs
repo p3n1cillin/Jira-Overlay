@@ -27,7 +27,7 @@ pub mod updates;
 /// a newer build of the same source). The release version is the literal.
 pub const VERSION: &str = match option_env!("JIRA_OVERLAY_VERSION_OVERRIDE") {
     Some(version) => version,
-    None => "2026.12.01.3",
+    None => "2026.12.02",
 };
 /// GitHub repository the notify-only update check consults.
 pub const REPOSITORY: &str = "p3n1cillin/Jira-Overlay";
