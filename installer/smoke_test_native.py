@@ -197,6 +197,29 @@ def relaunch_checks(native):
     stop_all()
 
 
+def one_click_checks(native):
+    """A plain double-click (no flags) over the running app: no page waits for
+    a click, the app is closed, installed over and started again."""
+    subprocess.run([str(ROOT / "JiraOverlay.exe")], timeout=60)
+    wait_for(both_running, 90, "the apps to start before the one-click setup")
+    before = record("overlay").get("pid")
+    log = Path(os.environ.get("RUNNER_TEMP", os.environ["TEMP"])) / f"setup-one-click-{time.time_ns()}.log"
+    setup = subprocess.Popen([str(native), f"/LOG={log}"])
+    try:
+        code = setup.wait(timeout=300)
+    except subprocess.TimeoutExpired:
+        setup.kill()
+        code = None
+    if code != 0 and log.is_file():
+        print(log.read_text(encoding="utf-8-sig", errors="replace")[-6000:])
+    check("a plain double-click setup over the running app finishes without any clicks", code == 0, f"exit {code}")
+    wait_for(lambda: both_running() and record("overlay").get("pid") not in (None, before), 90,
+             "the one-click setup to start the apps again")
+    check("the one-click setup closed the running app and started the new one",
+          all(updates.component_running(m) for m in updates.MUTEXES))
+    stop_all()
+
+
 def auto_update_checks(native, newer, tool, key):
     scratch = Path(tempfile.mkdtemp(prefix="jira-update-smoke-"))
     share = scratch / "share"
@@ -421,6 +444,7 @@ def main(native, python, newer=None, tool=None, key=None):
           and record("learner").get("reason") == "update", json.dumps([record("overlay"), record("learner")]))
     check("an update stop keeps the components wanted", record("overlay").get("wanted", True) is True)
     relaunch_checks(native)
+    one_click_checks(native)
 
     # 4. Signed automatic update from a share.
     if newer:

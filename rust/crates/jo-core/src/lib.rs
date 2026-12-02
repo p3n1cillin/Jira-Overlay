@@ -27,11 +27,11 @@ pub mod updates;
 /// a newer build of the same source). The release version is the literal.
 pub const VERSION: &str = match option_env!("JIRA_OVERLAY_VERSION_OVERRIDE") {
     Some(version) => version,
-    None => "2026.12.02",
+    None => "2026.12.02.1",
 };
 /// GitHub repository the notify-only update check consults.
 pub const REPOSITORY: &str = "p3n1cillin/Jira-Overlay";
-/// File whose presence keeps every component closed pending IT approval.
+/// File whose presence keeps every component closed (a security hold).
 pub const SECURITY_HOLD: &str = ".jira-overlay-security-hold";
 
 /// True when the installation folder carries the incident security hold.

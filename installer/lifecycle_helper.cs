@@ -1,11 +1,13 @@
 // Build-time .NET Framework helper. No PowerShell, runtime compilation,
-// remote-memory APIs, forced termination, task creation or task execution.
+// remote-memory APIs, task creation or task execution. It closes only
+// processes started from the installation it is given.
 using System;
 using System.IO;
 using System.Text;
 using System.Linq;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Management;
 using System.Threading;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
@@ -64,6 +66,12 @@ public static class JiraInstaller {
         }
         return false;
     }
+    // Scripts of the Python builds, whose processes are python(w).exe.
+    static readonly string[] PythonScripts = {"jira_overlay.pyw", "triage_learner.pyw", "launch_installed.pyw", "app_guard.pyw"};
+    // Setup always installs over a running app: first every component is asked
+    // to save and quit (the stop event each one listens for), then whatever is
+    // still running from these folders is closed. Only this user's processes
+    // started from these folders: never setup, another program or another copy.
     public static void StopCompanions(string[] roots, string[] names, int timeout) {
         FailureCode = "JIRA-I110";
         Progress(10, "Checking running applications...");
@@ -77,22 +85,62 @@ public static class JiraInstaller {
                     handles.Add(handle);
                     handle.Set();
                 } catch (WaitHandleCannotBeOpenedException) {
-                } catch (UnauthorizedAccessException) {
-                    throw new IOException("The running app's shutdown signal could not be opened. Choose Quit on the Jira tray icon, then Retry.");
-                }
+                } catch (UnauthorizedAccessException) { }
             }
-            FailureCode = "JIRA-I111";
-            if (handles.Count == 0 && Running(names)) throw new IOException("Choose Quit on BOTH Jira tray icons, then Retry. Older builds have no safe shutdown listener. Nothing was force-killed.");
+            // Nothing listening (an old or ZIP copy): nothing to wait for.
+            int grace = handles.Count == 0 ? 0 : timeout;
             var timer = Stopwatch.StartNew();
             int lastNotice = -5;
-            while (Running(names)) {
-                FailureCode = "JIRA-I112";
-                if (timer.Elapsed.TotalSeconds >= timeout) throw new IOException("Apps are still saving or running. Choose Quit on BOTH Jira tray icons, wait, then Retry. Nothing was force-killed.");
+            while (Running(names) && timer.Elapsed.TotalSeconds < grace) {
                 int elapsed = (int)timer.Elapsed.TotalSeconds;
-                if (elapsed - lastNotice >= 5) { Progress(20, "Waiting for a safe save/close (" + elapsed + "s)..."); lastNotice = elapsed; }
+                if (elapsed - lastNotice >= 5) { Progress(20, "Waiting for Jira Overlay to save and close (" + elapsed + "s)..."); lastNotice = elapsed; }
                 Thread.Sleep(200);
             }
         } finally { foreach (var handle in handles) handle.Dispose(); }
+        if (!Running(names)) return;
+        FailureCode = "JIRA-I111";
+        Progress(25, "Closing Jira Overlay...");
+        foreach (int id in OwnedProcesses(roots)) {
+            try { using (var process = Process.GetProcessById(id)) { process.Kill(); process.WaitForExit(10000); } }
+            catch (ArgumentException) { } // already gone
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+        }
+        var wait = Stopwatch.StartNew();
+        while (Running(names) && wait.Elapsed.TotalSeconds < 10) Thread.Sleep(200);
+        FailureCode = "JIRA-I112";
+        if (Running(names)) throw new IOException("Jira Overlay is still running from another folder and could not be closed. Choose Quit on its tray icon, then Retry.");
+    }
+    // This session's Jira Overlay processes started from one of `roots`:
+    // JiraOverlay.exe there, or Python running the app's scripts from there.
+    public static int[] OwnedProcesses(string[] roots) {
+        var folders = roots.Select(r => Canonical(r).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        int self = Process.GetCurrentProcess().Id, session = Process.GetCurrentProcess().SessionId;
+        Func<string,bool> inside = path => path != "" && folders.Any(f => path.StartsWith(f, StringComparison.OrdinalIgnoreCase));
+        Func<string,bool> python = exe => new[] {"python.exe", "pythonw.exe"}.Contains(Path.GetFileName(exe), StringComparer.OrdinalIgnoreCase);
+        Func<string,string,bool> owned = (exe, line) =>
+            (Same(Path.GetFileName(exe), NativeExe) && inside(exe))
+            || (python(exe) && (inside(exe) || folders.Any(f => PythonScripts.Any(s => line.IndexOf(f + s, StringComparison.OrdinalIgnoreCase) >= 0))));
+        var found = new List<int>();
+        try {
+            using (var search = new ManagementObjectSearcher("SELECT ProcessId, SessionId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = 'JiraOverlay.exe' OR Name = 'python.exe' OR Name = 'pythonw.exe'"))
+            using (var results = search.Get())
+                foreach (ManagementObject process in results) using (process) {
+                    int id = Convert.ToInt32(process["ProcessId"]);
+                    if (id == self || Convert.ToInt32(process["SessionId"]) != session) continue;
+                    if (owned(process["ExecutablePath"] as string ?? "", process["CommandLine"] as string ?? "")) found.Add(id);
+                }
+        } catch (Exception) {
+            // Without WMI only executable paths can be read.
+            foreach (var process in Process.GetProcesses()) using (process) {
+                try {
+                    if (process.Id == self || process.SessionId != session) continue;
+                    string exe = process.MainModule.FileName;
+                    if (owned(exe, "")) found.Add(process.Id);
+                } catch (Exception) { }
+            }
+        }
+        return found.ToArray();
     }
     public static void Migrate(string oldRoot, string target) {
         FailureCode = "JIRA-I120";
@@ -224,7 +272,7 @@ public static class JiraInstaller {
             if (source != "") { SafeTree(source,false); if (!File.Exists(Path.Combine(source,Scripts[0])) || !File.Exists(Path.Combine(source,Scripts[1]))) throw new IOException("Select the old folder containing both application scripts."); }
             string[] roots = source == "" ? new[] {root} : new[] {root,source};
             if (action == "Prepare" || action == "Stop") {
-                StopCompanions(roots,Mutexes,300);
+                StopCompanions(roots,Mutexes,60);
                 if (action == "Prepare" && source != "") Migrate(source,root);
             } else if (action == "Finish" || action == "RemoveStartup") {
                 FailureCode = "JIRA-I130";
