@@ -38,14 +38,16 @@ SetupIconFile={#SourcePath}..\rust\crates\jira-overlay\assets\app.ico
 UninstallDisplayIcon={app}\runtime\pythonw.exe
 #endif
 VersionInfoVersion={#AppVersion}
-LicenseFile={#StageDir}\LICENSE
+; One click: no licence, task, ready or finished page. Setup closes a running
+; copy itself, installs over it and starts it again (see RelaunchApplication).
 DisableReadyPage=yes
+DisableFinishedPage=yes
 Uninstallable=yes
 SetupLogging=yes
 UninstallLogging=yes
 
 [Tasks]
-Name: startup; Description: "Start Jira Overlay and the learner when I sign in (requires IT approval)"; Flags: unchecked
+Name: startup; Description: "Start Jira Overlay and the learner when I sign in"; Flags: unchecked
 Name: importlegacy; Description: "Import settings from a separate old ZIP folder (optional)"; Flags: unchecked; Check: CanImportLegacy
 
 #ifdef Native
@@ -83,11 +85,10 @@ Name: "{group}\Uninstall Jira Overlay"; Filename: "{uninstallexe}"; Check: MakeS
 [INI]
 Filename: "{app}\.jira-overlay-install"; Section: "Install"; Key: "Application"; String: "JiraOverlay"
 
+#ifndef Native
+; The native build starts itself from [Code] once setup has finished.
 [Run]
-#ifdef Native
-Filename: "{app}\JiraOverlay.exe"; WorkingDir: "{app}"; Description: "Launch Jira Overlay after IT approval"; Flags: nowait postinstall unchecked skipifsilent; Check: LaunchApplication
-#else
-Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\launch_installed.pyw"""; WorkingDir: "{app}"; Description: "Launch Jira Overlay after IT approval"; Flags: nowait postinstall unchecked skipifsilent; Check: LaunchApplication
+Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\launch_installed.pyw"""; WorkingDir: "{app}"; Description: "Launch Jira Overlay"; Flags: nowait skipifsilent; Check: LaunchApplication
 #endif
 
 [Code]
@@ -126,10 +127,11 @@ function LaunchApplication: Boolean;
 begin Result := not HasFlag('NOLAUNCH') and not FileExists(ExpandConstant('{app}\.jira-overlay-security-hold')); end;
 
 #ifdef Native
-// /RELAUNCH (the app's signed share update): start the apps again after a
-// successful install. /NOLAUNCH and the security hold always win.
+// /RELAUNCH (the app's signed share update) or a setup someone started
+// themselves (not silent): start the apps after a successful install.
+// /NOLAUNCH and the security hold always win.
 function RelaunchApplication: Boolean;
-begin Result := HasFlag('RELAUNCH') and LaunchApplication; end;
+begin Result := (HasFlag('RELAUNCH') or not WizardSilent) and LaunchApplication; end;
 
 // /UPDATESOURCE="\\server\share\folder" or "X:\folder": the update source preset.
 function UpdateSourceValid(Value: String): Boolean;
@@ -174,12 +176,15 @@ begin
 end;
 
 procedure RelaunchAfterUpdate;
-var Code: Integer;
+var Code: Integer; Args: String;
 begin
   if Relaunched or not RelaunchApplication then exit;
   if not FileExists(InstallRoot + '\JiraOverlay.exe') then exit;
   Relaunched := True;
-  if not ExecAsOriginalUser(InstallRoot + '\JiraOverlay.exe', '--resume', InstallRoot,
+  // A signed update keeps components the user closed on purpose closed;
+  // someone who ran setup themselves wants it running.
+  if HasFlag('RELAUNCH') then Args := '--resume' else Args := '';
+  if not ExecAsOriginalUser(InstallRoot + '\JiraOverlay.exe', Args, InstallRoot,
     SW_SHOWNORMAL, ewNoWait, Code) then
     Log('Relaunch failed: ' + SysErrorMessage(Code));
 end;
@@ -241,7 +246,7 @@ begin
   if not Result then begin
     if not ReadResult(ErrorText) then begin
       ErrorText := '[JIRA-I900] Installer helper failed (Windows/helper status ' + IntToStr(Code) + '). See the Setup Log in your Windows TEMP folder. ' +
-        'If application control blocked the native helper, ask your IT team. No running learner is force-killed.';
+        'Security software may have blocked the installer helper.';
       SaveStringToFile(ErrorFile, UTF8Encode(ErrorText), False);
     end;
     Log(ErrorText);
@@ -296,9 +301,8 @@ function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   InstallRoot := WizardDirValue;
   AlreadyInstalled := FileExists(InstallRoot + '\unins000.exe');
-  Result := (PageID = LegacyPage.ID) and
-    (AlreadyInstalled or HasExistingLearner(InstallRoot) or HasFlag('NOMIGRATE') or
-     ((not WizardIsTaskSelected('importlegacy')) and (LegacyPage.Values[0] = '')));
+  // One click: tasks come only from /TASKS, a ZIP import only from /LEGACYDIR.
+  Result := (PageID = wpSelectTasks) or (PageID = wpReady) or (PageID = LegacyPage.ID);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -314,10 +318,10 @@ begin
   InstallRoot := WizardDirValue;
   AlreadyInstalled := FileExists(InstallRoot + '\unins000.exe');
   RequestedStartup := WizardIsTaskSelected('startup');
-  // Silent upgrades have no opportunity to confirm task defaults. Snapshot
-  // the live preference BEFORE code/startup replacement, not Inno's saved
-  // selection from an older installer. Explicit opt-out wins for all modes.
-  if WizardSilent and AlreadyInstalled then RequestedStartup := LiveStartupEnabled(InstallRoot);
+  // There is no task page: an upgrade keeps the live preference, snapshotted
+  // BEFORE code/startup replacement (not Inno's saved selection from an older
+  // installer); /TASKS=startup can only add it. /NOSTARTUP wins for all modes.
+  if AlreadyInstalled then RequestedStartup := RequestedStartup or LiveStartupEnabled(InstallRoot);
   if HasFlag('NOSTARTUP') then RequestedStartup := False;
   Source := LegacyPage.Values[0];
   if HasFlag('NOMIGRATE') or AlreadyInstalled or HasExistingLearner(InstallRoot) then Source := '';

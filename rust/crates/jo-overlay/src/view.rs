@@ -1132,7 +1132,7 @@ impl OverlayApp<'_> {
                     });
                 } else {
                     ui.add(Check::new(&mut f.check_updates, "Check for application updates"));
-                    dim8(ui, "Updates notify only. Installation requires user/IT approval.");
+                    dim8(ui, "New versions are announced here. Run the installer from the release page to update.");
                     dim8(ui, &update_status);
                     if ui.button("Check for updates").clicked() {
                         a.check_updates = true;

@@ -10,7 +10,7 @@ def build_helper(output):
     output.parent.mkdir(parents=True, exist_ok=True)
     compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64", "/optimize+",
-        "/reference:Microsoft.CSharp.dll", "/out:" + str(output),
+        "/reference:Microsoft.CSharp.dll", "/reference:System.Management.dll", "/out:" + str(output),
         str(Path(__file__).with_name("lifecycle_helper.cs"))], check=True)
     sign_if_configured(output)
     return output

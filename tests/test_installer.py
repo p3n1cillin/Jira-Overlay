@@ -71,7 +71,11 @@ with tempfile.TemporaryDirectory(prefix="jira-native-unit-") as directory:
     native.mkdir()
     (native/"JiraOverlay.exe").write_bytes(b"placeholder; never executed")
     check("a native (Rust) installation is recognised, not refused as unrelated",run("validate",native).returncode==0)
-    for mode in ("cooperative","legacy"):
+    # cooperative: listens for setup's stop event. legacy: an old copy of this
+    # installation with no listener, so setup closes it. stranger: holds the
+    # lock but nothing shows it belongs here. elsewhere: the app's script, but
+    # from another folder. Setup never closes the last two.
+    for mode in ("cooperative","legacy","stranger","elsewhere"):
         mutex="Local\\JiraHelperUnit-"+uuid.uuid4().hex
         ipc=root/mode
         ipc.mkdir()
@@ -90,7 +94,15 @@ finally:
  if e:k.CloseHandle(e)
  k.CloseHandle(m)
 '''
-        child=subprocess.Popen([sys.executable,"-c",code,mutex,u._event_name(ipc,"stop"),mode],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        if mode in ("legacy","elsewhere"):
+            folder=ipc if mode=="legacy" else root/"Another copy"
+            folder.mkdir(exist_ok=True)
+            script=folder/"jira_overlay.pyw"
+            script.write_text(code)
+            command=[sys.executable,str(script)]
+        else:
+            command=[sys.executable,"-c",code]
+        child=subprocess.Popen(command+[mutex,u._event_name(ipc,"stop"),mode],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
             ready = child.stdout.readline().strip()
             assert ready == "READY", (ready,child.stderr.read())
@@ -98,9 +110,16 @@ finally:
             if mode=="cooperative":
                 child.wait(timeout=5)
                 check("native shutdown signals an isolated cooperative writer",result.returncode==0)
+            elif mode=="legacy":
+                child.wait(timeout=10)
+                check("a running copy of this installation with no listener is closed, so setup can install over it",
+                      result.returncode==0 and child.poll() is not None,result.stderr)
             else:
-                check("legacy apps receive a manual-Quit instruction without forced termination",result.returncode!=0 and "BOTH Jira tray icons" in result.stderr and child.poll() is None)
-        finally: child.communicate("\n",timeout=25)
+                check(f"setup never closes a process that is not this installation's ({mode})",
+                      result.returncode!=0 and "could not be closed" in result.stderr and child.poll() is None,result.stderr)
+        finally:
+            if child.poll() is None: child.communicate("\n",timeout=25)
+            else: child.communicate(timeout=25)
 
 source=(PROJECT/"installer/lifecycle_helper.cs").read_text()
 check("native helper has no task registration or remote-memory feature",not any(s in source for s in ("RegisterTaskDefinition","VirtualAllocEx","WriteProcessMemory","CreateRemoteThread")))

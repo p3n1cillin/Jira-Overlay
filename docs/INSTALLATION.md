@@ -17,37 +17,33 @@ installer contains no credentials, tenant IDs, queue names or trained models.
 
 The EXE is currently **unsigned**: Windows may show an unknown-publisher or
 SmartScreen warning. Obtain it only from the repository release page; the release
-includes SHA-256 checksums. Corporate application-control policy may require
-approval by your IT team. There is no claim that a checksum is code signing.
+includes SHA-256 checksums. There is no claim that a checksum is code signing.
 
 ## Older GitHub ZIP or clone
 
-The optional previous-installation page usually detects the old folder from
-Windows startup entries. Otherwise browse to the folder containing
-`jira_overlay.pyw`, `triage_learner.pyw` and your personal configuration. Leave it
-blank for a new user. The installer copies verified configuration, models,
+Setup is one click: it has no pages to fill in. To bring settings over from an old
+ZIP or clone folder (the one containing `jira_overlay.pyw`, `triage_learner.pyw`
+and your personal configuration), run setup with `/LEGACYDIR="<that folder>"`. The installer copies verified configuration, models,
 history, reviews and reports but never imports old executable code. It will not
 merge or replace a different dataset already at the destination.
 
 Use the **same Windows account**: encrypted Jira credentials are protected by
 Windows DPAPI and should not be copied between users. Original folders and their
 historical `triage_backups/` stay untouched for recovery. Do not delete the old
-folder until you have checked the new installation. Setup automatically asks
-newer builds to save/close. Identifiable older builds are closed through their
-Tk/pystray window loops, without terminating other Python programs. Legacy builds
-retain their last-saved data; unlike newer builds, they cannot promise to flush
-unsaved learning on exit. Unrecognised or security-blocked copies require
-**Quit** on both tray icons. Setup automatically waits up to five minutes for
-supported builds to finish saving/tuning, with elapsed progress, and up to 30
-seconds for an old window loop to close. If that limit is reached, wait for both
-tray icons to disappear, then **Retry**. A fresh install
-also requires any old running copy to close. The installer never force-kills a learner.
+folder until you have checked the new installation.
+
+Setup installs over a running Jira Overlay. It asks the running app to save and
+quit, waits up to a minute, then closes whatever of that installation is still
+running (`JiraOverlay.exe` there, or Python running its scripts), and starts the
+new version when it has finished. Unsaved learning from the last few minutes can
+be lost if the app had to be closed. A copy running from another folder is never
+closed: quit it from its tray icon, then **Retry**.
 
 Setup logs are created automatically in `%TEMP%` as `Setup Log ... .txt`.
 If setup closes unexpectedly, share the newest log with the maintainer (review
 it for local paths first). An explicit `/LOG="path"` can select the log location.
-If security software blocks the PowerShell helper, ask your IT team rather than
-disabling security controls.
+If security software blocks the installer helper, setup stops before changing
+anything. Do not disable security controls to get around it.
 
 Preparation shows a progress bar for app shutdown, checks and verified migration;
 file installation then uses the normal setup progress bar. Startup registration
@@ -57,13 +53,13 @@ and launch are automatic, respecting the user's existing startup preference.
 | --- | --- |
 | `JIRA-I101` | Unsafe/invalid destination, newer installed build, or wrong old folder. Follow the specific path message. |
 | `JIRA-I110` | Windows could not verify or signal running apps. Quit both tray icons and retry. |
-| `JIRA-I111` | Running copy could not be identified/asked to quit. Select its folder or quit both tray icons. |
-| `JIRA-I112` | App is still running after the displayed save/close limit. Wait for both icons to disappear, then retry. |
-| `JIRA-I113` | Legacy quit bridge failed or was blocked. Quit both icons manually; ask IT if policy blocked it. |
+| `JIRA-I111` | A running copy could not be closed. Quit it from its tray icon, then retry. |
+| `JIRA-I112` | Jira Overlay is still running from another folder. Quit it from its tray icon, then retry. |
+| `JIRA-I113` | Legacy quit bridge failed or was blocked. Quit both tray icons, then retry. |
 | `JIRA-I120` | Personal-data migration failed or would merge learners. Original data is retained; follow the specific copy/destination reason. |
 | `JIRA-I130` | Windows startup registration/cleanup failed. Check the log and rerun setup to repair. |
 | `JIRA-I140` | `/UPDATESOURCE` was not a UNC (`\\server\share\folder`) or drive (`X:\folder`) path, or `update_source.txt` could not be written. |
-| `JIRA-I900` | PowerShell helper could not run/complete. The log includes its Windows/helper status; ask IT about policy restrictions. |
+| `JIRA-I900` | The installer helper could not run or complete. The log includes its Windows/helper status. |
 
 These diagnostic codes are displayed in the message and log; the setup process
 still uses standard Inno exit statuses for deployment tools. Code `JIRA-I100`
@@ -215,13 +211,13 @@ apps were closed, setup starts the version that is still installed.
 | `JIRA-U322` | Setup ran but the version did not change; see the setup log. |
 | `JIRA-U330` | Refused by policy: security hold, setup already running, or not newer. |
 
-## User-session recovery and security approval
+## User-session recovery
 
 From 2026.11.24, Jira Overlay no longer uses scheduled recovery tasks. Windows Start launches an ordinary guardian process, which recovers unexpectedly exited companions using bounded backoff and local diagnostics. No task, service or script host is created. Recovery lasts only while that user-launched supervisor remains alive; it is not independent of logout or the parent process. Deliberate Quit stays closed. A new manual Start launch deliberately resumes both companions.
 
-New installs leave Windows startup and initial launch unchecked. Enabling startup requires explicit user/IT consent and creates an ordinary Run entry; that persistence remains visible to Defender. No zero-alert guarantee is made. Saving an unchanged startup preference does not rewrite it. A prior owned recovery task is removed only by the native installer's migration logic after validating its executable, script and working directory. Its definition is retained locally for review. No unrelated task is changed.
+New installs leave Windows startup off; turn it on in Settings. Upgrades keep the existing choice. Enabling startup creates an ordinary Run entry; that persistence remains visible to Defender. No zero-alert guarantee is made. Saving an unchanged startup preference does not rewrite it. A prior owned recovery task is removed only by the native installer's migration logic after validating its executable, script and working directory. Its definition is retained locally for review. No unrelated task is changed.
 
-Background update checks notify only, including when old configuration opted into automatic installation. The app does not execute downloads. Use Settings to open the configured release page, then run the approved installer manually. The native helper is compiled at build time and provides path validation, progress, graceful shutdown, migration and data retention without PowerShell scripts or policy overrides. Pre-IPC legacy apps require manual Quit; they are never force-killed.
+Background update checks notify only, including when old configuration opted into automatic installation. The app does not execute downloads. Use Settings to open the configured release page, then run the installer: it closes Jira Overlay, installs the update and starts it again. The native helper is compiled at build time and provides path validation, progress, graceful shutdown, migration and data retention without PowerShell scripts or policy overrides. Setup closes a running copy of the installation it updates, as described above.
 
 A `.jira-overlay-security-hold` file in the installation directory prevents launch and survives repair/update. Do not remove an incident hold or restart the app until explicitly approved. `.app-lifecycle/` retains private start/exit reasons, PIDs, exit codes and fault/stderr logs. Opening the diagnostic folder does not upload it; review logs before sharing them.
 
