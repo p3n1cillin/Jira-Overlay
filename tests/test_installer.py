@@ -1,4 +1,5 @@
 """Native helper tests using isolated files and unique IPC names only."""
+import ctypes
 import hashlib
 import json
 import os
@@ -99,7 +100,11 @@ finally:
             folder.mkdir(exist_ok=True)
             script=folder/"jira_overlay.pyw"
             script.write_text(code)
-            command=[sys.executable,str(script)]
+            # Named by its short (8.3) path where the volume has them, as on CI
+            # runners: setup must still recognise it.
+            buffer=ctypes.create_unicode_buffer(1024)
+            short=ctypes.windll.kernel32.GetShortPathNameW(str(script),buffer,1024)
+            command=[sys.executable,buffer.value if 0<short<1024 else str(script)]
         else:
             command=[sys.executable,"-c",code]
         child=subprocess.Popen(command+[mutex,u._event_name(ipc,"stop"),mode],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
