@@ -266,6 +266,45 @@ pub fn focus(raw: isize) {
     }
 }
 
+/// The window that has the keyboard focus, whoever's it is.
+pub fn foreground() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: plain Win32 query.
+    let found = unsafe { GetForegroundWindow() };
+    (!found.is_invalid()).then_some(found.0 as isize)
+}
+
+/// If `raw` still has the keyboard focus, give it to `previous`. Never
+/// takes it from anything else.
+pub fn give_focus_back(raw: isize, previous: Option<isize>) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible, SetForegroundWindow};
+    let Some(previous) = previous.filter(|p| *p != raw) else { return };
+    if foreground() != Some(raw) {
+        return;
+    }
+    // SAFETY: plain Win32 calls; `previous` may have closed (or be another
+    // app's), so it is checked first, and a stale handle only fails.
+    unsafe {
+        if IsWindow(Some(hwnd(previous))).as_bool() && IsWindowVisible(hwnd(previous)).as_bool() {
+            let _ = SetForegroundWindow(hwnd(previous));
+        }
+    }
+}
+
+/// Let clicks fall through a (layered) window to whatever is behind it.
+pub fn set_click_through(raw: isize, on: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+    // SAFETY: valid HWND owned by this process.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd(raw), GWL_EXSTYLE);
+        let bit = WS_EX_TRANSPARENT.0 as isize;
+        let wanted = if on { style | bit } else { style & !bit };
+        if wanted != style {
+            SetWindowLongPtrW(hwnd(raw), GWL_EXSTYLE, wanted);
+        }
+    }
+}
+
 /// Map or unmap the window without activating it (an alert must never steal
 /// keyboard focus).
 pub fn set_mapped(raw: isize, mapped: bool) {
@@ -315,6 +354,51 @@ pub fn animations_enabled() -> bool {
         )
     };
     read.is_err() || on.as_bool()
+}
+
+/// What Windows and this session allow (see `profile`). Anything that
+/// can't be read counts as allowed.
+pub fn environment() -> crate::profile::Environment {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_REMOTESESSION, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SystemParametersInfoW,
+    };
+    let mut contrast = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let mut power = SYSTEM_POWER_STATUS::default();
+    // SAFETY: plain queries; each pointer is to a stack value of the type
+    // (and, for the first, the size) its call expects.
+    let (high_contrast, battery_saver, remote) = unsafe {
+        let read = SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            Some((&raw mut contrast).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        (
+            read.is_ok() && contrast.dwFlags.contains(HCF_HIGHCONTRASTON),
+            GetSystemPowerStatus(&mut power).is_ok() && power.SystemStatusFlag == 1,
+            GetSystemMetrics(SM_REMOTESESSION) != 0,
+        )
+    };
+    crate::profile::Environment { animations: animations_enabled(), high_contrast, remote, battery_saver }
+}
+
+/// The colours of the user's Windows theme that a contrast theme sets.
+pub fn system_colours() -> crate::theme::c::System {
+    use windows::Win32::Graphics::Gdi::{COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT};
+    let read = |index| {
+        // SAFETY: plain query.
+        let [r, g, b, _] = unsafe { windows::Win32::Graphics::Gdi::GetSysColor(index) }.to_le_bytes();
+        eframe::egui::Color32::from_rgb(r, g, b)
+    };
+    crate::theme::c::System {
+        window: read(COLOR_WINDOW),
+        text: read(COLOR_WINDOWTEXT),
+        highlight: read(COLOR_HIGHLIGHT),
+        highlight_text: read(COLOR_HIGHLIGHTTEXT),
+    }
 }
 
 /// The notification area's small-icon size in pixels: Windows' metric at

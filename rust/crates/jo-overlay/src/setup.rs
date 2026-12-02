@@ -169,6 +169,7 @@ impl SetupApp {
                         .desired_width(260.0)
                         .margin(vec2(6.0, 5.0));
                     let resp = ui.add(edit);
+                    widgets::field_ring(ui, &resp);
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         save = true;
                     }
@@ -181,7 +182,7 @@ impl SetupApp {
                 let font = theme::regular(8.0);
                 let size = widgets::text_size(ui, text, &font);
                 let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                let colour = if resp.hovered() { c::accent_hi() } else { c::accent() };
+                let colour = theme::lerp(c::accent(), c::accent_hi(), widgets::hover_t(ui, &resp));
                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, colour);
                 ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, colour));
                 widgets::describe(&resp, Role::Link, text);
@@ -203,7 +204,21 @@ impl SetupApp {
                     save = true;
                 }
                 ui.add_space(4.0);
-                widgets::label(ui, &self.status, theme::regular(8.0), c::fg_dim());
+                // Always the same height, so nothing moves as it comes and goes.
+                let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+                let status = Some(self.status.as_str()).filter(|s| !s.is_empty());
+                if let Some((text, t)) = widgets::passing_note(&ctx, egui::Id::unique("setup-status"), status) {
+                    let colour = theme::alpha(c::fg_dim(), t);
+                    ui.painter().text(row.center(), Align2::CENTER_CENTER, text, theme::regular(8.0), colour);
+                }
+                if let Some(text) = status {
+                    widgets::describe(&resp, Role::Label, text);
+                }
+                if busy {
+                    let size = vec2(120.0, 2.0);
+                    let bar = egui::Rect::from_center_size(egui::pos2(row.center().x, row.bottom()), size);
+                    widgets::skeleton_bar(ui.painter(), bar, widgets::shimmer_phase(&ctx), 1.0);
+                }
             });
         });
         if save {
@@ -213,6 +228,10 @@ impl SetupApp {
 }
 
 impl eframe::App for SetupApp {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::graphics::pace();
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         SetupApp::ui(self, ui);
     }

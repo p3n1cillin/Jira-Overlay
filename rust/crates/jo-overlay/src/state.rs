@@ -15,17 +15,20 @@ use crate::clock;
 use crate::learner::Suggestions;
 use crate::links;
 use crate::model::Snapshot;
+use crate::motion::Timing;
 use crate::notify::Notice;
-use crate::placement;
 use crate::platform::Platform;
 use crate::poll::Shared;
+use crate::profile::Token;
 use crate::stats;
 use crate::util;
 
 /// Delay before the overlay appears for a genuinely new ticket, so the
 /// notification card lands first.
 pub const NEW_ALERT_SHOW_DELAY: Duration = Duration::from_millis(2500);
-pub const FADE: Duration = Duration::from_millis(190);
+/// The longest fade on the Balanced profile (see `Token::WindowIn`).
+#[cfg(test)]
+pub const FADE: Duration = Duration::from_millis(240);
 /// The row-change highlight: an accent tint easing back to the row.
 pub const FLASH: Duration = Duration::from_millis(14 * 28);
 /// An alert row's accent bar pulses this long after new tickets arrive.
@@ -61,6 +64,7 @@ pub struct Fade {
     start: f32,
     target: f32,
     began: Instant,
+    timing: Timing,
     unmap_when_done: bool,
 }
 
@@ -411,23 +415,30 @@ impl OverlayState {
         }
     }
 
+    /// Start a fade-in over from `now`, whatever it has got to: nothing of
+    /// it is on screen yet. False when there is none to hold.
+    pub fn hold_fade_in(&mut self, now: Instant) -> bool {
+        let Some(fade) = self.fade.as_mut().filter(|f| f.target > f.start) else { return false };
+        fade.began = now;
+        self.alpha = fade.start;
+        true
+    }
+
     /// Show/hide timers and fades; returns true while something animates.
     pub fn tick(&mut self, now: Instant) -> bool {
         if self.show_at.is_some_and(|at| now >= at) {
             self.do_show(now);
         }
         if let Some(f) = self.fade {
-            let t = now.saturating_duration_since(f.began).as_secs_f32() / FADE.as_secs_f32();
-            if t >= 1.0 {
+            let elapsed = now.saturating_duration_since(f.began).as_secs_f64();
+            if elapsed >= f64::from(f.timing.end()) {
                 self.alpha = f.target;
                 self.fade = None;
                 if f.unmap_when_done {
                     self.mapped = false;
                 }
             } else {
-                // Shows land with an expo ease-out; hides glide off evenly.
-                let eased = if f.target > f.start { placement::ease_out_expo(t) } else { placement::ease_in_out(t) };
-                self.alpha = (f.start + (f.target - f.start) * eased).clamp(0.0, 1.0);
+                self.alpha = (f.start + (f.target - f.start) * f.timing.at(elapsed)).clamp(0.0, 1.0);
             }
         }
         self.flashes.retain(|_, began| now.saturating_duration_since(*began) < FLASH);
@@ -512,7 +523,8 @@ impl OverlayState {
             }
             return;
         }
-        self.fade = Some(Fade { start: self.alpha, target, began: now, unmap_when_done });
+        let timing = if unmap_when_done { Token::WindowOut.timing() } else { Token::WindowIn.fade() };
+        self.fade = Some(Fade { start: self.alpha, target, began: now, timing, unmap_when_done });
     }
 
     /// Explicit show (tray): stays up until hidden by hand.
@@ -997,6 +1009,29 @@ mod tests {
         s.snap = snap(&[("Alpha", 7)], &[], 0);
         s.update_ui(Instant::now(), &p);
         assert_eq!(s.tray_pending.take().unwrap().0, 7, "case-insensitive substring match");
+    }
+
+    #[test]
+    fn a_held_fade_in_loses_none_of_its_time_and_a_fade_out_is_never_held() {
+        let (mut s, _dir) = state(json!({"alpha": 1.0}));
+        let now = Instant::now();
+        s.user_show(now);
+        for ms in [40, 90, 130] {
+            let at = now + Duration::from_millis(ms);
+            s.tick(at); // a frame gets to it before the window is mapped
+            assert!(s.alpha > 0.0, "under way at {ms} ms");
+            assert!(s.hold_fade_in(at));
+            assert_eq!(s.alpha, 0.0, "and back to its start");
+        }
+        s.tick(now + Duration::from_millis(146));
+        assert!(s.alpha > 0.0 && s.alpha < 0.6, "then it starts from the beginning: {}", s.alpha);
+        s.tick(now + Duration::from_millis(130) + FADE);
+        assert_eq!(s.alpha, 1.0);
+        let hide = now + Duration::from_secs(2);
+        s.user_hide(hide);
+        assert!(!s.hold_fade_in(hide + FADE));
+        s.tick(hide + FADE);
+        assert!(s.alpha == 0.0 && !s.mapped, "hiding always finishes");
     }
 
     #[test]

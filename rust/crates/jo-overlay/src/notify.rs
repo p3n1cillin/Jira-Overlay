@@ -12,10 +12,13 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use crate::profile::Token;
+
 /// How long a visible card stays (while the pointer is elsewhere).
 pub const SHOW_FOR: Duration = Duration::from_secs(7);
 /// The fade/slide in and out.
-pub const ANIM: Duration = Duration::from_millis(140);
+#[cfg(test)]
+pub const ANIM: Duration = Duration::from_millis(240);
 /// Cards shown at once; the rest wait behind a "+N more" card.
 pub const MAX_VISIBLE: usize = 3;
 /// Cards kept waiting at most (the oldest waiting ones go first).
@@ -152,6 +155,36 @@ pub struct Card {
     pub shown_at: Option<Instant>,
     /// When it started leaving (its exit).
     pub leaving: Option<Instant>,
+    /// How visible it was then.
+    left_at: f32,
+}
+
+impl Card {
+    /// Start leaving, from however visible it is now.
+    fn leave(&mut self, now: Instant) {
+        if self.leaving.is_none() {
+            self.left_at = self.alpha(now);
+            self.leaving = Some(now);
+        }
+    }
+
+    /// Opacity now: in after it appears, out as it leaves.
+    pub fn alpha(&self, now: Instant) -> f32 {
+        let since = |at: Instant| now.saturating_duration_since(at).as_secs_f64();
+        match (self.leaving, self.shown_at) {
+            (Some(at), _) => self.left_at * (1.0 - Token::WindowOut.timing().at(since(at))),
+            (None, Some(at)) => Token::WindowIn.fade().at(since(at)),
+            (None, None) => 0.0,
+        }
+    }
+
+    fn animating(&self, now: Instant) -> bool {
+        let running = |at: Instant, token: Token| now.saturating_duration_since(at).as_secs_f32() < token.seconds();
+        match self.leaving {
+            Some(at) => running(at, Token::WindowOut),
+            None => self.shown_at.is_some_and(|at| running(at, Token::WindowIn)),
+        }
+    }
 }
 
 /// The cards, oldest first.
@@ -162,13 +195,11 @@ pub struct CardStack {
     last_tick: Option<Instant>,
     /// The pointer is over the stack: timers stand still.
     pub hovered: bool,
-    /// Animate entrances and exits (Windows' animation effects).
-    pub motion: bool,
 }
 
 impl Default for CardStack {
     fn default() -> Self {
-        Self { cards: Vec::new(), next_id: 1, last_tick: None, hovered: false, motion: true }
+        Self { cards: Vec::new(), next_id: 1, last_tick: None, hovered: false }
     }
 }
 
@@ -180,7 +211,7 @@ impl CardStack {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.cards.push(Card { id, notice, left: SHOW_FOR, shown_at: None, leaving: None });
+        self.cards.push(Card { id, notice, left: SHOW_FOR, shown_at: None, leaving: None, left_at: 0.0 });
         // Too many waiting: the oldest waiting ones go (never a visible one).
         while self.live().count() > MAX_VISIBLE + MAX_QUEUED {
             let visible: Vec<u64> = self.visible().iter().map(|c| c.id).collect();
@@ -234,7 +265,6 @@ impl CardStack {
         self.last_tick = Some(now);
         self.hovered = hovered;
         let visible: Vec<u64> = self.visible().iter().map(|c| c.id).collect();
-        let motion = self.motion;
         for card in self.cards.iter_mut().filter(|c| c.leaving.is_none()) {
             if !visible.contains(&card.id) {
                 card.shown_at = None; // pushed back: it comes in again later
@@ -243,12 +273,11 @@ impl CardStack {
             } else if !hovered {
                 card.left = card.left.saturating_sub(dt);
                 if card.left.is_zero() {
-                    card.leaving = Some(now);
+                    card.leave(now);
                 }
             }
         }
-        let anim = if motion { ANIM } else { Duration::ZERO };
-        self.cards.retain(|c| c.leaving.is_none_or(|at| now.saturating_duration_since(at) < anim));
+        self.cards.retain(|c| c.leaving.is_none() || c.animating(now));
         // A card leaving makes room: the next one comes in at once.
         let visible: Vec<u64> = self.visible().iter().map(|c| c.id).collect();
         for card in self.cards.iter_mut().filter(|c| visible.contains(&c.id) && c.shown_at.is_none()) {
@@ -259,7 +288,7 @@ impl CardStack {
     /// Close one card (its ✕, or it was clicked).
     pub fn dismiss(&mut self, id: u64, now: Instant) {
         if let Some(card) = self.cards.iter_mut().find(|c| c.id == id && c.leaving.is_none()) {
-            card.leaving = Some(now);
+            card.leave(now);
         }
         self.tick(now, self.hovered);
     }
@@ -280,33 +309,20 @@ impl CardStack {
 
     /// Close every card.
     pub fn clear(&mut self, now: Instant) {
-        for card in self.cards.iter_mut().filter(|c| c.leaving.is_none()) {
-            card.leaving = Some(now);
+        for card in &mut self.cards {
+            card.leave(now);
         }
         self.tick(now, self.hovered);
     }
 
-    /// A card's opacity now: easing in after it appears, out as it leaves.
+    /// A card's opacity now.
     pub fn alpha(&self, card: &Card, now: Instant) -> f32 {
-        if !self.motion {
-            return if card.leaving.is_some() { 0.0 } else { 1.0 };
-        }
-        let progress =
-            |since: Instant| (now.saturating_duration_since(since).as_secs_f32() / ANIM.as_secs_f32()).min(1.0);
-        let shown = card.shown_at.map_or(0.0, |at| crate::theme::ease_out(progress(at)));
-        match card.leaving {
-            Some(at) => shown * (1.0 - crate::theme::ease_out(progress(at))),
-            None => shown,
-        }
+        card.alpha(now)
     }
 
     /// Something is mid-animation (fading in or out).
     pub fn animating(&self, now: Instant) -> bool {
-        self.motion
-            && self
-                .cards
-                .iter()
-                .any(|c| c.leaving.is_some() || c.shown_at.is_some_and(|at| now.saturating_duration_since(at) < ANIM))
+        self.cards.iter().any(|c| c.animating(now))
     }
 
     /// When the next visible card times out (`None` while hovered or empty).
@@ -326,6 +342,23 @@ impl CardStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_card_as_it_arrives_never_jumps() {
+        for ms in (1..240).step_by(17) {
+            let t0 = Instant::now();
+            let mut stack = CardStack::default();
+            let id = stack.push(notice("a")).unwrap();
+            stack.tick(t0, false);
+            let now = t0 + Duration::from_millis(ms);
+            let before = stack.get(id).unwrap().alpha(now);
+            stack.dismiss(id, now);
+            let card = stack.get(id).unwrap();
+            assert!((card.alpha(now) - before).abs() < 1e-3, "{ms} ms: {before}");
+            let soon = card.alpha(now + Duration::from_millis(60));
+            assert!(soon <= before && soon > before * 0.2, "{ms} ms: it only fades, and gently: {before} to {soon}");
+        }
+    }
 
     fn notice(id: &str) -> Notice {
         Notice::new(
@@ -450,14 +483,15 @@ mod tests {
     }
 
     #[test]
-    fn fades_take_140_ms_and_reduced_motion_is_instant() {
+    fn fades_follow_the_profile_and_reduced_motion_is_instant() {
         let t0 = Instant::now();
         let mut stack = CardStack::default();
         let id = stack.push(notice("SD-1")).unwrap();
         stack.tick(t0, false);
         let alpha = |s: &CardStack, at: Instant| s.alpha(s.get(id).unwrap(), at);
         assert_eq!(alpha(&stack, t0), 0.0);
-        assert!(alpha(&stack, t0 + ms(70)) > 0.5 && alpha(&stack, t0 + ms(70)) < 1.0);
+        let half = alpha(&stack, t0 + ANIM / 2);
+        assert!(half > 0.5 && half < 1.0, "well under way half way through: {half}");
         assert_eq!(alpha(&stack, t0 + ANIM), 1.0);
         assert!(stack.animating(t0 + ms(70)) && !stack.animating(t0 + ANIM));
         stack.dismiss(id, t0 + ms(1000));
@@ -465,13 +499,15 @@ mod tests {
         stack.tick(t0 + ms(1000) + ANIM, false);
         assert!(stack.is_empty());
 
-        let mut still = CardStack { motion: false, ..CardStack::default() };
+        crate::theme::c::set_motion(false);
+        let mut still = CardStack::default();
         let id = still.push(notice("SD-2")).unwrap();
         still.tick(t0, false);
         assert_eq!(still.alpha(still.get(id).unwrap(), t0), 1.0, "no fade");
         assert!(!still.animating(t0));
         still.dismiss(id, t0);
         assert!(still.is_empty(), "gone at once");
+        crate::theme::c::set_motion(true);
     }
 
     #[test]

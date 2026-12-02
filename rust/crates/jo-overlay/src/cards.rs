@@ -5,6 +5,7 @@
 //! is over it (see `notify` for the model).
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -13,9 +14,11 @@ use eframe::egui::{
 };
 
 use crate::app::OverlayApp;
+use crate::motion::{Drive, Motion};
 use crate::notify::{self, Card, CardStack, Kind, Notice, Target, Tone};
 use crate::placement;
 use crate::platform::{self, WorkArea};
+use crate::profile::{self, Physics, token};
 use crate::theme::{self, Icon, c};
 use crate::widgets;
 
@@ -31,8 +34,6 @@ const PAD_BOTTOM: f32 = 9.0;
 pub const MORE_H: f32 = 28.0;
 /// Space between cards, and between the stack and the overlay.
 pub const GAP: f32 = 8.0;
-/// How far a card slides as it comes in and goes (points).
-const SLIDE: f32 = 14.0;
 
 /// A card's height for its body lines.
 pub fn card_height(lines: usize) -> f32 {
@@ -79,13 +80,86 @@ pub fn stack_rects(
     out
 }
 
+/// What a card shows, and what happened to it. Shared with the card's own
+/// frames: once it has settled it draws by itself (see [`SETTLED`]).
+#[derive(Debug)]
+struct Face {
+    notice: Notice,
+    icon: egui::TextureId,
+    now: chrono::DateTime<chrono::Utc>,
+    /// Everything else its picture depends on: when it changes, the card
+    /// needs a new one.
+    look: (String, c::Palette),
+    paints: u64,
+    clicked: bool,
+    closed: bool,
+    pointer_in: bool,
+}
+
+/// A card is drawn along with the overlay until it has been painted this
+/// often. A window that draws by itself cannot paint before Windows shows
+/// it, so it would first appear blank. After that it moves and fades without
+/// being redrawn: every card used to be redrawn in each frame, although
+/// only its place and opacity changed.
+const SETTLED: u64 = 2;
+
+type SharedFace = Arc<Mutex<Face>>;
+
+fn face(shared: &SharedFace) -> MutexGuard<'_, Face> {
+    shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Draw the card `shared` in its window.
+fn draw_card(ui: &mut Ui, id: u64, shared: &SharedFace) {
+    let mut face = face(shared);
+    let face = &mut *face;
+    face.paints += 1;
+    let mut act = (false, false);
+    face.pointer_in = card_frame(ui, kind_colour(face.notice.kind), |ui| {
+        card_contents(ui, id, &face.notice, face.icon, face.now, &mut act);
+    });
+    if act.0 || act.1 {
+        face.clicked |= act.0;
+        face.closed |= act.1;
+        // The overlay acts on it, and may not be drawing.
+        ui.ctx().request_repaint_of(ViewportId::ROOT);
+    }
+}
+
 /// One card window's state.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct CardWin {
+    /// (The "+N more" card has none: it is always drawn with the overlay.)
+    face: Option<SharedFace>,
     hwnd: Option<isize>,
-    /// Where it is drawn now (physical pixels, eased towards its slot).
-    y: f32,
+    /// Where it is drawn (physical pixels, on a spring to its slot).
+    y: Motion<f32>,
+    /// The slot it is heading for, or about to (cards further along the
+    /// stack set off slightly later), and when.
+    slot: (f32, f64),
     alpha: f32,
+}
+
+impl CardWin {
+    fn new(y: i32) -> Self {
+        Self { face: None, hwnd: None, y: Motion::new(y as f32, 0.4), slot: (y as f32, 0.0), alpha: -1.0 }
+    }
+
+    /// Head for `to`, setting off `delay` seconds from `now`.
+    fn head_for(&mut self, to: i32, delay: f32, now: f64) {
+        let to = to as f32;
+        let drive = Physics::Stack.drive();
+        if self.slot.0 != to {
+            self.slot = (to, if drive == Drive::Cut { now } else { now + f64::from(delay) });
+        }
+        if now >= self.slot.1 || drive == Drive::Cut {
+            self.y.go(to, drive, now);
+        }
+    }
+
+    fn moving(&self, now: f64) -> bool {
+        self.y.moving(now) || self.y.target() != self.slot.0
+    }
 }
 
 /// The cards and their windows.
@@ -98,18 +172,48 @@ pub struct CardsUi {
     rects: Vec<placement::Rect>,
     /// The pointer was over a card window last frame (headless check).
     pointer_in: bool,
-    last_frame: Option<Instant>,
+    /// When the first card was drawn: the windows' clock starts here.
+    started: Option<Instant>,
     /// Clicks and closes from the last frame, applied after drawing.
     clicked: Option<u64>,
     closed: Option<u64>,
     more_clicked: bool,
     icon: Option<(egui::TextureHandle, u32)>,
+    /// Tests: cards draw by themselves once painted, window or not.
+    #[cfg(test)]
+    pub windowless: bool,
 }
 
 impl CardsUi {
+    fn has_window(&self, win: &CardWin) -> bool {
+        #[cfg(test)]
+        if self.windowless {
+            return true;
+        }
+        win.hwnd.is_some()
+    }
+
+    /// How often each card on screen has been drawn (diagnostics).
+    pub fn paints(&self) -> Vec<(u64, u64)> {
+        let mut all: Vec<(u64, u64)> =
+            self.wins.iter().filter_map(|(id, w)| w.face.as_ref().map(|f| (*id, face(f).paints))).collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// Seconds on the windows' clock.
+    fn time(&self, now: Instant) -> f64 {
+        self.started.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64())
+    }
+
+    fn moving(&self, now: Instant) -> bool {
+        let t = self.time(now);
+        self.wins.values().chain(&self.more).any(|w| w.moving(t))
+    }
+
     /// A card window exists for every card shown (none needs creating).
     pub fn all_created(&self) -> bool {
-        let more = self.stack.more() == 0 || self.more.is_some_and(|m| m.hwnd.is_some());
+        let more = self.stack.more() == 0 || self.more.as_ref().is_some_and(|m| m.hwnd.is_some());
         more && self.stack.visible().iter().all(|c| self.wins.get(&c.id).is_some_and(|w| w.hwnd.is_some()))
     }
 }
@@ -148,7 +252,6 @@ impl OverlayApp<'_> {
         if self.svc.platform.do_not_disturb() {
             return false;
         }
-        self.cards.stack.motion = self.st.motion;
         self.cards.stack.push(notice).is_some()
     }
 
@@ -166,20 +269,12 @@ impl OverlayApp<'_> {
             self.cards.rects.clear();
             return None;
         }
-        if self.cards.stack.animating(now) || self.cards_moving() {
+        if self.cards.stack.animating(now) || self.cards.moving(now) {
             return Some(now);
         }
         // Relative times ("1m ago") move on once a minute while one shows.
         let minute = now + Duration::from_secs(60);
         [self.cards.stack.next_deadline(now), Some(minute)].into_iter().flatten().min()
-    }
-
-    fn cards_moving(&self) -> bool {
-        self.cards
-            .rects
-            .iter()
-            .zip(self.cards.stack.visible())
-            .any(|(r, card)| self.cards.wins.get(&card.id).is_some_and(|w| (w.y - r.y as f32).abs() > 0.5))
     }
 
     /// The pointer is over the stack (the real cursor against the card
@@ -223,8 +318,8 @@ impl OverlayApp<'_> {
     /// Draw every card window (and drop the windows of cards now gone).
     pub fn card_windows(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        let dt = self.cards.last_frame.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
-        self.cards.last_frame = Some(now);
+        self.cards.started.get_or_insert(now);
+        let clock = self.cards.time(now);
         let mut visible: Vec<Card> = self.cards.stack.visible().into_iter().cloned().collect();
         let leaving: Vec<Card> = self.cards.stack.leaving().into_iter().cloned().collect();
         let more = self.cards.stack.more();
@@ -239,8 +334,6 @@ impl OverlayApp<'_> {
         // Slide towards the screen edge the overlay sits nearer.
         let toward_edge = if anchor.x + anchor.w / 2 >= (area.left + area.right) / 2 { 1.0 } else { -1.0 };
         let ppp = self.ppp;
-        let motion = self.st.motion;
-        let ease = |from: f32, to: f32| if motion { from + (to - from) * (dt * 14.0).min(1.0) } else { to };
 
         let mut pointer_in = false;
         let wanted: Vec<u64> = visible.iter().chain(&leaving).map(|c| c.id).collect();
@@ -255,21 +348,27 @@ impl OverlayApp<'_> {
             if let Some(w) = self.cards.wins.get(&card.id) {
                 let h = (card_height(card.notice.lines.len()) * ppp).round() as i32;
                 let x = rects.first().map_or(anchor.x, |r| r.x);
-                placed.push((card, placement::Rect { x, y: w.y.round() as i32, w: (CARD_W * ppp).round() as i32, h }));
+                placed.push((
+                    card,
+                    placement::Rect { x, y: w.y.value(clock).round() as i32, w: (CARD_W * ppp).round() as i32, h },
+                ));
             }
         }
-        for (card, target) in placed {
+        for (place, (card, target)) in placed.into_iter().enumerate() {
             if !self.can_create && !self.cards.wins.get(&card.id).is_some_and(|w| w.hwnd.is_some()) {
                 continue; // its window comes with the next frame (see `wake_hidden`)
             }
             let alpha = self.cards.stack.alpha(&card, now);
-            let entry =
-                self.cards.wins.entry(card.id).or_insert(CardWin { hwnd: None, y: target.y as f32, alpha: -1.0 });
+            let entry = self.cards.wins.entry(card.id).or_insert(CardWin::new(target.y));
             if card.leaving.is_none() {
-                entry.y = ease(entry.y, target.y as f32);
+                entry.head_for(target.y, place as f32 * token::STAGGER, clock);
+            } else {
+                entry.y.cancel(clock); // it fades where it is
+                entry.slot = (entry.y.target(), clock);
             }
-            let slide = (1.0 - alpha) * SLIDE * ppp * toward_edge;
-            let at = placement::Rect { x: target.x + slide.round() as i32, y: entry.y.round() as i32, ..target };
+            let slide = (1.0 - alpha) * profile::distance(token::EDGE) * ppp * toward_edge;
+            let y = entry.y.value(clock).round() as i32;
+            let at = placement::Rect { x: target.x + slide.round() as i32, y, ..target };
             let size = vec2(target.w as f32, target.h as f32) / ppp;
             let title = format!("Jira Overlay — Card {}", card.id);
             let builder = card_builder(&title, size, at, ppp, entry.hwnd.is_some());
@@ -282,13 +381,49 @@ impl OverlayApp<'_> {
                     entry.alpha = alpha;
                 }
             }
-            let mut act = (false, false);
-            let inside = ctx.show_viewport_immediate(ViewportId::from_hash_of(("card", card.id)), builder, |ui, _| {
-                card_frame(ui, kind_colour(card.notice.kind), |ui| {
-                    card_contents(ui, card.id, &card.notice, icon, rel_now, &mut act);
+            let look = (notify::relative_time(card.notice.at, rel_now), c::palette());
+            let shared = entry
+                .face
+                .get_or_insert_with(|| {
+                    Arc::new(Mutex::new(Face {
+                        notice: card.notice.clone(),
+                        icon,
+                        now: rel_now,
+                        look: look.clone(),
+                        paints: 0,
+                        clicked: false,
+                        closed: false,
+                        pointer_in: false,
+                    }))
                 })
-            });
-            pointer_in |= inside;
+                .clone();
+            let (painted, stale) = {
+                let mut face = face(&shared);
+                let stale = face.icon != icon || face.look != look;
+                (face.icon, face.look, face.now) = (icon, look, rel_now);
+                (face.paints, stale)
+            };
+            let id = ViewportId::from_hash_of(("card", card.id));
+            let settled = painted >= SETTLED && self.cards.has_window(&self.cards.wins[&card.id]);
+            let entry = self.cards.wins.get_mut(&card.id).expect("just used");
+            if settled {
+                let drawn = shared.clone();
+                ctx.show_viewport_deferred(id, builder, move |ui, _| {
+                    crate::graphics::pace_window(id);
+                    draw_card(ui, card.id, &drawn);
+                });
+                if stale {
+                    ctx.request_repaint_of(id);
+                }
+            } else {
+                ctx.show_viewport_immediate(id, builder, |ui, _| draw_card(ui, card.id, &shared));
+                ctx.request_repaint(); // until it has settled
+            }
+            let act = {
+                let mut face = face(&shared);
+                pointer_in |= face.pointer_in;
+                (std::mem::take(&mut face.clicked), std::mem::take(&mut face.closed))
+            };
             if entry.hwnd.is_none()
                 && let Some(h) = platform::find_own_window(&title)
             {
@@ -311,11 +446,11 @@ impl OverlayApp<'_> {
         }
 
         // "+N more".
-        if more > 0 && (self.can_create || self.cards.more.is_some_and(|m| m.hwnd.is_some())) {
+        if more > 0 && (self.can_create || self.cards.more.as_ref().is_some_and(|m| m.hwnd.is_some())) {
             let target = *rects.last().expect("a rect for the more card");
-            let entry = self.cards.more.get_or_insert(CardWin { hwnd: None, y: target.y as f32, alpha: -1.0 });
-            entry.y = ease(entry.y, target.y as f32);
-            let at = placement::Rect { y: entry.y.round() as i32, ..target };
+            let entry = self.cards.more.get_or_insert(CardWin::new(target.y));
+            entry.head_for(target.y, rects.len() as f32 * token::STAGGER, clock);
+            let at = placement::Rect { y: entry.y.value(clock).round() as i32, ..target };
             let title = "Jira Overlay — More cards";
             let builder = card_builder(title, vec2(CARD_W, MORE_H), at, ppp, entry.hwnd.is_some());
             if let Some(h) = entry.hwnd {
@@ -510,6 +645,45 @@ mod tests {
         assert_eq!(rects[0].y, 10 + 200 + (GAP * 1.5).round() as i32);
         assert!(rects.iter().all(|r| r.x == top.x), "left edges aligned on the left");
         assert_eq!(rects[0].w, (CARD_W * 1.5).round() as i32, "physical pixels at 150%");
+    }
+
+    #[test]
+    fn cards_move_the_same_at_any_frame_rate_and_keep_their_speed() {
+        let play = |fps: u32| {
+            let mut w = CardWin::new(900);
+            let mut y = 0.0;
+            for i in 0..=fps / 10 {
+                let t = f64::from(i) / f64::from(fps);
+                w.head_for(700, 0.0, t);
+                y = w.y.value(t);
+            }
+            y
+        };
+        assert!((play(30) - play(120)).abs() < 0.5 && (play(60) - play(240)).abs() < 0.5);
+
+        // A second card closes mid-move: no jump, no stop.
+        let mut w = CardWin::new(900);
+        w.head_for(700, 0.0, 0.0);
+        let (y, speed) = (w.y.value(0.1), w.y.velocity(0.1)[0]);
+        w.head_for(500, 0.0, 0.1);
+        assert!((w.y.value(0.1) - y).abs() < 0.5 && (w.y.velocity(0.1)[0] - speed).abs() < 1.0);
+        w.head_for(500, 0.0, 3.0);
+        assert!(w.y.value(3.0) == 500.0 && !w.moving(3.0));
+    }
+
+    #[test]
+    fn cards_further_along_the_stack_set_off_later_but_still_get_there() {
+        let mut w = CardWin::new(900);
+        w.head_for(700, 0.04, 1.0);
+        assert!(w.moving(1.02) && w.y.value(1.02) == 900.0, "waiting, and asking for frames while it does");
+        for t in [1.02, 1.05, 1.2, 4.0] {
+            w.head_for(700, 0.04, t);
+        }
+        assert!(w.y.value(4.0) == 700.0 && !w.moving(4.0));
+        crate::theme::c::set_motion(false);
+        w.head_for(500, 0.04, 5.0);
+        assert!(w.y.value(5.0) == 500.0 && !w.moving(5.0), "with motion off it is there at once");
+        crate::theme::c::set_motion(true);
     }
 
     #[test]
