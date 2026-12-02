@@ -689,6 +689,11 @@ impl Watcher {
             "performanceDrift": trend.to_value(),
             "drift": drift,
         });
+        // Only while shared learning is on: otherwise the file is unchanged.
+        let mut status = status;
+        if let Some(team) = self.state.get("teamLearning") {
+            status["team"] = team.clone();
+        }
         if let Err(e) = write_json(&self.paths.status, &status, true) {
             self.log_error(&format!("could not write {}: {e}", self.paths.status.display()));
         }

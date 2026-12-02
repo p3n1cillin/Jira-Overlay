@@ -232,7 +232,7 @@ impl PopWins {
 /// exists it is only moved in physical pixels, so egui never moves it back.
 fn builder(pop: Pop, win: &Win) -> ViewportBuilder {
     let size: Vec2 = vec2(win.place.w as f32, win.place.h as f32) / win.ppp;
-    let builder = ViewportBuilder::default()
+    let builder = crate::app_icon::viewport()
         .with_title(pop.title())
         .with_decorations(false)
         .with_always_on_top()
