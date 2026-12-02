@@ -281,6 +281,13 @@ end;
 procedure CurPageChanged(CurPageID: Integer);
 var Root: String;
 begin
+  // One click: Inno always shows Ready to Install when no page came before it
+  // (DisableReadyPage and ShouldSkipPage are ignored then), so press Install.
+  // Posted, not called: Inno ignores the button while it is still changing page.
+  if CurPageID = wpReady then begin
+    PostMessage(WizardForm.NextButton.Handle, $00F5 {BM_CLICK}, 0, 0);
+    exit;
+  end;
   if CurPageID = wpSelectTasks then begin
     Root := WizardDirValue;
     // Task defaults are populated after InitializeWizard. Apply the live
