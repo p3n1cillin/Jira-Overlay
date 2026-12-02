@@ -15,6 +15,11 @@ menu shortcut and a single Windows Installed apps entry. A fresh user supplies
 their own Jira domain, account/token and service desk at first launch. The
 installer contains no credentials, tenant IDs, queue names or trained models.
 
+Fresh installs use the selected desk to fill available defaults for alerts, the
+tray badge, closed queues, SLA and weekends. Settings shows these choices and
+offers **Set up for my desk** to fill the form again for review before you save.
+Upgrades keep your existing desk settings.
+
 The EXE is currently **unsigned**: Windows may show an unknown-publisher or
 SmartScreen warning. Obtain it only from the repository release page; the release
 includes SHA-256 checksums. There is no claim that a checksum is code signing.
@@ -67,6 +72,19 @@ is reserved for an unexpected failure before a lifecycle phase starts.
 
 Git checkouts are never overwritten. A checkout can be a read-only migration
 source, or developers can continue using Git and `setup.bat` instead.
+
+## Learner report and shared learning
+
+Open **Learner report** from the tray menu or Settings to see accuracy by route,
+drift, model provenance and recent activity. The learner also keeps a local
+Markdown report.
+
+To pool labelled examples with teammates on the same Jira project, give each
+learner the same full folder path under **Settings → Shared learning**. Use a
+folder everyone on the team can read and write, with access limited to that team.
+Examples contain ticket summaries, descriptions and reporter names. Each learner
+writes its own file and checks for new examples every 15 minutes. The report
+shows the last sync and any folder error. Clearing the folder stops future sharing.
 
 ## Updates
 

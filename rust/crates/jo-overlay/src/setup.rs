@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use eframe::egui::{self, Align2, CornerRadius, Role, Sense, Ui, ViewportBuilder, vec2};
+use eframe::egui::{self, Align2, CornerRadius, Role, Sense, Ui, vec2};
 use jo_core::config::{self, Config};
 use jo_jira::{Jira, Method, Retry};
 use serde_json::{Value, json};
@@ -245,7 +245,7 @@ impl eframe::App for SetupApp {
 pub fn run(root: &Path, platform: Arc<dyn Platform>, make: MakeTransport) -> Result<Option<Config>, String> {
     let result = Rc::new(RefCell::new(None));
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
+        viewport: crate::app_icon::viewport()
             .with_title("Jira Overlay — Setup")
             .with_inner_size([430.0, 320.0])
             .with_resizable(false)

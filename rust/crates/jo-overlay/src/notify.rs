@@ -43,6 +43,8 @@ pub enum Kind {
     MineAtRisk,
     /// A newer version of the app was published.
     Update,
+    /// A fresh install filled its Settings from the desk.
+    Setup,
 }
 
 /// Where clicking a card leads.

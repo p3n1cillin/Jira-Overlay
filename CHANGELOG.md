@@ -4,6 +4,18 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
+## [2026.12.03]
+
+### Added
+
+- Fresh installs use the service desk's queues and recent ticket activity to suggest alert queues, a tray badge, closed queues to hide, SLA fields and weekend settings. **Set up for my desk** in Settings fills the form for review before saving.
+- Optional shared learning pools labelled routing examples among teammates on the same Jira project. Set **Team folder** in Settings to a folder only your team can access.
+- Open **Learner report** from the tray or Settings for recent accuracy by route, drift, model provenance, shared learning and the saved report's sections in the app.
+
+### Fixed
+
+- All Jira Overlay windows use the app icon, including setup, reports and their pickers.
+
 ## [2026.12.02.1]
 
 ### Changed

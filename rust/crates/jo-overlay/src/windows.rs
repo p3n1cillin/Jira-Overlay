@@ -8,8 +8,8 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Id, Rect, Role, Sense, Stroke, Ui, Vec2, ViewportBuilder, ViewportCommand,
-    ViewportId, pos2, vec2,
+    self, Align2, Color32, CornerRadius, Id, Rect, Role, Sense, Stroke, Ui, Vec2, ViewportCommand, ViewportId, pos2,
+    vec2,
 };
 use jo_core::config::{self, Config};
 use serde_json::{Value, json};
@@ -286,6 +286,7 @@ impl OverlayApp<'_> {
         self.desk_picker_window(ctx);
         self.alert_picker_window(ctx);
         self.report_window(ctx);
+        self.learner_report_window(ctx);
         self.people_picker_window(ctx);
         self.pops.fade_closed(ctx);
     }
@@ -444,7 +445,7 @@ impl OverlayApp<'_> {
     fn desk_picker_window(&mut self, ctx: &egui::Context) {
         let Some(picker) = &self.desk_picker else { return };
         let desks = picker.desks.clone();
-        let builder = ViewportBuilder::default()
+        let builder = crate::app_icon::viewport()
             .with_title("Jira Overlay — Pick Desk")
             .with_inner_size([360.0, 90.0 + desks.len() as f32 * 44.0])
             .with_resizable(false);
@@ -484,7 +485,7 @@ impl OverlayApp<'_> {
         let Some(picker) = &mut self.alert_picker else { return };
         let (_, sh) = self.svc.platform.screen_size();
         let list_h = (picker.names.len() as f32 * 24.0 + 50.0).min(sh as f32 / self.ppp - 250.0).max(60.0);
-        let builder = ViewportBuilder::default()
+        let builder = crate::app_icon::viewport()
             .with_title("Jira Overlay — Choose Alert Queue")
             .with_inner_size([380.0, list_h + 130.0])
             .with_resizable(false)
@@ -547,7 +548,7 @@ impl OverlayApp<'_> {
         let id = ViewportId::from_hash_of("team-report");
         let (sw, sh) = self.svc.platform.screen_size();
         let ppp = self.ppp;
-        let builder = ViewportBuilder::default()
+        let builder = crate::app_icon::viewport()
             .with_title("Jira Overlay — Team Report")
             .with_inner_size([520.0, 560.0])
             .with_min_inner_size([460.0, 380.0])
@@ -616,7 +617,7 @@ impl OverlayApp<'_> {
     fn people_picker_window(&mut self, ctx: &egui::Context) {
         let Some(picker) = self.report.as_mut().and_then(|r| r.picker.as_mut()) else { return };
         let builder =
-            ViewportBuilder::default().with_title("Jira Overlay — Report People").with_inner_size([380.0, 460.0]);
+            crate::app_icon::viewport().with_title("Jira Overlay — Report People").with_inner_size([380.0, 460.0]);
         let mut result: Option<Option<Vec<Person>>> = None;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("report-people"), builder, |ui, _| {
             egui::Frame::new().fill(c::bg()).inner_margin(egui::Margin::symmetric(16, 14)).show(ui, |ui| {
