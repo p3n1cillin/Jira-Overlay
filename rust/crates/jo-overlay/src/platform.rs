@@ -229,15 +229,27 @@ pub fn round_corners(raw: isize, small: bool) {
 
 /// Layered-window alpha (0..1), adding `WS_EX_LAYERED` if it was dropped.
 pub fn set_alpha(raw: isize, alpha: f32) {
+    let byte = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if window_alpha(raw) == Some(byte) {
+        return;
+    }
     // SAFETY: valid HWND owned by this process.
     unsafe {
         let style = GetWindowLongPtrW(hwnd(raw), GWL_EXSTYLE);
         if style & WS_EX_LAYERED.0 as isize == 0 {
             SetWindowLongPtrW(hwnd(raw), GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
         }
-        let byte = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         let _ = SetLayeredWindowAttributes(hwnd(raw), windows::Win32::Foundation::COLORREF(0), byte, LWA_ALPHA);
     }
+}
+
+fn window_alpha(raw: isize) -> Option<u8> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetLayeredWindowAttributes, LAYERED_WINDOW_ATTRIBUTES_FLAGS};
+    let mut byte = 0;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+    // SAFETY: the optional output pointers refer to stack variables.
+    unsafe { GetLayeredWindowAttributes(hwnd(raw), None, Some(&mut byte), Some(&mut flags)).ok()? };
+    (flags == LWA_ALPHA).then_some(byte)
 }
 
 /// Never activate the window, even when clicked (notification cards: a
@@ -333,6 +345,18 @@ pub fn set_window_rect(raw: isize, x: i32, y: i32, w: i32, h: i32) {
     // SAFETY: valid HWND owned by this process.
     unsafe {
         let _ = SetWindowPos(hwnd(raw), None, x, y, w.max(1), h.max(1), SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+}
+
+/// Reconcile the root overlay with its native window. Window style changes
+/// can discard layered opacity, and the native window can move independently.
+pub(crate) fn apply_overlay_window(raw: isize, rect: (i32, i32, i32, i32), alpha: f32, mapped: bool) {
+    if window_rect(raw) != Some(rect) {
+        set_window_rect(raw, rect.0, rect.1, rect.2, rect.3);
+    }
+    set_alpha(raw, alpha);
+    if is_window_visible(raw) != mapped {
+        set_mapped(raw, mapped);
     }
 }
 
@@ -463,6 +487,57 @@ pub fn hwnd_of(handle: &impl raw_window_handle::HasWindowHandle) -> Option<isize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_window_recovers_its_position_and_opacity_after_native_changes() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the window on this thread.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        // SAFETY: a hidden Windows control with no parent and no user data.
+        let window = HiddenWindow(
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    1650,
+                    804,
+                    260,
+                    218,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap(),
+        );
+        let raw = window.0.0 as isize;
+        let resting = (1650, 804, 260, 218);
+        apply_overlay_window(raw, resting, 0.95, false);
+        assert_eq!(window_alpha(raw), Some(242));
+        set_window_rect(raw, 1650, 814, 260, 218);
+        // SAFETY: mimic a backend style update on the test's own window.
+        unsafe {
+            let style = GetWindowLongPtrW(window.0, GWL_EXSTYLE);
+            SetWindowLongPtrW(window.0, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+        }
+        assert_eq!(window_rect(raw), Some((1650, 814, 260, 218)));
+        assert_eq!(window_alpha(raw), None);
+
+        apply_overlay_window(raw, resting, 0.95, false);
+        assert_eq!(window_rect(raw), Some(resting));
+        assert_eq!(window_alpha(raw), Some(242));
+        assert!(!is_window_visible(raw));
+    }
 
     #[test]
     fn associations() {
