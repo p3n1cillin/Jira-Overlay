@@ -427,6 +427,18 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
     Some((p.x, p.y))
 }
 
+/// Check the current primary button while dragging, even if its release
+/// message went to another window when capture changed.
+pub fn primary_mouse_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::SM_SWAPBUTTON;
+    // SAFETY: both calls only query Windows input state.
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 { VK_LBUTTON } else { VK_RBUTTON };
+        GetAsyncKeyState(i32::from(button.0)) < 0
+    }
+}
+
 /// A top-level window of this process with exactly this title (used to
 /// give secondary egui windows the same rounded chrome).
 pub fn find_own_window(title: &str) -> Option<isize> {
