@@ -342,6 +342,23 @@ fn alert_popup_lists_tickets_and_dismisses() {
 }
 
 #[test]
+fn a_missing_mouse_release_finishes_the_drag_with_controls_inside_the_work_area() {
+    let mut f = fixture(wiring_config());
+    f.feed(snapshot(&[("Open", 0)], &[]));
+    let app = f.app();
+    app.rect = crate::placement::Rect { x: 750, y: 950, w: 260, h: 200 };
+    app.drag = Some(crate::app::Drag { cursor0: (750, 950), win0: (750, 950), moved: true });
+
+    app.update_drag(false, false, true, false);
+
+    assert!(app.drag.is_none() && app.suppress_click);
+    assert_eq!(app.rect.y + app.rect.h, 1032);
+    assert_eq!(app.config().get("lastY"), Some(&json!(832)));
+    f.click("Hide until new tickets arrive");
+    assert!(f.app().st.dismissed && !f.app().st.visible);
+}
+
+#[test]
 fn snooze_menu_and_footer_quit() {
     let mut f = fixture(wiring_config());
     f.steps(2);

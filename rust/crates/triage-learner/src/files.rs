@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use jo_core::atomic::{WriteOptions, to_json_line, write_json_atomic};
+use jo_core::atomic::{WriteOptions, to_json_line, write_atomic, write_json_atomic};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -71,16 +71,39 @@ pub fn append_jsonl(path: &Path, row: &Value) -> io::Result<()> {
     OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
 }
 
+/// Commit a batch of imported examples together, preserving the existing history.
+pub(crate) fn append_history_batch(path: &Path, rows: &[Value]) -> io::Result<()> {
+    let mut data = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    if data.last().is_some_and(|&byte| byte != b'\n') {
+        data.push(b'\n');
+    }
+    for row in rows {
+        let line = to_json_line(row).map_err(io::Error::other)?;
+        data.extend_from_slice(line.as_bytes());
+        data.push(b'\n');
+    }
+    write_atomic(path, &data, WriteOptions { sync: true, retry_replace: true, ..Default::default() })
+}
+
 /// Labelled decisions sorted by `when`, or `None` without a history file.
 /// Unparseable lines (a truncated final append) are counted, not fatal.
 pub fn load_history(path: &Path, error_log: &Path) -> Option<Vec<Value>> {
+    read_history(path, error_log).unwrap_or_else(|e| {
+        log_error(error_log, &format!("history: could not be read: {e}"));
+        Some(Vec::new())
+    })
+}
+
+/// A sync must distinguish an unreadable history from an empty one to deduplicate safely.
+pub(crate) fn read_history(path: &Path, error_log: &Path) -> io::Result<Option<Vec<Value>>> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            log_error(error_log, &format!("history: could not be read: {e}"));
-            return Some(Vec::new());
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
     let text = String::from_utf8_lossy(&bytes);
     let mut recs = Vec::new();
@@ -98,8 +121,12 @@ pub fn load_history(path: &Path, error_log: &Path) -> Option<Vec<Value>> {
     if bad > 0 {
         log_error(error_log, &format!("history: skipped {bad} unparseable line(s)"));
     }
-    recs.sort_by(|a, b| when_of(a).cmp(when_of(b)));
-    Some(recs)
+    sort_history(&mut recs);
+    Ok(Some(recs))
+}
+
+pub(crate) fn sort_history(rows: &mut [Value]) {
+    rows.sort_by(|a, b| when_of(a).cmp(when_of(b)));
 }
 
 pub fn when_of(v: &Value) -> &str {

@@ -721,7 +721,9 @@ impl<'a> OverlayApp<'a> {
         let cards_due = self.cards_logic(now);
         let search_due = self.search_logic(now);
         if let Some((x, y)) = self.glide.step(now) {
-            self.set_rect(Rect { x, y, ..self.rect });
+            let rect = Rect { x, y, ..self.rect };
+            let area = self.work_area_at(x + rect.w / 2, y + rect.h / 2);
+            self.set_rect(placement::within_work_area(rect, area));
         }
         let gliding = self.glide.running() || (self.glide.arriving(now) && self.st.mapped);
         let animating = fading || gliding || self.unseen.is_some() || self.opening.is_some() || self.drag.is_some();
@@ -957,6 +959,7 @@ impl<'a> OverlayApp<'a> {
     /// the compact size): hiding with the panel still open left the overlay
     /// unmapped with no way to show it again.
     pub fn hide_by_user(&mut self, now: Instant) {
+        self.end_drag();
         if self.st.in_settings || self.settings.is_some() || self.opening.is_some() {
             self.close_settings_now();
         }
@@ -1106,7 +1109,18 @@ impl<'a> OverlayApp<'a> {
         }
     }
 
-    pub fn drag_motion(&mut self) {
+    pub(crate) fn update_drag(&mut self, pressed: bool, released: bool, down: bool, native_down: bool) {
+        if self.drag.is_none() {
+            return;
+        }
+        if pressed || released || !down || !native_down {
+            self.end_drag();
+        } else {
+            self.drag_motion();
+        }
+    }
+
+    fn drag_motion(&mut self) {
         let Some(mut drag) = self.drag else { return };
         let Some((cx, cy)) = platform::cursor_pos() else { return };
         let (dx, dy) = (cx - drag.cursor0.0, cy - drag.cursor0.1);
@@ -1117,21 +1131,34 @@ impl<'a> OverlayApp<'a> {
         if drag.moved {
             let (x, y) = (drag.win0.0 + dx, drag.win0.1 + dy);
             self.glide.track(x, y, Instant::now());
-            self.rect = Rect { x, y, ..self.rect }; // whose monitor's corners
-            let (x, y) = if self.st.in_settings { (x, y) } else { glide::attract(&self.corners(), x, y, self.ppp) };
-            self.set_rect(Rect { x, y, ..self.rect });
+            // Follow the pointer to the next monitor, even while the window
+            // itself is held inside the current monitor's work area.
+            let area = self.work_area_at(cx, cy);
+            let (x, y) = if self.st.in_settings {
+                (x, y)
+            } else {
+                let corners = placement::corners(area, self.rect.w, self.rect.h, self.ppp);
+                glide::attract(&corners, x, y, self.ppp)
+            };
+            self.set_rect(placement::within_work_area(Rect { x, y, ..self.rect }, area));
         }
         self.drag = Some(drag);
     }
 
     /// Release: snap to a corner within 60 px, else remember the position.
-    pub fn end_drag(&mut self) {
+    fn end_drag(&mut self) {
         let Some(drag) = self.drag.take() else { return };
         self.suppress_click = drag.moved;
         if !drag.moved || self.st.in_settings {
             return;
         }
-        let corners = self.corners();
+        let r = self.rect;
+        let area = self.work_area_at(r.x + r.w / 2, r.y + r.h / 2);
+        let bounded = placement::within_work_area(r, area);
+        if bounded != r {
+            self.set_rect(bounded);
+        }
+        let corners = placement::corners(area, r.w, r.h, self.ppp);
         let snapped = placement::snap_target(&corners, self.rect.x, self.rect.y, self.ppp);
         let (x, y) = (self.rect.x, self.rect.y);
         self.shared().update(|c| placement::remember_drop(c, snapped, x, y));

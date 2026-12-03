@@ -76,6 +76,122 @@ fn without_a_folder_nothing_is_shared_and_a_bad_folder_is_reported() {
     fs::write(dir.path().join("jira_config.json"), cfg.to_string()).unwrap();
     w.team_share().unwrap();
     let status = &w.state["teamLearning"];
-    assert!(status["problem"].as_str().unwrap().contains("could not be used"), "{status}");
+    assert!(status["problem"].as_str().unwrap().contains("team folder"), "{status}");
     assert_eq!(read_lines(&dir.path().join("triage_history.jsonl")).len(), 1, "history untouched");
+}
+
+#[test]
+fn restart_fits_imports_written_before_the_model_was_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let cfg = json!({"teamLearningFolder": shared.path(), "triageStatuses": ["With DEV", "With BI"]});
+    let fake = FakeJira::new();
+    let initial = watcher(dir.path(), cfg.clone(), None, &fake);
+    let mut state = Value::Object(initial.state.clone());
+    state["teamMember"] = json!("aaaa");
+    state[team::FITTED_COUNT_KEY] = json!(0);
+    let own = example("HD-1", "With DEV", "2026-08-01 09:00", "printer");
+    let mut imported = example("HD-2", "With BI", "2026-08-01 10:00", "dashboard");
+    imported[team::TEAM_MARK] = json!(true);
+    write_history(dir.path(), &[own, imported]);
+
+    let mut restarted = watcher(dir.path(), cfg, Some(state), &fake);
+
+    assert_eq!(restarted.learner.model.seen["With DEV"], 1.0);
+    assert_eq!(restarted.learner.model.seen["With BI"], 1.0);
+    assert_eq!(read_json(&restarted.paths.state)[team::FITTED_COUNT_KEY], 1);
+    restarted.team_share().unwrap();
+    assert_eq!(restarted.state["teamLearning"]["received"], 1);
+    let exported = read_lines(&shared.path().join(team::own_file("HD", "aaaa")));
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0]["key"], "HD-1");
+}
+
+#[test]
+fn importing_a_batch_preserves_history_with_a_truncated_last_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let cfg = json!({"teamLearningFolder": shared.path(), "triageStatuses": ["With DEV", "With BI"]});
+    let mut w = watcher(dir.path(), cfg, None, &FakeJira::new());
+    let own = example("HD-1", "With DEV", "2026-08-01 09:00", "printer");
+    let contents = format!("{own}\n{{\"key\":");
+    fs::write(&w.paths.history, &contents).unwrap();
+    let teammate = example("HD-2", "With BI", "2026-08-01 10:00", "dashboard");
+    team::share(shared.path(), "HD", "aaaa", &[teammate]).unwrap();
+
+    w.team_share().unwrap();
+    let history = w.load_history().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0], own);
+    assert_eq!(history[1]["key"], "HD-2");
+    assert!(fs::read_to_string(&w.paths.history).unwrap().starts_with(&(contents + "\n")));
+
+    w.team_share().unwrap();
+    assert_eq!(w.load_history().unwrap(), history);
+    assert_eq!(w.state["teamLearning"]["received"], 1);
+}
+
+#[test]
+fn an_unreadable_history_is_reported_and_sync_retries_when_it_can_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let cfg = json!({"teamLearningFolder": shared.path(), "triageStatuses": ["With DEV", "With BI"]});
+    let mut w = watcher(dir.path(), cfg, None, &FakeJira::new());
+    let teammate = example("HD-2", "With BI", "2026-08-01 10:00", "dashboard");
+    team::share(shared.path(), "HD", "aaaa", &[teammate]).unwrap();
+    fs::create_dir(&w.paths.history).unwrap();
+
+    w.team_share().unwrap();
+    let status = &w.state["teamLearning"];
+    assert!(status["problem"].as_str().unwrap().contains("local training history"), "{status}");
+    assert_eq!(read_json(&w.paths.status)["team"], *status);
+
+    fs::remove_dir(&w.paths.history).unwrap();
+    w.team_share().unwrap();
+    assert!(w.state["teamLearning"].get("problem").is_none());
+    assert_eq!(w.state["teamLearning"]["received"], 1);
+}
+
+#[test]
+fn file_failures_do_not_block_other_teammates_and_are_cleared_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let cfg = json!({"teamLearningFolder": shared.path(), "triageStatuses": ["With DEV", "With BI"]});
+    let mut w = watcher(dir.path(), cfg, None, &FakeJira::new());
+    w.state.insert("teamMember".into(), json!("aaaa"));
+    let own_file = shared.path().join(team::own_file("HD", "aaaa"));
+    let skipped_file = shared.path().join(team::own_file("HD", "bbbb"));
+    fs::create_dir(&own_file).unwrap();
+    fs::create_dir(&skipped_file).unwrap();
+    let teammate = example("HD-2", "With BI", "2026-08-01 10:00", "dashboard");
+    team::share(shared.path(), "HD", "cccc", &[teammate]).unwrap();
+    write_history(dir.path(), &[example("HD-1", "With DEV", "2026-08-01 09:00", "printer")]);
+
+    w.team_share().unwrap();
+    let status = &w.state["teamLearning"];
+    assert_eq!(status["skippedFiles"], 1);
+    assert!(status["uploadProblem"].is_string(), "{status}");
+    assert_eq!(status["teammates"], 1);
+    assert_eq!(status["sent"], 0);
+    assert_eq!(status["received"], 1);
+    assert_eq!(w.learner.model.seen["With BI"], 1.0);
+    assert_eq!(read_json(&w.paths.status)["team"], *status);
+
+    fs::remove_dir(&own_file).unwrap();
+    fs::remove_dir(&skipped_file).unwrap();
+    let recovered = example("HD-3", "With BI", "2026-08-01 11:00", "report");
+    team::share(shared.path(), "HD", "bbbb", &[recovered]).unwrap();
+    w.team_share().unwrap();
+    let status = &w.state["teamLearning"];
+    assert_eq!(status["skippedFiles"], 0);
+    assert!(status["uploadProblem"].is_null(), "{status}");
+    assert_eq!(status["teammates"], 2);
+    assert_eq!(status["sent"], 1);
+    assert_eq!(status["received"], 2);
+    assert_eq!(read_lines(&own_file).len(), 1);
+
+    // The share may already contain the upload when a local status save fails.
+    w.state["teamLearning"]["sent"] = json!(0);
+    w.team_share().unwrap();
+    assert_eq!(w.state["teamLearning"]["sent"], 1);
 }
