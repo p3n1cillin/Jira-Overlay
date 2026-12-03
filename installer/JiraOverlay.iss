@@ -284,8 +284,11 @@ begin
   // One click: Inno always shows Ready to Install when no page came before it
   // (DisableReadyPage and ShouldSkipPage are ignored then), so press Install.
   // Posted, not called: Inno ignores the button while it is still changing page.
+  // Only when setup is visible: a silent setup moves past Ready by itself,
+  // and a click posted there arrives later and runs the install a second
+  // time, the first time without preparing (closing the apps) at all.
   if CurPageID = wpReady then begin
-    PostMessage(WizardForm.NextButton.Handle, $00F5 {BM_CLICK}, 0, 0);
+    if not WizardSilent then PostMessage(WizardForm.NextButton.Handle, $00F5 {BM_CLICK}, 0, 0);
     exit;
   end;
   if CurPageID = wpSelectTasks then begin

@@ -82,13 +82,21 @@ def check(name, condition, detail=""):
 
 
 def setup_exceptions(log):
-    """Script errors Setup logged. A silent setup suppresses their message
-    box and carries on, so a clean exit code alone does not rule them out."""
+    """What went wrong inside Setup that its exit code can hide: script errors
+    (a silent setup suppresses their message box and carries on), and an
+    install that ran more than once or without first preparing (closing the
+    apps through the helper)."""
     try:
         lines = log.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
         return []
-    return [" ".join(lines[i:i + 3]) for i, line in enumerate(lines) if "Exception message:" in line]
+    problems = [" ".join(lines[i:i + 3]) for i, line in enumerate(lines) if "Exception message:" in line]
+    starts = [i for i, line in enumerate(lines) if "Starting the installation process" in line]
+    if len(starts) > 1:
+        problems.append(f"the install ran {len(starts)} times")
+    if starts and not any("JIRA_PROGRESS|" in line for line in lines[:starts[0]]):
+        problems.append("files were installed before setup prepared (closed the apps)")
+    return problems
 
 
 def run_setup(installer, *extra, launch=False, clean=True):
