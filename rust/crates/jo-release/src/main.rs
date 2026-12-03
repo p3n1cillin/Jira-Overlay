@@ -4,6 +4,7 @@
 //! jo-release keygen  [--out <dir>]
 //! jo-release publish --installer <JiraOverlay-<v>-Setup.exe> --key <update-signing.key> --to <share folder>
 //! jo-release verify  --from <share folder> --pub <update-signing.pub>
+//! jo-release prune   --from <share folder> --pub <update-signing.pub> [--keep N]
 //! ```
 
 use std::collections::HashMap;
@@ -12,8 +13,11 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage:
   jo-release keygen  [--out <dir>]            (default %USERPROFILE%\\.jira-overlay-signing)
-  jo-release publish --installer <JiraOverlay-<version>-Setup.exe> --key <update-signing.key> --to <share folder>
-  jo-release verify  --from <share folder> --pub <update-signing.pub>";
+  jo-release publish --installer <JiraOverlay-<version>-Setup.exe> --key <update-signing.key> --to <share folder> [--keep N]
+  jo-release verify  --from <share folder> --pub <update-signing.pub>
+  jo-release prune   --from <share folder> --pub <update-signing.pub> [--keep N]
+
+publish and prune keep the newest N installers on the share (default 3, the published one included).";
 
 fn options(args: &[String], allowed: &[&str]) -> Result<HashMap<String, PathBuf>, String> {
     let mut found = HashMap::new();
@@ -51,14 +55,11 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "publish" => {
-            let opts = options(rest, &["installer", "key", "to"])?;
+            let opts = options(rest, &["installer", "key", "to", "keep"])?;
+            let keep = keep_count(&opts)?;
             let key = jo_release::load_private(&required(&opts, "key")?)?;
-            let manifest = jo_release::publish(
-                &required(&opts, "installer")?,
-                &key,
-                &required(&opts, "to")?,
-                &jo_release::now_rfc3339(),
-            )?;
+            let to = required(&opts, "to")?;
+            let manifest = jo_release::publish(&required(&opts, "installer")?, &key, &to, &jo_release::now_rfc3339())?;
             println!(
                 "Published {} ({} bytes, sha256 {}), signed by key {}; verified by reading it back.",
                 manifest.installer,
@@ -66,6 +67,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 manifest.sha256,
                 jo_release::fingerprint(&key)
             );
+            let keys =
+                jo_core::autoupdate::TrustedKeys::parse(&jo_release::public_line(&key)).map_err(|e| e.to_string())?;
+            report_pruned(&jo_release::prune(&to, &keys, keep)?, keep);
+            Ok(())
+        }
+        "prune" => {
+            let opts = options(rest, &["from", "pub", "keep"])?;
+            let keep = keep_count(&opts)?;
+            let keys = jo_release::load_public(&required(&opts, "pub")?)?;
+            report_pruned(&jo_release::prune(&required(&opts, "from")?, &keys, keep)?, keep);
             Ok(())
         }
         "verify" => {
@@ -78,6 +89,26 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(String::new()),
+    }
+}
+
+/// `--keep N` (installers left on the share, the published one included).
+fn keep_count(options: &HashMap<String, PathBuf>) -> Result<usize, String> {
+    match options.get("keep") {
+        None => Ok(jo_release::KEEP_INSTALLERS),
+        Some(value) => value
+            .to_str()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| "--keep must be a whole number of at least 1".into()),
+    }
+}
+
+fn report_pruned(removed: &[String], keep: usize) {
+    if removed.is_empty() {
+        println!("No older installers to remove (keeping the newest {keep}).");
+    } else {
+        println!("Removed {} older installer(s), keeping the newest {keep}: {}", removed.len(), removed.join(", "));
     }
 }
 
