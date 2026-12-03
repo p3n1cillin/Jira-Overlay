@@ -18,7 +18,9 @@
 //! [`apply_first_run`]); from Settings it fills the form for review.
 
 use jo_jira::{Jira, Method, Retry};
+use regex::Regex;
 use serde_json::{Map, Value, json};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::settings::SettingsForm;
@@ -119,24 +121,53 @@ fn intake_score(q: &QueueFacts) -> i32 {
     score
 }
 
-fn holds(q: &QueueFacts) -> Holds {
-    let (jql, name) = (squash(&q.jql), squash(&q.name));
-    let closed_jql = has_any(
-        &jql,
-        &[
-            "resolution != unresolved",
-            "resolution is not empty",
-            "statuscategory = done",
-            "statuscategory = 3",
-            "resolved >=",
-            "resolved >",
-            "resolutiondate >",
-        ],
-    );
-    let closed_name = name.split(|c: char| !c.is_alphanumeric()).any(|word| {
-        matches!(word, "resolved" | "closed" | "done" | "archive" | "completed" | "cancelled" | "canceled")
+/// Only hide a queue when its filters require a closed or resolved issue.
+/// Keep quoted strings together so their contents cannot be mistaken for JQL.
+fn closed_only(jql: &str) -> bool {
+    static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[a-z0-9_-]+|[!<>]=|[^\s]"#).expect("valid JQL token pattern")
     });
-    if (closed_jql || closed_name) && !has_any(&jql, &["resolution = unresolved", "resolution is empty"]) {
+    fn unquote(token: &str) -> &str {
+        token.trim_matches(['"', '\''])
+    }
+    let lower = jql.to_ascii_lowercase();
+    let mut tokens: Vec<_> = TOKENS.find_iter(&lower).map(|token| token.as_str()).collect();
+    if let Some(order) = tokens.windows(2).position(|pair| pair == ["order", "by"]) {
+        tokens.truncate(order);
+    }
+    if tokens
+        .iter()
+        .enumerate()
+        .any(|(i, &token)| matches!(token, "or" | "\"" | "'") || (token == "not" && (i == 0 || tokens[i - 1] != "is")))
+    {
+        return false;
+    }
+    let mut closed = false;
+    for clause in tokens.split(|&token| token == "and") {
+        let start = clause.iter().take_while(|&&token| token == "(").count();
+        let Some((&field, predicate)) = clause[start..].split_first() else { continue };
+        let end = predicate.iter().rposition(|&token| token != ")").map_or(0, |i| i + 1);
+        match (unquote(field), &predicate[..end]) {
+            ("resolution", ["is", "empty" | "null"]) => return false,
+            ("resolution", ["=", value]) if matches!(unquote(value), "unresolved" | "empty" | "null") => return false,
+            ("statuscategory", ["=", value]) => {
+                if !matches!(unquote(value), "done" | "3") {
+                    return false;
+                }
+                closed = true;
+            }
+            ("resolution", ["is", "not", "empty" | "null"]) | ("resolved" | "resolutiondate", [">" | ">=", _, ..]) => {
+                closed = true;
+            }
+            ("resolution", ["!=", value]) if unquote(value) == "unresolved" => closed = true,
+            _ => {}
+        }
+    }
+    closed
+}
+
+fn holds(q: &QueueFacts) -> Holds {
+    if closed_only(&q.jql) {
         return Holds::Closed;
     }
     if intake_score(q) >= 4 { Holds::Intake } else { Holds::Other }
@@ -361,6 +392,24 @@ mod tests {
         assert_eq!(p.hidden, ["Resolved last week", "Closed"]);
         assert_eq!(p.sla, Some(Sla::Fields("Time to resolution".into())));
         assert_eq!(p.weekends_off, Some(true));
+    }
+
+    #[test]
+    fn only_closed_filters_hide_queues() {
+        let facts = DeskFacts {
+            queues: vec![
+                q("Recently closed", "project = SD"),
+                q("Open and closed", "statusCategory = Done OR statusCategory = New"),
+                q("Open", "NOT (statusCategory = Done)"),
+                q("Summary search", r#"summary ~ "statusCategory = Done OR archived""#),
+                q("Another category", "statusCategory = 30"),
+                q("Reopened", "resolved >= -7d AND statusCategory = New"),
+                q("Done", "project = SD AND (statusCategory='Done') ORDER BY created"),
+                q("Resolved", r#"resolution IS NOT EMPTY AND summary ~ "IT or AV""#),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(propose(&facts).hidden, ["Done", "Resolved"]);
     }
 
     #[test]

@@ -135,13 +135,29 @@ fn team_line(team: Option<&Value>) -> Option<(String, bool)> {
         return Some((format!("Shared learning: {}", util::py_str(problem)), true));
     }
     let count = |k: &str| team.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let skipped = count("skippedFiles");
     let mates = match count("teammates") {
+        0 if skipped > 0 => "no teammate files read".to_owned(),
         0 => "no teammates yet".to_owned(),
         1 => "1 teammate".to_owned(),
         n => format!("{n} teammates"),
     };
     let when = team.get("lastShared").map(util::py_str).unwrap_or_default();
-    Some((format!("Shared learning: {mates} · {} decisions received · last shared {when}", count("received")), false))
+    let mut line = format!(
+        "Shared learning: {mates} · decisions sent {} · received {} · last sync {when}",
+        count("sent"),
+        count("received")
+    );
+    match skipped {
+        0 => {}
+        1 => line.push_str(" · 1 teammate file skipped"),
+        n => line.push_str(&format!(" · {n} teammate files skipped")),
+    }
+    let upload = team.get("uploadProblem").and_then(Value::as_str).filter(|text| !text.is_empty());
+    if let Some(problem) = upload {
+        line.push_str(&format!(" · Your examples could not be uploaded ({problem})"));
+    }
+    Some((line, skipped > 0 || upload.is_some()))
 }
 
 /// Build the block from whatever shape the status file had.
@@ -472,7 +488,10 @@ mod tests {
         let shared = json!({"team": {"teammates": 1, "received": 120, "sent": 40, "lastShared": "2026-12-02 15:00"}});
         assert_eq!(
             learner_lines(&map(shared)).team,
-            Some(("Shared learning: 1 teammate · 120 decisions received · last shared 2026-12-02 15:00".into(), false))
+            Some((
+                "Shared learning: 1 teammate · decisions sent 40 · received 120 · last sync 2026-12-02 15:00".into(),
+                false
+            ))
         );
         let alone = json!({"team": {"teammates": 0, "lastShared": "2026-12-02 15:00"}});
         assert!(learner_lines(&map(alone)).team.unwrap().0.contains("no teammates yet"));
@@ -481,5 +500,18 @@ mod tests {
             learner_lines(&map(failed)).team,
             Some(("Shared learning: The team folder could not be used (gone).".into(), true))
         );
+    }
+
+    #[test]
+    fn partial_sync_keeps_the_counts_visible_with_the_warnings() {
+        let status = json!({"team": {
+            "teammates": 1, "sent": 40, "received": 120, "lastShared": "2026-12-02 15:00",
+            "skippedFiles": 1, "uploadProblem": "access denied"
+        }});
+        let (line, warn) = learner_lines(&map(status)).team.unwrap();
+        assert!(warn);
+        assert!(line.contains("decisions sent 40 · received 120"));
+        assert!(line.contains("1 teammate file skipped"));
+        assert!(line.contains("Your examples could not be uploaded (access denied)"));
     }
 }
