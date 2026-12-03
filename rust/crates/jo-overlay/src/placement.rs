@@ -24,6 +24,15 @@ pub struct Rect {
     pub h: i32,
 }
 
+/// Keep the overlay's controls within the chosen monitor's work area.
+pub(crate) fn within_work_area(rect: Rect, area: WorkArea) -> Rect {
+    Rect {
+        x: rect.x.min(area.right - rect.w).max(area.left),
+        y: rect.y.min(area.bottom - rect.h).max(area.top),
+        ..rect
+    }
+}
+
 /// The fallback when no monitor can be found: primary screen minus a taskbar.
 pub fn fallback_area(screen: (i32, i32)) -> WorkArea {
     WorkArea { left: 0, top: 0, right: screen.0, bottom: screen.1 - 50 }
@@ -102,7 +111,10 @@ pub fn reposition(
     let bottom_right = corner(&cs, "bottom-right").expect("corner");
     let (x, y) = saved_corner.or(saved_xy).unwrap_or(bottom_right);
     match work_area(x + w / 2, y + h / 2) {
-        Some(m) => (x.min(m.right - w).max(m.left), y.min(m.bottom - h).max(m.top)),
+        Some(m) => {
+            let rect = within_work_area(Rect { x, y, w, h }, m);
+            (rect.x, rect.y)
+        }
         None => {
             cfg.shift_remove("lastX");
             cfg.shift_remove("lastY");

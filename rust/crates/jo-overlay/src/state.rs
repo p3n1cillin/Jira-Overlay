@@ -343,7 +343,7 @@ impl OverlayState {
         }
         let newly_count = self.snap.alert_count;
         let show = self.manual_show
-            || (((newly_count > 0 && !self.dismissed) || config::truthy(&cfg, "alwaysVisible", false)) && !snoozed);
+            || (!self.dismissed && !snoozed && (newly_count > 0 || config::truthy(&cfg, "alwaysVisible", false)));
         if show {
             self.resize_requested = true;
             if !self.visible && self.show_at.is_none() {
@@ -773,6 +773,25 @@ mod tests {
         s.snap = snap(&[("Open", 2)], &["SD-7", "SD-8"], 2);
         s.update_ui(now, &p);
         assert!(!s.dismissed && s.show_at.is_some(), "a genuinely new ticket cancels the dismissal");
+    }
+
+    #[test]
+    fn hiding_the_dashboard_survives_a_poll_without_new_tickets() {
+        let (mut s, _d) = state(json!({"alertQueues": ["Open"], "alwaysVisible": true}));
+        let p = FakePlatform::default();
+        let now = Instant::now();
+        s.snap = snap(&[("Open", 0)], &[], 0);
+        s.update_ui(now, &p);
+        s.tick(now);
+        assert!(s.visible);
+
+        s.user_hide(now);
+        s.update_ui(now + Duration::from_secs(5), &p);
+        assert!(!s.visible && s.show_at.is_none());
+
+        s.snap = snap(&[("Open", 1)], &["SD-1"], 1);
+        s.update_ui(now + Duration::from_secs(10), &p);
+        assert!(s.show_at.is_some());
     }
 
     #[test]

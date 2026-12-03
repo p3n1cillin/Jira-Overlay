@@ -131,11 +131,9 @@ impl OverlayApp<'_> {
         self.suppress_click = false;
         let (pressed, released, down) =
             ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down()));
-        if self.drag.is_some() && down {
-            self.drag_motion();
-        }
-        if released {
-            self.end_drag();
+        if self.drag.is_some() {
+            let native_down = self.hwnd.is_none() || crate::platform::primary_mouse_down();
+            self.update_drag(pressed, released, down, native_down);
         }
 
         let full = ui.max_rect();
