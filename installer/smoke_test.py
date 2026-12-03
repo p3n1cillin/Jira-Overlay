@@ -46,7 +46,7 @@ finally: k.CloseHandle(handle)
 def check_blocked(command, log, child):
     result = subprocess.run([str(x) for x in command] + ["/LOG=" + str(log)], timeout=45)
     text = log.read_text(encoding="utf-8-sig", errors="replace")
-    assert result.returncode != 0, "A running legacy writer must block code replacement"
+    assert result.returncode != 0, "A running legacy writer must block code replacement\n" + text[-10000:]
     # A writer setup cannot tie to an installation is never closed.
     assert "could not be closed" in text, text[-10000:]
     assert "JIRA-I112" in text, text[-10000:]

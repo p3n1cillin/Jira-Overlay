@@ -275,10 +275,19 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             // `handle_event_result` re-enters `check_redraw_requests`, which may already
             // have handled this window, so only run it if the deadline is still there:
             if self.windows_redraw_deadlines.remove(&window_id).is_some() {
-                log::trace!("RedrawRequested is overdue for {window_id:?}: running logic only");
+                // A visible Windows window can still accept input while
+                // paint messages are overdue. Run the UI to consume it.
+                let mode = if cfg!(target_os = "windows")
+                    && self.winit_app.window(window_id).is_some_and(|window| !is_invisible_or_minimized(&window))
+                {
+                    PassMode::Full
+                } else {
+                    PassMode::LogicOnly
+                };
+                log::trace!("RedrawRequested is overdue for {window_id:?}");
                 let event_result =
                     self.winit_app
-                        .run_ui_and_paint(event_loop, window_id, PassMode::LogicOnly);
+                        .run_ui_and_paint(event_loop, window_id, mode);
                 self.handle_event_result(event_loop, event_result);
             }
         }

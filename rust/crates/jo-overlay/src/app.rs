@@ -336,8 +336,6 @@ pub struct OverlayApp<'a> {
     /// or one was just asked for).
     pub stats_due: Option<Instant>,
     pub hwnd: Option<isize>,
-    applied_mapped: bool,
-    applied_alpha: f32,
     /// How the window moves as a whole, and how far from `rect` it is
     /// drawn as it comes and goes (physical pixels).
     pub glide: Glide,
@@ -482,8 +480,6 @@ impl<'a> OverlayApp<'a> {
             report_previous_at: Some(now + updates_ui::REPORT_PREVIOUS_AFTER),
             stats_due: None,
             hwnd: options.hwnd,
-            applied_mapped: false,
-            applied_alpha: -1.0,
             glide: Glide::default(),
             applied_offset: 0,
             unseen: None,
@@ -901,9 +897,7 @@ impl<'a> OverlayApp<'a> {
             || (self.search.is_some() && !self.pops.exists(Pop::Search));
         if waiting {
             platform::set_alpha(h, 0.0);
-            self.applied_alpha = 0.0;
             platform::set_mapped(h, true);
-            self.applied_mapped = true;
             ctx.request_repaint();
         }
     }
@@ -985,7 +979,7 @@ impl<'a> OverlayApp<'a> {
         let Some(h) = self.hwnd else { return };
         // About to be mapped. Whoever asked for it (a hotkey, the tray)
         // may have done so a frame ago, so its entrance can be under way.
-        if self.st.mapped && !self.applied_mapped && self.st.visible {
+        if self.st.mapped && self.st.visible && !platform::is_window_visible(h) {
             let now = Instant::now();
             self.unseen = self.hold_entrance(now).then_some((now, 0));
         }
@@ -997,18 +991,8 @@ impl<'a> OverlayApp<'a> {
         } else {
             self.glide.offset(r, self.work_area_at(r.x + r.w / 2, r.y + r.h / 2), self.ppp, now)
         };
-        if offset != self.applied_offset {
-            self.applied_offset = offset;
-            platform::set_window_rect(h, r.x, r.y + offset, r.w, r.h);
-        }
-        if (self.applied_alpha - self.st.alpha).abs() > 0.001 {
-            platform::set_alpha(h, self.st.alpha);
-            self.applied_alpha = self.st.alpha;
-        }
-        if self.applied_mapped != self.st.mapped {
-            platform::set_mapped(h, self.st.mapped);
-            self.applied_mapped = self.st.mapped;
-        }
+        self.applied_offset = offset;
+        platform::apply_overlay_window(h, (r.x, r.y + offset, r.w, r.h), self.st.alpha, self.st.mapped);
     }
 
     /// Put the entrance (fade and slide) back to its start; false when the

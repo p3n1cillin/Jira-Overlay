@@ -284,8 +284,11 @@ begin
   // One click: Inno always shows Ready to Install when no page came before it
   // (DisableReadyPage and ShouldSkipPage are ignored then), so press Install.
   // Posted, not called: Inno ignores the button while it is still changing page.
+  // Only when setup is visible: a silent setup moves past Ready by itself,
+  // and a click posted there arrives later and runs the install a second
+  // time, the first time without preparing (closing the apps) at all.
   if CurPageID = wpReady then begin
-    PostMessage(WizardForm.NextButton.Handle, $00F5 {BM_CLICK}, 0, 0);
+    if not WizardSilent then PostMessage(WizardForm.NextButton.Handle, $00F5 {BM_CLICK}, 0, 0);
     exit;
   end;
   if CurPageID = wpSelectTasks then begin
@@ -333,10 +336,15 @@ begin
   Source := LegacyPage.Values[0];
   if HasFlag('NOMIGRATE') or AlreadyInstalled or HasExistingLearner(InstallRoot) then Source := '';
   PreparedSource := Source;
-  PreparationPage.SetText('Checking the previous installation...', 'Running apps will be asked to quit automatically.');
-  PreparationPage.SetProgress(0, 100);
-  PreparationPage.Show;
-  ShowingPreparation := True;
+  // A silent setup skips every wizard page, so there is no page to show the
+  // progress page over: showing it raised "List index out of bounds" (logged
+  // and skipped, but an error all the same). Only a visible setup shows it.
+  if not WizardSilent then begin
+    PreparationPage.SetText('Checking the previous installation...', 'Running apps will be asked to quit automatically.');
+    PreparationPage.SetProgress(0, 100);
+    PreparationPage.Show;
+    ShowingPreparation := True;
+  end;
   try
 #ifdef Native
     AppsStopped := True;
@@ -346,8 +354,10 @@ begin
       Result := Detail;
     end;
   finally
-    ShowingPreparation := False;
-    PreparationPage.Hide;
+    if ShowingPreparation then begin
+      ShowingPreparation := False;
+      PreparationPage.Hide;
+    end;
   end;
 end;
 

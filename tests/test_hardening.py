@@ -4,9 +4,11 @@ Covers the behaviours added in the 2026.08.26 hardening round — each one
 was a silent data-loss or information-disclosure gap rather than a crash.
 """
 
+import ctypes
 import json
 import os
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _harness import Checker, load_overlay, load_learner   # noqa: E402
@@ -127,19 +129,21 @@ check("  and asks for successive startAt offsets",
 # launch sets it. Prove the kernel-side round trip works and that the
 # helpers never raise when the event doesn't exist yet.
 
-ov._create_show_event()
-check("the show event is created", bool(ov._SHOW_EVENT))
-k32 = __import__("ctypes").windll.kernel32
-k32.WaitForSingleObject.argtypes = [__import__("ctypes").c_void_p,
-                                    __import__("ctypes").c_uint32]
-WAIT_OBJECT_0 = 0
-check("a fresh event is not signalled",
-      k32.WaitForSingleObject(__import__("ctypes").c_void_p(ov._SHOW_EVENT),
-                              0) != WAIT_OBJECT_0)
-ov.request_running_overlay_show()
-check("request_running_overlay_show signals it",
-      k32.WaitForSingleObject(__import__("ctypes").c_void_p(ov._SHOW_EVENT),
-                              0) == WAIT_OBJECT_0)
+test_event = f"{ov._SHOW_EVENT_NAME}-test-{os.getpid()}"
+with patch.object(ov, "_SHOW_EVENT_NAME", test_event), patch.object(ov, "_SHOW_EVENT", None):
+    ov.request_running_overlay_show()
+    ov._create_show_event()
+    check("the show event is created", bool(ov._SHOW_EVENT))
+    if ov._SHOW_EVENT:
+        k32 = ctypes.windll.kernel32
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        try:
+            check("a fresh event is not signalled", k32.WaitForSingleObject(ov._SHOW_EVENT, 0) != 0)
+            ov.request_running_overlay_show()
+            check("request_running_overlay_show signals it", k32.WaitForSingleObject(ov._SHOW_EVENT, 0) == 0)
+        finally:
+            k32.CloseHandle(ov._SHOW_EVENT)
 
 
 # --- alert-queue issues carry their source queue for notifications -----------

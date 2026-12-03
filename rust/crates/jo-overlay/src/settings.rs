@@ -41,11 +41,17 @@ pub const AT_RISK_CHOICES: [(i64, &str); 4] = [(0, "Off"), (15, "15 min"), (30, 
 /// The setting naming shared learning's team folder (read by the learner).
 pub const TEAM_FOLDER: &str = "teamLearningFolder";
 
+/// Explorer's "Copy as path" wraps the full path in double quotes.
+fn team_folder_path(folder: &str) -> &str {
+    let path = folder.trim();
+    path.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')).unwrap_or(path)
+}
+
 /// Why `folder` can't be shared learning's team folder, if it can't: it must
 /// be a full path, `\\server\share\...` or `X:\...`, so every learner (and
 /// every teammate) means the same folder by it. Empty means off.
 pub fn team_folder_problem(folder: &str) -> Option<&'static str> {
-    let folder = folder.trim();
+    let folder = team_folder_path(folder);
     if folder.is_empty() {
         return None;
     }
@@ -278,7 +284,7 @@ impl SettingsForm {
             }
         }
         // Off unless someone sets a folder: never written as "" for everyone.
-        let team = self.team_folder.trim();
+        let team = team_folder_path(&self.team_folder);
         if !team.is_empty() || cfg.contains_key(TEAM_FOLDER) {
             cfg.insert(TEAM_FOLDER.into(), json!(team));
         }
@@ -581,7 +587,7 @@ mod tests {
 
         let mut c = cfg(json!({"domain": "a.b"}));
         let mut form = SettingsForm::from_config(&c, vec![], false);
-        form.team_folder = r"  \\server\share\Team  ".into();
+        form.team_folder = r#"  "\\server\share\Team"  "#.into();
         form.apply(&mut c);
         assert_eq!(c[TEAM_FOLDER], json!(r"\\server\share\Team"));
         let mut form = SettingsForm::from_config(&c, vec![], false);
@@ -590,7 +596,7 @@ mod tests {
         form.apply(&mut c);
         assert_eq!(c[TEAM_FOLDER], json!(""), "clearing it turns sharing off");
 
-        for good in ["", r"\\server\share\Team", r"X:\Team", r"c:\shared\jira learning"] {
+        for good in ["", r"\\server\share\Team", r"X:\Team", r"c:\shared\jira learning", r#""X:\Jira learning""#] {
             assert_eq!(team_folder_problem(good), None, "{good}");
         }
         for bad in [
