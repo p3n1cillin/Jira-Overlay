@@ -4,6 +4,14 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
+## [2026.12.03.2]
+
+### Fixed
+
+- The overlay restores its saved position and opacity when Windows changes its native window state. A visible overlay can process button clicks even when a Windows redraw event is delayed.
+- Paste from the Windows clipboard works in Settings. The shared-learning folder field accepts the quoted path copied by File Explorer.
+- Silent installs and automatic updates no longer hit a "List index out of bounds" error in Setup (since 2026.12.02.1 it was logged and skipped). The installer smoke test now fails on any Setup script error.
+
 ## [2026.12.03.1]
 
 ### Fixed

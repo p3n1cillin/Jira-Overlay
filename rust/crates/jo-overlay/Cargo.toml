@@ -11,7 +11,7 @@ chrono = "0.4.45"
 # glow (OpenGL) rather than the default wgpu: a GDI-redirected GL surface
 # works with layered-window alpha (the overlay's fades). wgpu (Direct3D 12
 # only, see the wgpu entry below) is the fallback for PCs without OpenGL 2.0.
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "wgpu_no_default_features", "accesskit", "default_fonts"] }
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "wgpu_no_default_features", "accesskit", "clipboard", "default_fonts"] }
 jo-core = { version = "0.1.0", path = "../jo-core" }
 jo-jira = { version = "0.1.0", path = "../jo-jira" }
 raw-window-handle = "0.6.2"

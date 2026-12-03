@@ -81,13 +81,28 @@ def check(name, condition, detail=""):
         raise SystemExit(1)
 
 
-def run_setup(installer, *extra, launch=False):
+def setup_exceptions(log):
+    """Script errors Setup logged. A silent setup suppresses their message
+    box and carries on, so a clean exit code alone does not rule them out."""
+    try:
+        lines = log.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [" ".join(lines[i:i + 3]) for i, line in enumerate(lines) if "Exception message:" in line]
+
+
+def run_setup(installer, *extra, launch=False, clean=True):
+    """Run setup silently; `clean`: the build under test, whose log must hold
+    no script error (older published builds are only run, not judged)."""
     log = Path(os.environ.get("RUNNER_TEMP", os.environ["TEMP"])) / f"setup-{time.time_ns()}.log"
     args = [str(installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", *([] if launch else ["/NOLAUNCH"]),
             f"/LOG={log}", *extra]
     result = subprocess.run(args, timeout=600)
     if result.returncode != 0:
         print(log.read_text(encoding="utf-8-sig", errors="replace")[-6000:])
+    if clean:
+        errors = setup_exceptions(log)
+        check(f"{Path(installer).name} ran without a script error", not errors, " | ".join(errors)[:600])
     return result.returncode
 
 
@@ -213,6 +228,8 @@ def one_click_checks(native):
     if code != 0 and log.is_file():
         print(log.read_text(encoding="utf-8-sig", errors="replace")[-6000:])
     check("a plain double-click setup over the running app finishes without any clicks", code == 0, f"exit {code}")
+    errors = setup_exceptions(log)
+    check("the double-click setup ran without a script error", not errors, " | ".join(errors)[:600])
     wait_for(lambda: both_running() and record("overlay").get("pid") not in (None, before), 90,
              "the one-click setup to start the apps again")
     check("the one-click setup closed the running app and started the new one",
@@ -346,9 +363,9 @@ def upgrade_installed(newer, key_file, older=None):
                       for p in backup.rglob("*") if p.is_file()}
         check(f"apps closed by themselves; {len(before)} data files backed up", before and copied == before)
 
-        def install(setup):
+        def install(setup, clean=True):
             # The apps are already closed. /DIR: this copy and no other.
-            return run_setup(setup, "/NOMIGRATE", f"/DIR={ROOT}")
+            return run_setup(setup, "/NOMIGRATE", f"/DIR={ROOT}", clean=clean)
 
         def kept(what, version):
             now = user_digests()
@@ -365,7 +382,7 @@ def upgrade_installed(newer, key_file, older=None):
         kept("after the repair", new)
         if older:
             program = hashlib.sha256(exe.read_bytes()).hexdigest()
-            check("an older build is refused", install(older) != 0, older.name)
+            check("an older build is refused", install(older, clean=False) != 0, older.name)
             kept("after the refusal", new)
             check("after the refusal: the program is untouched",
                   hashlib.sha256(exe.read_bytes()).hexdigest() == program)
@@ -390,7 +407,7 @@ def main(native, python, newer=None, tool=None, key=None):
     check("no existing installation would be disturbed", not uninstall_entries() and not ROOT.exists())
 
     # 1. Published Python build with startup enabled, plus personal data.
-    check("published Python build installs", run_setup(python, "/TASKS=startup") == 0)
+    check("published Python build installs", run_setup(python, "/TASKS=startup", clean=False) == 0)
     check("Python build registered its startup entry", "launch_installed.pyw" in (run_value() or ""), run_value())
     for name, data in PERSONAL.items():
         (ROOT / name).write_bytes(data)

@@ -333,10 +333,15 @@ begin
   Source := LegacyPage.Values[0];
   if HasFlag('NOMIGRATE') or AlreadyInstalled or HasExistingLearner(InstallRoot) then Source := '';
   PreparedSource := Source;
-  PreparationPage.SetText('Checking the previous installation...', 'Running apps will be asked to quit automatically.');
-  PreparationPage.SetProgress(0, 100);
-  PreparationPage.Show;
-  ShowingPreparation := True;
+  // A silent setup skips every wizard page, so there is no page to show the
+  // progress page over: showing it raised "List index out of bounds" (logged
+  // and skipped, but an error all the same). Only a visible setup shows it.
+  if not WizardSilent then begin
+    PreparationPage.SetText('Checking the previous installation...', 'Running apps will be asked to quit automatically.');
+    PreparationPage.SetProgress(0, 100);
+    PreparationPage.Show;
+    ShowingPreparation := True;
+  end;
   try
 #ifdef Native
     AppsStopped := True;
@@ -346,8 +351,10 @@ begin
       Result := Detail;
     end;
   finally
-    ShowingPreparation := False;
-    PreparationPage.Hide;
+    if ShowingPreparation then begin
+      ShowingPreparation := False;
+      PreparationPage.Hide;
+    end;
   end;
 end;
 
