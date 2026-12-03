@@ -184,10 +184,24 @@ jo-release publish --installer dist\native\JiraOverlay-<version>-Setup.exe --key
 jo-release verify --from "\\server\share\Jira Overlay" --pub "$env:USERPROFILE\.jira-overlay-signing\update-signing.pub"
 ```
 
-`publish` copies the installer (older installers stay for audit and manual
-rollback), writes `latest.json.sig` and then `latest.json` atomically and
-reads the result back with the public key. It refuses to publish a version
-older than the one on the share or to change the bytes of a published version.
+`publish` copies the installer, writes `latest.json.sig` and then
+`latest.json` atomically and reads the result back with the public key. It
+refuses to publish a version older than the one on the share or to change the
+bytes of a published version.
+
+Then it removes older installers so the share doesn't fill up. It keeps the
+newest three, the published one included, for a manual rollback; `--keep N`
+changes that. PCs only ever download the installer `latest.json` names, and
+every version stays on GitHub. Only plain files named
+`JiraOverlay-<older version>-Setup.exe` are removed, and only after the
+manifest verifies. `latest.json`, its signature, subfolders (such as a shared
+learning folder) and any other files are never touched. To tidy an existing
+share without publishing:
+
+```powershell
+jo-release prune --from "\\server\share\Jira Overlay" --pub "$env:USERPROFILE\.jira-overlay-signing\update-signing.pub"
+```
+
 To withdraw a release, publish a newer fixed one; clients that have not
 installed a withdrawn release yet discard it once the share no longer offers it.
 

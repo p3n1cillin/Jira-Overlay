@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use jo_core::autoupdate::{MANIFEST, SIGNATURE, TrustedKeys, installer_name, read_signed};
-use jo_release::{PRIVATE_FILE, PUBLIC_FILE, acl, keygen, load_private, load_public, publish, verify};
+use jo_release::{PRIVATE_FILE, PUBLIC_FILE, acl, keygen, load_private, load_public, prune, publish, verify};
 
 const WHEN: &str = "2099-01-01T00:00:00Z";
 
@@ -129,4 +129,90 @@ fn command_line_round_trip() {
     assert_eq!(run(&[&p("keygen"), &p("--out"), &keys]).status.code(), Some(1), "refuses to overwrite");
     assert_eq!(run(&[&p("frobnicate")]).status.code(), Some(2));
     assert_eq!(run(&[&p("verify"), &p("--from")]).status.code(), Some(1));
+}
+
+#[test]
+fn prune_keeps_the_newest_installers_and_touches_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = keygen(&dir.path().join("keys")).unwrap();
+    let key = load_private(&files.private).unwrap();
+    let trusted = load_public(&files.public).unwrap();
+    let (build, share) = (dir.path().join("build"), dir.path().join("share"));
+    fs::create_dir_all(&share).unwrap();
+    let names = |share: &Path| {
+        let mut n: Vec<String> =
+            fs::read_dir(share).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        n.sort();
+        n
+    };
+
+    // Nothing published yet: nothing is removed, whatever is there.
+    fs::write(share.join(installer_name("2001.01.01")), b"stray").unwrap();
+    assert!(prune(&share, &trusted, 1).unwrap_err().starts_with("Nothing was pruned"));
+    assert!(share.join(installer_name("2001.01.01")).exists());
+
+    let versions = ["2099.01.01", "2099.01.02", "2099.02.01", "2099.02.01.1", "2099.03.01"];
+    for (i, v) in versions.iter().enumerate() {
+        publish(&installer(&build, v, format!("setup {i}").as_bytes()), &key, &share, WHEN).unwrap();
+    }
+    // Other people's files, a team folder and lookalike names stay.
+    fs::create_dir(share.join("Shared")).unwrap();
+    fs::write(share.join("Shared").join(installer_name("2000.01.01")), b"inside a folder").unwrap();
+    fs::write(share.join("notes.txt"), b"keep me").unwrap();
+    fs::write(share.join("JiraOverlay-2000.01.01-Setup.exe.bak"), b"not an installer name").unwrap();
+
+    let removed = prune(&share, &trusted, 3).unwrap();
+    assert_eq!(removed, [installer_name("2001.01.01"), installer_name("2099.01.01"), installer_name("2099.01.02")]);
+    assert_eq!(
+        names(&share),
+        [
+            "JiraOverlay-2000.01.01-Setup.exe.bak".to_owned(),
+            installer_name("2099.02.01"),
+            installer_name("2099.02.01.1"),
+            installer_name("2099.03.01"),
+            "Shared".into(),
+            MANIFEST.into(),
+            SIGNATURE.into(),
+            "notes.txt".into(),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
+    assert!(share.join("Shared").join(installer_name("2000.01.01")).exists(), "never looks inside folders");
+    assert_eq!(verify(&share, &files.public).unwrap().version, "2099.03.01", "the release still verifies");
+    assert!(prune(&share, &trusted, 3).unwrap().is_empty(), "pruning again removes nothing");
+
+    // keep 1: only the published installer; an untrusted key prunes nothing.
+    let stranger = load_public(&keygen(&dir.path().join("stranger")).unwrap().public).unwrap();
+    assert!(prune(&share, &stranger, 1).is_err());
+    assert!(share.join(installer_name("2099.02.01")).exists());
+    assert_eq!(prune(&share, &trusted, 1).unwrap(), [installer_name("2099.02.01"), installer_name("2099.02.01.1")]);
+    assert!(share.join(installer_name("2099.03.01")).exists());
+    assert_eq!(prune(&share, &trusted, 0).unwrap(), Vec::<String>::new(), "0 means the same as 1");
+}
+
+#[test]
+fn publishing_prunes_by_default_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = env!("CARGO_BIN_EXE_jo-release");
+    let run = |args: &[&Path]| Command::new(exe).args(args).output().unwrap();
+    let p = |s: &str| PathBuf::from(s);
+    let (keys, share) = (dir.path().join("keys"), dir.path().join("share"));
+    fs::create_dir_all(&share).unwrap();
+    assert!(run(&[&p("keygen"), &p("--out"), &keys]).status.success());
+    for (i, v) in ["2099.01.01", "2099.01.02", "2099.01.03", "2099.01.04"].iter().enumerate() {
+        let setup = installer(&dir.path().join(format!("b{i}")), v, format!("setup {i}").as_bytes());
+        let out =
+            run(&[&p("publish"), &p("--installer"), &setup, &p("--key"), &keys.join(PRIVATE_FILE), &p("--to"), &share]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(!share.join(installer_name("2099.01.01")).exists(), "the default keeps 3");
+    assert!(share.join(installer_name("2099.01.02")).exists());
+    let pruned = run(&[&p("prune"), &p("--from"), &share, &p("--pub"), &keys.join(PUBLIC_FILE), &p("--keep"), &p("2")]);
+    assert!(String::from_utf8_lossy(&pruned.stdout).contains(&installer_name("2099.01.02")));
+    assert!(share.join(installer_name("2099.01.03")).exists() && share.join(installer_name("2099.01.04")).exists());
+    let bad = run(&[&p("prune"), &p("--from"), &share, &p("--pub"), &keys.join(PUBLIC_FILE), &p("--keep"), &p("none")]);
+    assert_eq!(bad.status.code(), Some(1));
 }
