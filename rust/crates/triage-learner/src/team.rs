@@ -32,18 +32,29 @@ pub const CONFIG_KEY: &str = "teamLearningFolder";
 pub const SYNC_SECONDS: f64 = 900.0;
 /// The marker on an example that came from a teammate.
 pub const TEAM_MARK: &str = "team";
+/// Number of distinct imported decisions included in the saved model.
+pub(crate) const FITTED_COUNT_KEY: &str = "teamHistoryFitted";
 /// A shared file larger than this is rejected.
 const MAX_FILE: usize = 64 * 1024 * 1024;
 
 /// What one share did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Shared {
-    /// Examples of ours newly written to our file.
-    pub exported: usize,
     /// Teammates' examples we did not have, marked [`TEAM_MARK`].
     pub imported: Vec<Value>,
-    /// Teammates with a file for this project.
+    pub stats: SyncStats,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SyncStats {
+    /// Examples in our file after the sync, when uploading succeeded.
+    pub sent: Option<usize>,
+    /// Teammates whose files were read successfully.
     pub teammates: usize,
+    /// Teammate files skipped because they could not be read.
+    pub skipped_files: usize,
+    /// Why we could not write our own examples, if uploading failed.
+    pub upload_problem: Option<String>,
 }
 
 /// Ticket, destination and time identify the same decision across learners.
@@ -56,6 +67,10 @@ pub fn decision(rec: &Map<String, Value>) -> Option<Decision> {
 
 pub fn is_team(rec: &Map<String, Value>) -> bool {
     rec.get(TEAM_MARK).is_some_and(|v| v.as_bool() == Some(true))
+}
+
+pub(crate) fn imported_decisions(history: &[Value]) -> HashSet<Decision> {
+    history.iter().filter_map(Value::as_object).filter(|r| is_team(r)).filter_map(decision).collect()
 }
 
 /// A teammate's example worth learning from: the fields learning reads, of
@@ -128,32 +143,18 @@ fn records(data: &[u8]) -> impl Iterator<Item = Map<String, Value>> + '_ {
     })
 }
 
-/// Share with the team folder: write our examples the folder lacks, and
-/// return teammates' examples `local` lacks. `local` is this learner's whole
-/// history; examples marked as a teammate's are never written back.
-pub fn share(folder: &Path, project: &str, member: &str, local: &[Value]) -> io::Result<Shared> {
-    if !plain(project) || !plain(member) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no usable project key or member id"));
-    }
-    if !folder.is_absolute() || !folder.is_dir() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "the team folder cannot be opened"));
-    }
-    let own = folder.join(own_file(project, member));
-    let mut data = match read_file(&own) {
+fn publish(own: &Path, project: &str, local: &[Value]) -> io::Result<usize> {
+    let mut data = match read_file(own) {
         Ok(data) => data,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
-    let mut written: HashSet<_> = records(&data).filter_map(|r| decision(&r)).collect();
-    let mut known = HashSet::new();
-    let mut exported = 0;
-    for rec in local.iter().filter_map(Value::as_object) {
-        let Some(id) = decision(rec) else { continue };
-        if !for_project(&id, project) {
-            continue;
-        }
-        known.insert(id.clone());
-        if is_team(rec) || written.contains(&id) {
+    let mut written: HashSet<_> =
+        records(&data).filter_map(|r| decision(&r)).filter(|id| for_project(id, project)).collect();
+    let mut changed = false;
+    for rec in local.iter().filter_map(Value::as_object).filter(|rec| !is_team(rec)) {
+        let Some(id) = decision(rec).filter(|id| for_project(id, project)) else { continue };
+        if written.contains(&id) {
             continue;
         }
         let Some(clean) = usable(rec) else { continue };
@@ -167,15 +168,24 @@ pub fn share(folder: &Path, project: &str, member: &str, local: &[Value]) -> io:
         data.extend_from_slice(line.as_bytes());
         data.push(b'\n');
         written.insert(id);
-        exported += 1;
+        changed = true;
     }
-    if exported > 0 {
-        write_atomic(&own, &data, WriteOptions { retry_replace: true, ..Default::default() })?;
+    if changed {
+        write_atomic(own, &data, WriteOptions { retry_replace: true, ..Default::default() })?;
     }
+    Ok(written.len())
+}
 
+/// Publish our own examples and receive unseen teammate examples. A problem
+/// with an individual file still allows the other files to sync.
+pub fn share(folder: &Path, project: &str, member: &str, local: &[Value]) -> io::Result<Shared> {
+    if !plain(project) || !plain(member) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no usable project key or member id"));
+    }
+    if !folder.is_absolute() || !folder.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "the team folder cannot be opened"));
+    }
     let prefix = format!("{project}-");
-    let mut imported = Vec::new();
-    let mut teammates = 0;
     let mut names: Vec<String> = fs::read_dir(folder)?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|name| {
@@ -185,9 +195,18 @@ pub fn share(folder: &Path, project: &str, member: &str, local: &[Value]) -> io:
         })
         .collect();
     names.sort();
+    let mut result = Shared::default();
+    match publish(&folder.join(own_file(project, member)), project, local) {
+        Ok(sent) => result.stats.sent = Some(sent),
+        Err(e) => result.stats.upload_problem = Some(e.to_string()),
+    }
+    let mut known: HashSet<_> = local.iter().filter_map(Value::as_object).filter_map(decision).collect();
     for name in names {
-        let Ok(data) = read_file(&folder.join(&name)) else { continue };
-        teammates += 1;
+        let Ok(data) = read_file(&folder.join(&name)) else {
+            result.stats.skipped_files += 1;
+            continue;
+        };
+        result.stats.teammates += 1;
         for rec in records(&data) {
             let Some(id) = decision(&rec).filter(|id| for_project(id, project)) else { continue };
             if !known.contains(&id)
@@ -195,11 +214,11 @@ pub fn share(folder: &Path, project: &str, member: &str, local: &[Value]) -> io:
             {
                 clean.insert(TEAM_MARK.into(), json!(true));
                 known.insert(id);
-                imported.push(Value::Object(clean));
+                result.imported.push(Value::Object(clean));
             }
         }
     }
-    Ok(Shared { exported, imported, teammates })
+    Ok(result)
 }
 
 /// History as learning should see it: a teammate's example that this
@@ -243,21 +262,29 @@ mod tests {
             vec![example("SD-2", "With BI", "2026-12-01 10:00"), example("SD-3", "With DEV", "2026-12-01 11:00")];
 
         let first = share(dir.path(), "SD", "aaaa", &mine).unwrap();
-        assert_eq!((first.exported, first.imported.len(), first.teammates), (2, 0, 0), "alone, it only shares");
+        assert_eq!(
+            (first.stats.sent, first.imported.len(), first.stats.teammates),
+            (Some(2), 0, 0),
+            "alone, it only shares"
+        );
         let second = share(dir.path(), "SD", "bbbb", &theirs).unwrap();
-        assert_eq!((second.exported, second.teammates), (2, 1));
+        assert_eq!((second.stats.sent, second.stats.teammates), (Some(2), 1));
         let got: Vec<_> = second.imported.iter().map(|r| r["key"].as_str().unwrap()).collect();
         assert_eq!(got, ["SD-1"], "SD-2 both saw is not taken twice");
         assert_eq!(second.imported[0][TEAM_MARK], json!(true));
 
         let mut mine = mine;
         let again = share(dir.path(), "SD", "aaaa", &mine).unwrap();
-        assert_eq!(again.exported, 0, "nothing is written twice");
+        assert_eq!(again.stats.sent, Some(2), "nothing is written twice");
         let got: Vec<_> = again.imported.iter().map(|r| r["key"].as_str().unwrap()).collect();
         assert_eq!(got, ["SD-3"]);
         mine.extend(again.imported);
         let settled = share(dir.path(), "SD", "aaaa", &mine).unwrap();
-        assert_eq!((settled.exported, settled.imported.len()), (0, 0), "a teammate's example is never written back");
+        assert_eq!(
+            (settled.stats.sent, settled.imported.len()),
+            (Some(2), 0),
+            "a teammate's example is never written back"
+        );
     }
 
     #[test]
@@ -285,7 +312,7 @@ mod tests {
         let mut own = example("SD-10", "With DEV", "2026-12-01 12:00");
         own["token"] = json!("never shared");
         let got = share(dir.path(), "SD", "aaaa", &[example("OT-3", "X", "2026-12-01 12:00"), own]).unwrap();
-        assert_eq!(got.teammates, 1);
+        assert_eq!(got.stats.teammates, 1);
         assert_eq!(got.imported.len(), 1, "{:?}", got.imported);
         let rec = got.imported[0].as_object().unwrap();
         assert_eq!(rec["key"], json!("SD-7"));

@@ -25,7 +25,9 @@ use triage_engine::tuning::{BALANCED, knob_value};
 use triage_engine::{Learner, Tuning};
 
 use crate::discovery::{self, Labels, as_label_map, as_name_list, json_objects};
-use crate::files::{Paths, append_jsonl, load_history, log_error, write_json};
+use crate::files::{
+    Paths, append_history_batch, append_jsonl, load_history, log_error, read_history, sort_history, write_json,
+};
 use crate::issue::{Details, Move, Transition, project_moves, transitions};
 use crate::metrics::{MetricsCache, checkpoint_path};
 use crate::pyfmt::{dict_repr, list_repr, pct, prefix, py_str, text, truthy};
@@ -283,17 +285,15 @@ impl Watcher {
         let mut learner = Learner::new(Model::from_value(&state["model"]), dests.clone());
         learner.plans = plans;
         learner.route_safety = route_safety;
-        let team_decisions = if state.contains_key("teamMember") {
-            let history = load_history(&paths.history, &paths.error_log).unwrap_or_default();
-            history
-                .iter()
-                .filter_map(Value::as_object)
-                .filter(|r| team::is_team(r))
-                .filter_map(team::decision)
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let team_history =
+            if state.contains_key("teamMember") { load_history(&paths.history, &paths.error_log) } else { None };
+        let team_decisions = team_history.as_deref().map(team::imported_decisions).unwrap_or_default();
+        let fitted = state
+            .get(team::FITTED_COUNT_KEY)
+            .or_else(|| state.get("teamLearning").and_then(|status| status.get("received")))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let interrupted_import = team_decisions.len() as u64 > fitted;
         let mut w = Self {
             metrics: MetricsCache::new(&paths.log),
             paths,
@@ -320,6 +320,10 @@ impl Watcher {
             tuner: Box::new(triage_engine::replay::self_tune),
             replace_file: |from, to| fs::rename(from, to),
         };
+        if let Some(history) = team_history.filter(|_| interrupted_import) {
+            w.rebuild_model(&team::without_echoes(history));
+            save = true;
+        }
         w.rebuild_issue_fields();
         // Remember the ids so the field catalogue isn't re-fetched every start.
         let ids = json!(w.context_fields);
@@ -495,6 +499,9 @@ impl Watcher {
         }
         self.state.insert("model".into(), self.learner.model.to_value());
         self.state.insert("routeSafety".into(), Value::Object(self.learner.route_safety.clone()));
+        if self.state.contains_key("teamMember") {
+            self.state.insert(team::FITTED_COUNT_KEY.into(), json!(self.team_decisions.len()));
+        }
         write_json(&self.paths.state, &self.state, false).map_err(io_err)?;
         if let Err(e) = crate::storage::daily_backup(&self.paths.state, &self.paths.history, &self.paths.log) {
             self.log_error(&format!("Recovery backup failed: {e}"));
@@ -1184,31 +1191,28 @@ impl Watcher {
                 member
             }
         };
-        let previous = self.state.get("teamLearning").and_then(Value::as_object).cloned().unwrap_or_default();
-        let total = |key: &str| previous.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let previous = self
+            .state
+            .get("teamLearning")
+            .and_then(Value::as_object)
+            .filter(|status| status.get("folder").and_then(Value::as_str) == Some(folder.as_str()))
+            .cloned()
+            .unwrap_or_default();
+        let previous_sent = previous.get("sent").and_then(Value::as_u64).unwrap_or(0);
         let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
-        let local = load_history(&self.paths.history, &self.paths.error_log).unwrap_or_default();
-        let status = match team::share(Path::new(&folder), &self.project, &member, &local) {
-            Ok(shared) => {
-                for rec in &shared.imported {
-                    append_jsonl(&self.paths.history, rec).map_err(io_err)?;
-                }
-                if !shared.imported.is_empty()
-                    && let Some(recs) = self.load_history()
-                {
-                    self.rebuild_model(&recs);
-                    self.team_decisions
-                        .extend(shared.imported.iter().filter_map(Value::as_object).filter_map(team::decision));
-                }
-                json!({"folder": folder, "lastShared": now, "teammates": shared.teammates,
-                       "sent": total("sent") + shared.exported as u64,
-                       "received": total("received") + shared.imported.len() as u64})
-            }
+        let status = match self.sync_team(Path::new(&folder), &member) {
+            Ok(stats) => json!({
+                "folder": folder, "lastShared": now, "teammates": stats.teammates,
+                "sent": stats.sent.map_or(previous_sent, |count| count as u64),
+                "received": self.team_decisions.len(),
+                "skippedFiles": stats.skipped_files,
+                "uploadProblem": stats.upload_problem,
+            }),
             Err(e) => {
                 self.log_error(&format!("shared learning: {e}"));
                 let mut failed = previous.clone();
                 failed.insert("folder".into(), json!(folder));
-                failed.insert("problem".into(), json!(format!("The team folder could not be used ({e}).")));
+                failed.insert("problem".into(), json!(format!("Shared learning could not sync ({e}).")));
                 failed.insert("lastTried".into(), json!(now));
                 Value::Object(failed)
             }
@@ -1216,6 +1220,26 @@ impl Watcher {
         self.state.insert("teamLearning".into(), status);
         self.save_state(true)?;
         self.write_report()
+    }
+
+    fn sync_team(&mut self, folder: &Path, member: &str) -> io::Result<team::SyncStats> {
+        let mut history = read_history(&self.paths.history, &self.paths.error_log)
+            .map_err(|e| io::Error::new(e.kind(), format!("local training history: {e}")))?
+            .unwrap_or_default();
+        let shared = team::share(folder, &self.project, member, &history)
+            .map_err(|e| io::Error::new(e.kind(), format!("team folder: {e}")))?;
+        if !shared.imported.is_empty() {
+            append_history_batch(&self.paths.history, &shared.imported)
+                .map_err(|e| io::Error::new(e.kind(), format!("could not save to local training history: {e}")))?;
+            history.extend(shared.imported);
+            sort_history(&mut history);
+        }
+        let imported = team::imported_decisions(&history);
+        if !imported.is_subset(&self.team_decisions) {
+            self.rebuild_model(&team::without_echoes(history));
+            self.team_decisions = imported;
+        }
+        Ok(shared.stats)
     }
 
     /// Re-fit a clean model over the whole history with the current tuning.

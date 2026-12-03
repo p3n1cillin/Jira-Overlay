@@ -4,6 +4,15 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
+## [2026.12.03.1]
+
+### Fixed
+
+- Shared learning saves received examples as a batch and recovers them on restart if the learner stopped before saving its model.
+- A failed upload or unreadable teammate file leaves the learner able to import available examples. The Learner Report shows how many decisions were sent and received, how many teammate files were skipped, and whether its own upload failed.
+- Desk setup leaves mixed or ambiguous queues visible. It hides queues whose Jira filters require a closed or resolved ticket.
+- The overlay keeps its controls above the taskbar and finishes a drag even if Windows misses the mouse release. Hide stays in effect across polling, including in dashboard mode.
+
 ## [2026.12.03]
 
 ### Added

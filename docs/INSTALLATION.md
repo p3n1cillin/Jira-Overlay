@@ -84,7 +84,9 @@ learner the same full folder path under **Settings → Shared learning**. Use a
 folder everyone on the team can read and write, with access limited to that team.
 Examples contain ticket summaries, descriptions and reporter names. Each learner
 writes its own file and checks for new examples every 15 minutes. The report
-shows the last sync and any folder error. Clearing the folder stops future sharing.
+shows when the learner last synced, how many decisions it sent and received,
+how many teammate files it skipped, and whether its upload failed. Clearing
+the folder stops future sharing.
 
 ## Updates
 
