@@ -5,7 +5,9 @@
 //! * [`publish`]: copy a `JiraOverlay-<version>-Setup.exe` into the share,
 //!   then write `latest.json.sig` and `latest.json` atomically (signature
 //!   first) and read the result back with the public key, exactly as the app
-//!   does. Older installers stay for rollback/audit.
+//!   does.
+//! * [`prune`]: remove older installers from the share, keeping the
+//!   published one and a few before it for a manual rollback.
 //! * [`verify`]: check a share folder against a public key file.
 //!
 //! Verification reuses `jo_core::autoupdate`, the code the app runs.
@@ -218,6 +220,49 @@ pub fn verify_with(from: &Path, keys: &TrustedKeys) -> Result<Manifest> {
 /// `verify --from <dir> --pub <file>`.
 pub fn verify(from: &Path, public: &Path) -> Result<Manifest> {
     verify_with(from, &load_public(public)?)
+}
+
+/// Installers [`prune`] keeps by default: the published one and two before
+/// it, for a manual rollback (every version also stays on GitHub).
+pub const KEEP_INSTALLERS: usize = 3;
+
+/// Remove older installers from the share folder `from`, keeping the newest
+/// `keep` (at least 1). Clients only ever download the installer the signed
+/// `latest.json` names, so older ones are never fetched.
+///
+/// Deletes nothing unless the folder's manifest verifies with `keys`, and
+/// then only plain files (no links) named exactly `JiraOverlay-<v>-Setup.exe`
+/// for a version older than the published one; the published installer,
+/// anything newer, `latest.json`, its signature and every other file or
+/// folder are left alone. Returns the names it removed, oldest first.
+pub fn prune(from: &Path, keys: &TrustedKeys, keep: usize) -> Result<Vec<String>> {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+
+    let current = verify_with(from, keys).map_err(|e| format!("Nothing was pruned: {e}"))?;
+    let current_key = version_key(&current.version).map_err(|e| e.0)?;
+    let entries = fs::read_dir(from).map_err(|e| format!("Cannot list {} ({e})", from.display()))?;
+    let mut older = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(version) = installer_version(&path) else { continue };
+        let Ok(key) = version_key(&version) else { continue };
+        let plain = fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_type().is_file() && m.file_attributes() & REPARSE_POINT == 0);
+        if key < current_key && plain {
+            older.push((key, path));
+        }
+    }
+    // Newest first; the published installer is one of the `keep`.
+    older.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+    let mut removed = Vec::new();
+    for (_, path) in older.into_iter().skip(keep.max(1) - 1) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        fs::remove_file(&path).map_err(|e| format!("Cannot remove {name} ({e})"))?;
+        removed.push(name);
+    }
+    removed.reverse();
+    Ok(removed)
 }
 
 /// Now, as the manifest's `published` value.
