@@ -348,14 +348,51 @@ pub fn set_window_rect(raw: isize, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
+/// Put the window above every ordinary window, without activating it.
+fn raise_topmost(raw: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE};
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    // SAFETY: valid HWND owned by this process.
+    unsafe {
+        let _ = SetWindowPos(hwnd(raw), Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+    }
+}
+
+/// Whether a visible ordinary window is stacked above this one. The window's
+/// own `WS_EX_TOPMOST` can't tell: Windows has left it set on an overlay that
+/// was behind everything else.
+fn is_buried(raw: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetWindow, WS_EX_TOPMOST};
+    let mut above = hwnd(raw);
+    // Bounded: the stack can change during the walk.
+    for _ in 0..4096 {
+        // SAFETY: plain queries; a window that has closed only fails them.
+        unsafe {
+            let Ok(next) = GetWindow(above, GW_HWNDPREV) else { return false };
+            above = next;
+            if is_window_visible(above.0 as isize)
+                && GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Reconcile the root overlay with its native window. Window style changes
-/// can discard layered opacity, and the native window can move independently.
+/// can discard layered opacity, the native window can move independently, and
+/// it can lose its place above other windows.
 pub(crate) fn apply_overlay_window(raw: isize, rect: (i32, i32, i32, i32), alpha: f32, mapped: bool) {
     if window_rect(raw) != Some(rect) {
         set_window_rect(raw, rect.0, rect.1, rect.2, rect.3);
     }
     set_alpha(raw, alpha);
-    if is_window_visible(raw) != mapped {
+    let showing = is_window_visible(raw);
+    if mapped && (!showing || is_buried(raw)) {
+        raise_topmost(raw);
+    }
+    if showing != mapped {
         set_mapped(raw, mapped);
     }
 }
@@ -488,38 +525,59 @@ pub fn hwnd_of(handle: &impl raw_window_handle::HasWindowHandle) -> Option<isize
 mod tests {
     use super::*;
 
+    struct TestWindow(HWND);
+    impl TestWindow {
+        /// A hidden Windows control with no parent and no user data.
+        fn new((x, y, w, h): (i32, i32, i32, i32)) -> Self {
+            use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+            let style = WINDOW_EX_STYLE(0);
+            // SAFETY: a system window class and static strings.
+            let made =
+                unsafe { CreateWindowExW(style, w!("STATIC"), w!(""), WS_POPUP, x, y, w, h, None, None, None, None) };
+            Self(made.unwrap())
+        }
+    }
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: this test owns the window on this thread.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    fn root_window_returns_above_ordinary_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST};
+        // Far off every screen: they are really shown.
+        let place = (-30000, -30000, 20, 20);
+        let (overlay, ordinary) = (TestWindow::new(place), TestWindow::new(place));
+        let raw = overlay.0.0 as isize;
+        let bury = || {
+            // SAFETY: both windows belong to this test. Windows clears the
+            // flag when it lowers the window, so put it back, as was seen.
+            unsafe {
+                SetWindowPos(overlay.0, Some(ordinary.0), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                    .unwrap();
+                let style = GetWindowLongPtrW(overlay.0, GWL_EXSTYLE);
+                SetWindowLongPtrW(overlay.0, GWL_EXSTYLE, style | WS_EX_TOPMOST.0 as isize);
+            }
+            assert!(is_buried(raw));
+        };
+        set_mapped(ordinary.0.0 as isize, true);
+
+        bury();
+        apply_overlay_window(raw, place, 0.95, true);
+        assert!(is_window_visible(raw) && !is_buried(raw), "showing it puts it on top");
+        bury();
+        apply_overlay_window(raw, place, 0.95, true);
+        assert!(!is_buried(raw), "and it comes back while it is showing");
+        bury();
+        apply_overlay_window(raw, place, 0.0, false);
+        assert!(!is_window_visible(raw) && is_buried(raw), "a hidden overlay is left alone");
+    }
+
     #[test]
     fn root_window_recovers_its_position_and_opacity_after_native_changes() {
-        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
-
-        struct HiddenWindow(HWND);
-        impl Drop for HiddenWindow {
-            fn drop(&mut self) {
-                // SAFETY: this test owns the window on this thread.
-                let _ = unsafe { DestroyWindow(self.0) };
-            }
-        }
-
-        // SAFETY: a hidden Windows control with no parent and no user data.
-        let window = HiddenWindow(
-            unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("STATIC"),
-                    w!(""),
-                    WS_POPUP,
-                    1650,
-                    804,
-                    260,
-                    218,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            }
-            .unwrap(),
-        );
+        let window = TestWindow::new((1650, 804, 260, 218));
         let raw = window.0.0 as isize;
         let resting = (1650, 804, 260, 218);
         apply_overlay_window(raw, resting, 0.95, false);

@@ -4,6 +4,12 @@ Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/
 Versions are dates (`YYYY.MM.DD`, optionally `.N` for same-day bundles) — see `app_release.py`, and
 Settings, for what a running install is actually on.
 
+## [2026.12.07]
+
+### Fixed
+
+- The overlay could open behind other windows, so only notification cards appeared and clicking the tray icon seemed to do nothing. It now returns to the top whenever it shows, and while it is showing.
+
 ## [2026.12.03.2]
 
 ### Fixed
